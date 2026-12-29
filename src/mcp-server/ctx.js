@@ -1,5 +1,5 @@
 // src/mcp-server/ctx.js
-// one shared runtime context for the whole MCP server. tools get `ctx` and
+// one runtime context per MCP server/session. tools get `ctx` and
 // read/write the bits they need instead of each building their own services.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,55 +10,93 @@ import { getPool } from './worker.js';
 
 // bounded ring both the logger and get_event_log read from
 const RING_MAX = 2000;
-const eventLog = [];
-function pushLog(entry) {
-  eventLog.push(entry);
-  if (eventLog.length > RING_MAX) eventLog.splice(0, eventLog.length - RING_MAX);
+
+function hadPrevOf(op) {
+  return op.hadPrev !== undefined ? !!op.hadPrev : op.prev != null;
+}
+
+function undoOp(op) {
+  if (op.kind === 'write') {
+    if (hadPrevOf(op)) fs.writeFileSync(op.path, op.prev);
+    else fs.rmSync(op.path, { force: true });
+  } else if (op.kind === 'mkdir') {
+    // non-recursive: only drop the dir this op created, and only while empty
+    try {
+      fs.rmdirSync(op.path);
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+  } else if (op.kind === 'delete') {
+    if (hadPrevOf(op)) fs.writeFileSync(op.path, op.prev);
+  }
 }
 
 // rollback log: every mutating file op records enough to undo it
-const tx = {
-  ops: [],
-  record(op) {
-    this.ops.push({ ts: Date.now(), ...op });
-    if (this.ops.length > 1000) this.ops.splice(0, this.ops.length - 1000);
-  },
-  list() {
-    return this.ops.map((o) => ({ ...o }));
-  },
-  async rollback() {
-    const undone = [];
-    for (const op of [...this.ops].reverse()) {
-      try {
-        if (op.kind === 'write') {
-          if (op.prev) fs.writeFileSync(op.path, op.prev);
-          else fs.rmSync(op.path, { force: true });
-        } else if (op.kind === 'mkdir') {
-          fs.rmSync(op.path, { recursive: true, force: true });
-        } else if (op.kind === 'delete') {
-          if (op.prev) fs.writeFileSync(op.path, op.prev);
+function makeTx() {
+  return {
+    ops: [],
+    record(op) {
+      this.ops.push({ ts: Date.now(), ...op });
+      if (this.ops.length > 1000) this.ops.splice(0, this.ops.length - 1000);
+    },
+    list() {
+      return this.ops.map((o) => ({ ...o }));
+    },
+    // array-length snapshot so a caller can undo only its own slice of ops
+    mark() {
+      return this.ops.length;
+    },
+    async rollbackTo(mark = 0) {
+      const n = Number(mark);
+      const cut = Number.isFinite(n) ? Math.max(0, Math.min(n, this.ops.length)) : 0;
+      const tail = this.ops.slice(cut);
+      const undone = [];
+      const failed = [];
+      for (const op of [...tail].reverse()) {
+        try {
+          undoOp(op);
+          undone.push(op);
+        } catch {
+          // keep the op so the caller can retry it manually
+          failed.push(op);
         }
-        undone.push(op);
-      } catch {
-        // best effort — leave the op so the caller can retry manually
       }
-    }
-    this.ops = [];
-    return undone;
-  },
-};
+      this.ops = [...this.ops.slice(0, cut), ...failed.reverse()];
+      return { undone, failed };
+    },
+    async rollback() {
+      const { undone } = await this.rollbackTo(0);
+      return undone;
+    },
+  };
+}
 
-const cancel = { flag: false, reset() { this.flag = false; }, set() { this.flag = true; } };
+function makeCancel() {
+  return {
+    flag: false,
+    reset() {
+      this.flag = false;
+    },
+    set() {
+      this.flag = true;
+    },
+  };
+}
 
-let shared = null;
+let lastCtx = null;
 
 export function createContext(opts = {}) {
-  if (shared) return shared;
-
   // persistent memory lives in the user data dir unless told otherwise
   const memPath =
     opts.memoryPath ||
     path.join(process.env.APPDATA || os.homedir(), 'deepthink', 'memory', 'mcp-memory.json');
+
+  // session-local state: rollback log, event ring and cancel never leak across sessions
+  const eventLog = [];
+  const pushLog = (entry) => {
+    eventLog.push(entry);
+    if (eventLog.length > RING_MAX) eventLog.splice(0, eventLog.length - RING_MAX);
+  };
 
   const ctx = {
     engine: makeEngine(),
@@ -66,8 +104,8 @@ export function createContext(opts = {}) {
     pool: getPool(),
     eventLog,
     pushLog,
-    tx,
-    cancel,
+    tx: makeTx(),
+    cancel: makeCancel(),
     config: {
       defaultModel: opts.defaultModel || process.env.DEEPTHINK_MODEL || process.env.OLLAMA_MODEL || 'gemma4:31b-cloud',
       ollamaHost: opts.ollamaHost || process.env.OLLAMA_HOST || 'http://localhost:11434',
@@ -81,10 +119,11 @@ export function createContext(opts = {}) {
       destroyEngines();
     },
   };
-  shared = ctx;
+  lastCtx = ctx;
   return ctx;
 }
 
 export function destroyContext() {
-  shared = null;
+  lastCtx = null;
+  destroyEngines();
 }

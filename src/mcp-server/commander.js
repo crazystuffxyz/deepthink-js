@@ -16,6 +16,21 @@ const RISKY_TOOLS = new Set([
   'deepthink_kill_process',
   'deepthink_env_var',
   'deepthink_set_clipboard',
+  'deepthink_git',
+  'deepthink_node_run',
+  'deepthink_python_run',
+  'deepthink_js_execute',
+  'deepthink_http_request',
+  'deepthink_open_url',
+  'deepthink_write_file',
+  'deepthink_copy_file',
+  'deepthink_create_dir',
+  'deepthink_type_text',
+  'deepthink_keyboard',
+  'deepthink_mouse_move',
+  'deepthink_mouse_click',
+  'deepthink_rollback',
+  'deepthink_screenshot',
 ]);
 
 // the tool surface the agent can call, in a compact {name: {description, params}}
@@ -299,9 +314,8 @@ Keep plans highly logical. Avoid empty conversational steps.`;
     let plan;
     for (let attempt = 0; attempt < this.MAX_RETRIES; attempt++) {
       try {
-        plan = await this.engine.generateJSON({
+        plan = await this.engine.generateJSON(planPrompt, {
           model: cfg.plannerModel,
-          prompt: planPrompt,
           depth: cfg.deepthinkDepth,
           checks: cfg.deepthinkChecks,
           mcts: cfg.useMCTS,
@@ -352,18 +366,22 @@ Keep plans highly logical. Avoid empty conversational steps.`;
     let feedback = '';
 
     for (let attempts = 1; attempts <= maxAttempts && !this._cancel; attempts++) {
+      // snapshot the rollback log so a bad attempt only undoes its own ops
+      const mark = typeof this.ctx.tx?.mark === 'function' ? this.ctx.tx.mark() : 0;
       const result = await this._executeTask(task, cfg, history, previousResults, feedback);
 
-      // trivial-success fast path
-      if (result && result.success === true) return result;
-
+      // the agent's own success claim never skips the auditor
       const verification = await this._metacognitiveVerify(task, result, cfg);
-      if (verification.passed) return result;
+      if (verification && verification.passed === true) return result;
 
       this.emit('deepthink:thought', {
         thought: `Verification failed: "${verification.reason}". Reverting mutated local files to preserve state and adjusting trajectory.`,
       });
-      await this.ctx.run('deepthink_rollback', {});
+      if (typeof this.ctx.tx?.rollbackTo === 'function') {
+        await this.ctx.tx.rollbackTo(mark);
+      } else {
+        await this.ctx.run('deepthink_rollback', {});
+      }
       feedback = `Previous attempt failed verification! Reason: ${verification.reason}. Structural recommendation: ${verification.recommendation}`;
     }
     return {
@@ -427,7 +445,7 @@ When the task is complete, verify your work and respond with:
       if (this._contextWeight(agentMemory) > 40_000) {
         const evicted = this._evictOldToolResults(agentMemory);
         if (evicted > 0) {
-          console.debug('commander', 'evicted old tool results', { count: evicted });
+          this.emit('deepthink:context', { evicted });
           agentMemory.push({
             role: 'user',
             content: `[Note: ${evicted} older tool results were compacted to keep context lean. Re-run a tool if you need its full output again.]`,
@@ -436,7 +454,19 @@ When the task is complete, verify your work and respond with:
       }
 
       const loopCheck = this._detectExecutionLoop();
-      if (loopCheck.looping) {
+      if (!loopCheck.looping) {
+        // any break in the pattern resets the streak
+        loopWarnings = 0;
+      } else if (loopCheck.soft) {
+        // same tool with different params is a hint, not an abort trigger
+        this.emit('deepthink:thought', {
+          thought: 'Hint: same tool called repeatedly with varying params. Consider changing strategy if progress stalls.',
+        });
+        agentMemory.push({
+          role: 'user',
+          content: `HINT: You have called '${loopCheck.tool}' three times in a row with different params. If it isn't getting closer, change your strategy.`,
+        });
+      } else {
         loopWarnings++;
         this.emit('deepthink:thought', {
           thought: 'Warning: Loop pattern detected. Activating mental override strategies.',
@@ -694,9 +724,8 @@ GOAL: ${task?.description || 'unspecified'}
 PROPOSED: ${JSON.stringify(toolCall)}
 
 Respond ONLY with JSON: {"alternatives":[{"tool":"...","params":{...},"narration":"..."}, ...]}`;
-      const res = await this.engine.generateJSON({
+      const res = await this.engine.generateJSON(prompt, {
         model: cfg.mctsModel,
-        prompt,
         depth: 0,
         checks: 0,
         mcts: false,
@@ -722,15 +751,31 @@ Respond ONLY with standard JSON format:
   "recommendation": "If failed, what the agent must do to fix the trajectory"
 }`;
     try {
-      return await this.engine.generateJSON({
+      const verdict = await this.engine.generateJSON(prompt, {
         model: cfg.verifierModel,
-        prompt,
         depth: 1,
         checks: 1,
         mcts: false,
       });
-    } catch {
-      return { passed: true, reason: 'verifier unavailable' };
+      // only an explicit boolean pass counts; anything else fails closed
+      if (verdict && verdict.passed === true) {
+        return {
+          passed: true,
+          reason: verdict.reason || 'verifier passed',
+          recommendation: verdict.recommendation,
+        };
+      }
+      return {
+        passed: false,
+        reason: (verdict && verdict.reason) || 'verifier did not return passed:true',
+        recommendation: (verdict && verdict.recommendation) || 'Re-check the expected output criteria and retry.',
+      };
+    } catch (e) {
+      return {
+        passed: false,
+        reason: `verifier unavailable: ${e.message}`,
+        recommendation: 'Fix the verification path and retry.',
+      };
     }
   }
 

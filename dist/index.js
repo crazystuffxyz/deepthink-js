@@ -26,3 +26,7 @@ export { FILE_BLOCK_PROMPT, parseFilesFromResponse, applyPatchBlocks, checkSynta
 export { mutate, OPERATORS } from './thinking/evolvedMutate.js';
 export { scoreOne, scoreAgainstBench, extractAllNumbers, extractProbability, multiNumberScore, numericScore } from './thinking/evolvedScoring.js';
 export { buildProviderClient, buildOllamaClient, buildOpenAICompatClient } from './providers/index.js';
+export { evalMathExpr, evalSymbolicMatch, numEval } from './thinking/safeMath.js';
+export { getSearchResults } from './internet/interactWithInternet.js';
+export { getOllamaSearchResults } from './internet/ollamaSearch.js';
+export { default as chromeAxios } from './internet/axios.js';

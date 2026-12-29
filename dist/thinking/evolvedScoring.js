@@ -2,6 +2,7 @@
 import { numericScore } from './benchmarkSet.js';
 import { stripCodeFences, stripThinkBlocks, parseDataType, extractJSON } from './dataTypes.js';
 import { runPythonSandbox } from '../codeGenerator/index.js';
+import { evalSymbolicMatch } from './safeMath.js';
 function norm(text) {
     return stripCodeFences(stripThinkBlocks(String(text || ''))).trim();
 }
@@ -38,103 +39,6 @@ function normalizeMath(s) {
         .replace(/[{}$]/g, '')
         .replace(/_/g, '')
         .replace(/\s+/g, ' ');
-}
-/** \frac{a}{b} → (a)/(b) with a balanced-brace scan — the regex form dies on
- *  nested braces (\frac{1 - e^{-2}}{2} has e^{-2} inside the numerator). */
-function fracToParens(s) {
-    function readBalanced(start) {
-        let d = 0;
-        for (let i = start; i < s.length; i++) {
-            if (s[i] === '{')
-                d++;
-            else if (s[i] === '}') {
-                d--;
-                if (d === 0)
-                    return { body: s.slice(start + 1, i), end: i };
-            }
-        }
-        return null;
-    }
-    let out = '';
-    for (let i = 0; i < s.length; i++) {
-        if (s.startsWith('\\frac{', i)) {
-            const a = readBalanced(i + 5); // the { of \frac{ sits at i+5
-            if (a && s[a.end + 1] === '{') {
-                const b = readBalanced(a.end + 1);
-                if (b) {
-                    out += `(${a.body})/(${b.body})`;
-                    i = b.end;
-                    continue;
-                }
-            }
-        }
-        out += s[i];
-    }
-    return out;
-}
-/** symbolic answers: the model writes (1 - e^{-2})/2, never 0.4323. evaluate
- *  balanced-paren expressions (plus trailing operator chains) numerically and
- *  compare against the reference. safe scope: Math only, no globals. */
-function evalSymbolic(text, ref, tol) {
-    // evaluation-specific normalization: \frac{a}{b} → (a)/(b) — parens matter
-    // for arithmetic ((1 - e^{-2})/2 ≠ 1 - e^{-2}/2). phrase matching uses the
-    // paren-free form; evaluation needs the parens.
-    let s = fracToParens(String(text || ''));
-    s = normalizeMath(s);
-    const groups = [];
-    for (let i = 0; i < s.length; i++) {
-        if (s[i] !== '(')
-            continue;
-        let d = 0;
-        for (let j = i; j < s.length; j++) {
-            if (s[j] === '(')
-                d++;
-            else if (s[j] === ')') {
-                d--;
-                if (d === 0) {
-                    groups.push({ start: i, end: j });
-                    break;
-                }
-            }
-        }
-    }
-    const cands = [];
-    for (const g of groups) {
-        // maximal span: extend left/right through math tokens (parens included)
-        // so implicit multiplication (1/2(1 - e^-2)), trailing chains
-        // ((1 - e^-2)/2) and paren denominators ((1 - e^-2)/(2)) all evaluate.
-        let a = g.start, b = g.end;
-        while (a > 0 && /[0-9πe.\-*/^()]/.test(s[a - 1]))
-            a--;
-        while (b < s.length - 1 && /[0-9πe.\-*/^()]/.test(s[b + 1]))
-            b++;
-        cands.push(s.slice(a, b + 1));
-    }
-    // bare answers with no parens at all (-1/2, 1/π → no group): try the
-    // whole normalized text when it's short enough to be a standalone answer.
-    if (s.length <= 80 && /\d/.test(s))
-        cands.push(s);
-    for (const span of cands) {
-        if (!/\d/.test(span))
-            continue;
-        const js = span
-            .replace(/\)\s*\(/g, ')*(')
-            .replace(/\)\s*(\d|π)/g, ')*$1')
-            .replace(/(\d|π)\s*\(/g, '$1*(')
-            .replace(/e\^-?\d+/g, (mm) => 'Math.exp(' + mm.slice(2) + ')')
-            .replace(/sqrt\(/g, 'Math.sqrt(')
-            .replace(/π/g, 'Math.PI')
-            .replace(/\^/g, '**');
-        try {
-            const v = Function('Math', 'return (' + js + ')')(Math);
-            if (typeof v === 'number' && isFinite(v)) {
-                if (ref === 0 ? Math.abs(v) <= tol : Math.abs(v - ref) / Math.abs(ref) <= tol)
-                    return true;
-            }
-        }
-        catch { /* not an expression */ }
-    }
-    return false;
 }
 function extractNumber(text) {
     const t = norm(text);
@@ -204,12 +108,47 @@ function extractTime(text) {
         return { hour: parseInt(m[1], 10), minute: parseInt(m[2], 10) };
     return null;
 }
-async function runPythonIfPresent(text) {
-    const m = text.match(/```python\s*([\s\S]*?)```/i) || text.match(/<code[^>]*>\s*([\s\S]*?)\s*<\/code>/i);
+// the python block from an answer: fenced, <code>, or a bare top-level def
+function extractCode(text) {
+    const raw = String(text || '');
+    const fence = raw.match(/```[ \t]*(?:python|py)?[ \t]*\r?\n([\s\S]*?)```/i)
+        || raw.match(/```[ \t]*(?:python|py)[ \t]+([\s\S]*?)```/i)
+        || raw.match(/<code[^>]*>\s*([\s\S]*?)\s*<\/code>/i);
+    if (fence && fence[1] && fence[1].trim())
+        return fence[1].trim();
+    const bare = stripThinkBlocks(raw).trim();
+    const m = bare.match(/^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/m);
     if (!m)
         return null;
+    const at = m.index ?? 0;
+    const lead = bare.slice(0, at);
+    // keep leading imports/comments, drop prose that precedes the code
+    return /^\s*(?:(?:import|from)\s[^\n]*\n|#[^\n]*\n|\s)*$/.test(lead) ? bare : bare.slice(at).trim();
+}
+// python literal for `got == ...`: JSON booleans/null are invalid Python
+function pyLiteral(v) {
+    if (v === null || v === undefined)
+        return 'None';
+    if (typeof v === 'boolean')
+        return v ? 'True' : 'False';
+    if (typeof v === 'number')
+        return Number.isFinite(v) ? String(v) : 'None';
+    if (typeof v === 'string')
+        return JSON.stringify(v);
+    if (Array.isArray(v))
+        return `[${v.map(pyLiteral).join(', ')}]`;
+    if (typeof v === 'object') {
+        const entries = Object.entries(v).map(([k, x]) => `${JSON.stringify(k)}: ${pyLiteral(x)}`);
+        return `{${entries.join(', ')}}`;
+    }
+    return 'None';
+}
+async function runPythonIfPresent(text) {
+    const fn = extractCode(text);
+    if (fn === null)
+        return null;
     try {
-        return await runPythonSandbox(m[1].trim());
+        return await runPythonSandbox(fn);
     }
     catch (e) {
         return { error: e.message };
@@ -219,14 +158,9 @@ async function runCodeTests(text, item) {
     if (!item.reference || !item.reference.testCases)
         return null;
     const ref = item.reference;
-    const py = await runPythonIfPresent(text);
-    if (!py)
+    const fn = extractCode(text);
+    if (fn === null)
         return { ran: false, passed: 0, total: ref.testCases.length, error: 'no code block' };
-    if (py.error)
-        return { ran: false, passed: 0, total: ref.testCases.length, error: py.error };
-    const fn = text.match(/```python\s*([\s\S]*?)```/i)?.[1]?.trim() || '';
-    if (!fn)
-        return { ran: false, passed: 0, total: ref.testCases.length, error: 'no function body' };
     let fnName = ref.functionName;
     if (!fnName) {
         const m = fn.match(/def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
@@ -235,17 +169,10 @@ async function runCodeTests(text, item) {
     }
     if (!fnName)
         fnName = 'solution';
-    const arity = (fn.match(/def\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(([^)]*)\)/)?.[1] || '').split(',').map(s => s.trim()).filter(Boolean).length;
-    const inputs = ref.testCases.map(tc => {
-        if (arity <= 1) {
-            const parts = String(tc.input).split(',');
-            return parts[0];
-        }
-        return `(${tc.input})`;
-    });
+    // tc.input is already a python argument list ("aba" or "listen", "silent")
     const harness = ref.testCases.map((tc, i) => {
-        const call = arity <= 1 ? `${fnName}(${inputs[i]})` : `${fnName}(${inputs[i].slice(1, -1)})`;
-        return `try:\n    got = ${call}\n    ok = (got == ${JSON.stringify(tc.expected)})\n    print(f"tc{i}:{int(ok)}:{got}")\nexcept Exception as e:\n    print(f"tc{i}:0:ERR:{e}")`;
+        const call = `${fnName}(${tc.input})`;
+        return `try:\n    got = ${call}\n    ok = (got == ${pyLiteral(tc.expected)})\n    print(f"tc${i}:{int(ok)}:{got}")\nexcept Exception as e:\n    print(f"tc{i}:0:ERR:{e}")`;
     }).join('\n');
     try {
         const out = await runPythonSandbox(fn + '\n\n' + harness);
@@ -278,7 +205,14 @@ Response to grade:
 """${text.slice(0, 4000)}"""
 `;
     const r = await callChat([{ role: 'system', content: 'You grade responses. Be strict. Output strict JSON only.' },
-        { role: 'user', content: prompt }], false, null, { ...opts, think: false, autoSystemPrompt: false, samplingProfile: 'verify', temperature: 0 });
+        { role: 'user', content: prompt }], false, null, {
+        ...opts,
+        think: false,
+        autoSystemPrompt: false,
+        samplingProfile: 'verify',
+        temperature: 0,
+        options: { ...(opts.options || {}), temperature: 0 }
+    });
     try {
         const j = extractJSON(r.content || '{}');
         let score = 0;
@@ -347,7 +281,7 @@ async function scoreOne(callChat, output, item, opts = {}) {
             let numeric = numericScore(num, item.reference, item.numericTolerance || 0.01);
             // exact symbolic forms ((1 - e^{-2})/2) never appear as decimals — fall
             // back to evaluating expressions in the output.
-            if (numeric === 0 && evalSymbolic(text, item.reference, item.numericTolerance || 0.01))
+            if (numeric === 0 && evalSymbolicMatch(text, item.reference, item.numericTolerance || 0.01))
                 numeric = 1;
             out.components.numeric = numeric;
             out.score = numeric;
@@ -430,9 +364,10 @@ async function scoreOne(callChat, output, item, opts = {}) {
             break;
         }
         default: {
-            // unknown kind = silent zero (the math-aime trap). shout instead.
-            if (process.stdout?.write)
-                process.stdout.write(`  [score] WARN unknown kind "${item.kind}" for ${item.id} — scoring 0\n`);
+            // unknown kind = silent zero (the math-aime trap); warn on stderr so
+            // library hosts piping JSON over stdout stay clean
+            if (process.stderr?.write)
+                process.stderr.write(`  [score] WARN unknown kind "${item.kind}" for ${item.id} — scoring 0\n`);
             out.score = 0;
         }
     }

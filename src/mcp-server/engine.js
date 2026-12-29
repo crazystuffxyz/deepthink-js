@@ -59,6 +59,18 @@ function rawClient() {
   return new Ollama({ host: OLLAMA_HOST });
 }
 
+// Deepthink only reads these knobs when present; undefined keys would
+// clobber defaults inside its spread-merged opts, so copy only what was set.
+const ENGINE_KNOBS = ['enableCode', 'checkStyle', 'answerFormat', 'effort'];
+
+function knobs(opts) {
+  const out = {};
+  for (const k of ENGINE_KNOBS) {
+    if (opts[k] !== undefined) out[k] = opts[k];
+  }
+  return out;
+}
+
 export function makeEngine() {
   return {
     defaultModel: DEFAULT_MODEL,
@@ -68,6 +80,7 @@ export function makeEngine() {
 
     async generate(prompt, opts = {}) {
       return dt(opts.model).generate(prompt, {
+        ...knobs(opts),
         type: opts.type || 'string',
         depth: opts.depth ?? 1,
         checks: opts.checks ?? 0,
@@ -76,7 +89,13 @@ export function makeEngine() {
     },
 
     async generateJSON(prompt, opts = {}) {
+      // two-arg contract: (prompt, opts). an object prompt is a caller bug
+      // (it used to silently drop every option)
+      if (typeof prompt !== 'string') {
+        throw new TypeError('generateJSON(prompt: string, opts?: object) requires a string prompt');
+      }
       const raw = await dt(opts.model).generate(prompt, {
+        ...knobs(opts),
         type: 'json',
         depth: opts.depth ?? 1,
         checks: opts.checks ?? 0,
@@ -97,11 +116,30 @@ export function makeEngine() {
       return humanizeText(d.callChat.bind(d), text, opts);
     },
 
-    // image sources: path / url / data-uri / base64 strings
+    // image sources: path / url / data-uri / base64 strings. a question means
+    // the caller wants a direct answer about the image, not the fixed
+    // exhaustive-describer pass (which ignores opts.prompt).
     async describe(sources, opts = {}) {
       const loaded = await loadImages(sources);
-      const d = dt(opts.model);
-      return describeImages(d.callChat.bind(d), loaded, opts);
+      const question = opts.prompt || opts.question;
+      const model = opts.model || opts.visionModel || process.env.DEEPTHINK_VISION_MODEL || DEFAULT_MODEL;
+      const d = dt(model);
+      if (question) {
+        const parts = [];
+        for (let i = 0; i < loaded.length; i++) {
+          const content =
+            loaded.length > 1 ? `${question}\n(Image ${i + 1} of ${loaded.length})` : String(question);
+          const r = await d.callChat(
+            [{ role: 'user', content, images: [loaded[i]] }],
+            false,
+            null,
+            { ...opts, model, think: false, autoSystemPrompt: false }
+          );
+          parts.push(`[Image ${i + 1}]\n${(r.content || '').trim()}`);
+        }
+        return parts.join('\n\n');
+      }
+      return describeImages(d.callChat.bind(d), loaded, { ...opts, model });
     },
 
     // single vision round-trip (used by the svg loop and image analysis)

@@ -20,6 +20,9 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import Deepthink from '../../dist/index.js';
+import { csvEscape, parseCsvLine } from './csv.js';
+import { extractJson } from './json.js';
+import { signed } from './fmt.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..', 'benchmarks');
@@ -79,7 +82,7 @@ async function runPlain(dt, spec) {
   const t0 = Date.now();
   const r = await dt.callChat(
     [{ role: 'system', content: SYS }, { role: 'user', content: userPrompt(spec.spec) }],
-    false, null, { think: false, autoSystemPrompt: false, temperature: 0.2 }
+    false, null, { think: false, autoSystemPrompt: false, options: { temperature: 0.2 } }
   );
   return { html: extractHtml(r.content), ms: Date.now() - t0, tokens: r.usage?.total_tokens ?? 0 };
 }
@@ -115,26 +118,17 @@ ${html.slice(0, 60_000)}
 
 Score the file. JSON only.`;
 
-function extractJson(text) {
-  if (!text) return null;
-  const t = String(text);
-  const fb = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fb ? fb[1] : t;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end === -1) return null;
-  try {
-    return JSON.parse(candidate.slice(start, end + 1));
-  } catch {
-    return null;
-  }
-}
-
+// the blind judge runs on the VERIFIER model — never the model being scored
 async function critique(dt, spec, html, mode) {
   const t0 = Date.now();
   const r = await dt.callChat(
     [{ role: 'system', content: JUDGE_SYS }, { role: 'user', content: judgeUser(spec, html) }],
-    false, null, { think: false, autoSystemPrompt: false, temperature: 0.1, options: { num_predict: 400 } }
+    false, null, {
+      model: CRITIQUE_MODEL,
+      think: false,
+      autoSystemPrompt: false,
+      options: { temperature: 0.1, num_predict: 400 },
+    }
   );
   const j = extractJson(r.content);
   if (!j) return { mode, error: 'unparseable critique', ms: Date.now() - t0 };
@@ -148,20 +142,18 @@ async function critique(dt, spec, html, mode) {
 // ---- csv ----
 const CSV = path.join(RES, SET + '.csv');
 const csvHeader = 'id,mode,pass,total,min_axis,correctness,completeness,code_quality,ux,perf,html_chars,ms,notes';
-function csvEscape(s) {
-  const t = String(s ?? '').replace(/\r?\n/g, ' ').slice(0, 500);
-  return t.includes(',') || t.includes('"') ? '"' + t.replace(/"/g, '""') + '"' : t;
-}
 function loadDone() {
   if (!fs.existsSync(CSV)) return new Set();
-  return new Set(fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map((l) => l.split(',')[0] + '|' + l.split(',')[1]));
+  return new Set(fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map((l) => {
+    const c = parseCsvLine(l);
+    return c[0] + '|' + c[1];
+  }));
 }
 
 (async () => {
   const done = loadDone();
   const dt = new Deepthink(MODEL, [], { provider: 'ollama' });
   const rows = [];
-  let plainOk = 0, dtOk = 0, plainN = 0, dtN = 0;
 
   for (const spec of selected) {
     const out = { id: spec.id };
@@ -171,8 +163,6 @@ function loadDone() {
         fs.writeFileSync(path.join(FILES, `${SET}-${spec.id}-plain.html`), p.html, 'utf-8');
         const c = await critique(dt, spec, p.html, 'plain');
         out.plain = { ...p, ...c };
-        if (c.pass) plainOk++;
-        plainN++;
         process.stdout.write(`[${SET}] ${spec.id} plain: ${c.pass ? 'PASS' : 'FAIL'} total=${c.total} min=${c.minAxis} (${Math.round(c.ms / 1000)}s)\n`);
       } catch (e) {
         out.plain = { error: e.message };
@@ -185,8 +175,6 @@ function loadDone() {
         fs.writeFileSync(path.join(FILES, `${SET}-${spec.id}-dt.html`), d.html, 'utf-8');
         const c = await critique(dt, spec, d.html, 'dt');
         out.dt = { ...d, ...c };
-        if (c.pass) dtOk++;
-        dtN++;
         process.stdout.write(`[${SET}] ${spec.id} dt: ${c.pass ? 'PASS' : 'FAIL'} total=${c.total} min=${c.minAxis} (${Math.round(c.ms / 1000)}s)\n`);
       } catch (e) {
         out.dt = { error: e.message };
@@ -206,12 +194,22 @@ function loadDone() {
   }
   fs.appendFileSync(CSV, lines.join('\n') + '\n', 'utf-8');
 
+  // summary + table come from the FULL stored csv so a resumed run reports
+  // the whole set, not only the rows it generated this time
+  const stored = fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map(parseCsvLine);
+  const count = (mode) => {
+    const rs = stored.filter((c) => c[1] === mode);
+    const ok = rs.filter((c) => c[2] === '1').length;
+    return { n: rs.length, correct: ok, pct: rs.length ? +(ok / rs.length * 100).toFixed(1) : 0 };
+  };
+  const plain = count('plain');
+  const dtS = count('dt');
   const summary = {
     model: MODEL, verifier: CRITIQUE_MODEL, depth: DEPTH, checks: CHECKS, date: new Date().toISOString(),
     rule: 'pass = total >= 42 && min axis >= 6',
-    plain: { n: plainN, correct: plainOk, pct: plainN ? +(plainOk / plainN * 100).toFixed(1) : 0 },
-    dt: { n: dtN, correct: dtOk, pct: dtN ? +(dtOk / dtN * 100).toFixed(1) : 0 },
-    delta: dtN && plainN ? +(dtOk / dtN * 100 - plainOk / plainN * 100).toFixed(1) : 0,
+    plain,
+    dt: dtS,
+    delta: dtS.n && plain.n ? +(dtS.correct / dtS.n * 100 - plain.correct / plain.n * 100).toFixed(1) : 0,
   };
   fs.writeFileSync(path.join(RES, SET + '.summary.json'), JSON.stringify(summary, null, 2), 'utf-8');
 
@@ -223,14 +221,14 @@ function loadDone() {
     '',
     '| mode | pass | pct |',
     '|---|---|---|',
-    `| plain | ${plainOk}/${plainN} | ${summary.plain.pct}% |`,
-    `| dt | ${dtOk}/${dtN} | ${summary.dt.pct}% |`,
-    `| **delta** | | **+${summary.delta} pts** |`,
+    `| plain | ${plain.correct}/${plain.n} | ${plain.pct}% |`,
+    `| dt | ${dtS.correct}/${dtS.n} | ${dtS.pct}% |`,
+    `| **delta** | | **${signed(summary.delta, 1)} pts** |`,
   ];
   fs.writeFileSync(path.join(RES, SET + '.table.md'), md.join('\n'), 'utf-8');
 
   console.log('\n' + md.join('\n'));
-  console.log(`\n[${SET}] plain ${plainOk}/${plainN} (${summary.plain.pct}%) | dt ${dtOk}/${dtN} (${summary.dt.pct}%) | delta +${summary.delta} pts`);
+  console.log(`\n[${SET}] plain ${plain.correct}/${plain.n} (${plain.pct}%) | dt ${dtS.correct}/${dtS.n} (${dtS.pct}%) | delta ${signed(summary.delta, 1)} pts`);
   console.log(`[${SET}] saved ${CSV}`);
   process.exit(0);
 })().catch((e) => { console.error('[' + SET + '] fatal:', e); process.exit(1); });

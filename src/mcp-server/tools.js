@@ -15,17 +15,34 @@ import commanderTools from './commander.js';
 import { MCTS, beamSearch } from './mcts.js';
 
 // deepthink-native llm + research + humanize, all wired onto ctx.engine
+
+// pass through only the engine knobs the caller set; undefined keys would
+// overwrite Deepthink's own defaults
+function engineKnobs(args) {
+  const out = {};
+  if (args.enableCode !== undefined) out.enableCode = Boolean(args.enableCode);
+  if (args.checkStyle !== undefined) out.checkStyle = args.checkStyle;
+  if (args.answerFormat !== undefined) out.answerFormat = args.answerFormat;
+  if (args.effort !== undefined) out.effort = args.effort;
+  return out;
+}
+
 const engineTools = {
   // plain multi-stage reasoning. type drives the output shape.
   deepthink_reason: async (args, ctx) => {
     const type = args.type || 'string';
     const depth = args.depth !== undefined ? Number(args.depth) : 1;
-    const model = args.model;
-    // enableCode is a no-op here — no sandboxed code path in reason
+    const opts = {
+      model: args.model,
+      depth,
+      checks: 0,
+      mcts: false,
+      ...engineKnobs(args),
+    };
     if (type === 'json') {
-      return ctx.engine.generateJSON(args.prompt, { model, depth, checks: 0, mcts: false });
+      return ctx.engine.generateJSON(args.prompt, opts);
     }
-    return ctx.engine.generate(args.prompt, { model, type, depth, checks: 0, mcts: false });
+    return ctx.engine.generate(args.prompt, { ...opts, type });
   },
 
   deepthink_generate: async (args, ctx) => {
@@ -35,6 +52,7 @@ const engineTools = {
       depth: args.depth !== undefined ? Number(args.depth) : 1,
       checks: args.checks !== undefined ? Number(args.checks) : 1,
       mcts: args.mcts !== undefined ? Boolean(args.mcts) : true,
+      ...engineKnobs(args),
     });
   },
 
@@ -44,10 +62,14 @@ const engineTools = {
       depth: args.depth !== undefined ? Number(args.depth) : 1,
       checks: args.checks !== undefined ? Number(args.checks) : 1,
       mcts: args.mcts !== undefined ? Boolean(args.mcts) : true,
+      ...engineKnobs(args),
     });
   },
 
   deep_research: async (args, ctx) => {
+    if (args.mode === 'stock' && !args.ticker) {
+      return { ok: false, error: 'deep_research: mode "stock" requires ticker' };
+    }
     const result = await ctx.engine.deepResearch(args.topic, {
       model: args.model,
       maxQueries: args.maxQueries,
@@ -59,6 +81,10 @@ const engineTools = {
       enableCritique: args.enableCritique,
       files: args.files,
       mode: args.mode,
+      ticker: args.ticker,
+      companyName: args.companyName,
+      outputFormat: args.outputFormat,
+      humanize: args.humanize,
     });
     if (!result) return { ok: false, error: 'research returned no result' };
     return result;
@@ -88,7 +114,17 @@ const engineTools = {
   },
 
   deepthink_humanize_text: async (args, ctx) => {
-    return ctx.engine.humanize(args.text, { model: args.model, intensity: args.intensity });
+    const opts = { model: args.model };
+    if (args.maxIterations !== undefined) opts.maxIterations = Number(args.maxIterations);
+    if (args.detectorThreshold !== undefined) opts.detectorThreshold = Number(args.detectorThreshold);
+    if (args.intensity !== undefined) {
+      // humanizeText only reads maxIterations/detectorThreshold; map 0..1 onto both
+      const raw = Number(args.intensity);
+      const t = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5;
+      if (opts.maxIterations === undefined) opts.maxIterations = Math.round(2 + t * 10);
+      if (opts.detectorThreshold === undefined) opts.detectorThreshold = Math.round((1 - t) * 10);
+    }
+    return ctx.engine.humanize(args.text, opts);
   },
 
   list_models: async (args, ctx) => {
@@ -106,12 +142,13 @@ const engineTools = {
 const mctsTools = {
   deepthink_mcts_search: async (args, ctx) => {
     const m = new MCTS(ctx.engine, {
-      iterations: args.iterations || 12,
-      exploration: args.exploration || 1.414,
+      iterations: args.iterations ?? 12,
+      exploration: args.exploration ?? 1.414,
+      maxBranching: args.maxBranching ?? 4,
       cheap: !!args.cheap,
     });
     return m.search({
-      state: { model: args.model },
+      state: { ...(args.state || {}), model: args.model || args.state?.model },
       goal: args.goal,
       candidates: args.candidates || [],
     });
@@ -121,9 +158,10 @@ const mctsTools = {
     return beamSearch({
       engine: ctx.engine,
       candidates: args.candidates || [],
-      state: { model: args.model },
+      state: { ...(args.state || {}), model: args.model || args.state?.model },
       goal: args.goal,
       k: args.k || 3,
+      maxPairs: args.maxPairs,
     });
   },
 };

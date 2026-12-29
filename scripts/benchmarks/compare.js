@@ -13,6 +13,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { parseCsvLine } from './csv.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..', 'benchmarks');
@@ -24,25 +25,6 @@ const NEW = process.argv[3] || path.join(ROOT, 'results', 'all.csv');
 // 9/10 plain_s/dt_s, 11 dt_calls, 12 dt_tok_in, 13 dt_tok_out,
 // 14 dt_llm_s, 15 dt_errors, 16 dt_checks, 17 dt_revisions,
 // 18 dt_revised, 19 dt_corrected
-// quote-aware split — answer fields are prose with commas inside quotes
-function parseCsvLine(line) {
-  const out = [];
-  let cur = '';
-  let inQ = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inQ) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; }
-        else inQ = false;
-      } else cur += ch;
-    } else if (ch === '"') inQ = true;
-    else if (ch === ',') { out.push(cur); cur = ''; }
-    else cur += ch;
-  }
-  out.push(cur);
-  return out;
-}
 
 function readRows(fp) {
   if (!fs.existsSync(fp)) return [];

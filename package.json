@@ -1,6 +1,6 @@
 {
   "name": "deepthink-js",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "SOTA NPM module for agentic processes using local or cloud LLMs.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -8,7 +8,14 @@
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
-    }
+    },
+    "./thinking/*": "./dist/thinking/*",
+    "./thinking/codeGenerator.js": "./dist/codeGenerator/index.js",
+    "./internet/*": "./dist/internet/*",
+    "./parse/*": "./dist/parse/*",
+    "./providers/*": "./dist/providers/*",
+    "./codeGenerator": "./dist/codeGenerator/index.js",
+    "./codeGenerator/*": "./dist/codeGenerator/*"
   },
   "files": [
     "dist",
@@ -46,7 +53,6 @@
     "cheerio": "^1.2.0",
     "css-tree": "^3.2.1",
     "ejs": "^5.0.2",
-    "electron": "^41.5.0",
     "fast-xml-parser": "^5.7.3",
     "fastify": "^5.11.3",
     "impit": "^0.13.1",
@@ -57,6 +63,7 @@
     "mammoth": "^1.12.0",
     "marked": "^18.0.3",
     "ollama": "^0.6.3",
+    "p-queue": "^8.1.1",
     "papaparse": "^5.5.3",
     "parse5": "^8.0.1",
     "pdf-parse": "^2.4.5",
@@ -76,7 +83,9 @@
     "@types/p-queue": "^3.1.0",
     "@types/papaparse": "^5.5.2",
     "@types/turndown": "^5.0.6",
-    "p-queue": "^8.1.1",
     "typescript": "5.7"
+  },
+  "optionalDependencies": {
+    "electron": "^41.5.0"
   }
 }

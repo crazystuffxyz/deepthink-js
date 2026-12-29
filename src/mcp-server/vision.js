@@ -2,12 +2,27 @@
 // iterative svg-from-image: image -> draft -> render -> score -> revise.
 import { ImageUtils, SvgRenderer } from './images.js';
 
+// reuse the package's think-block stripper so reasoning never leaks into the
+// extracted svg; regex fallback if dist is not built yet
+let stripThink = (t) => String(t);
+try {
+  const mod = await import('../../dist/thinking/dataTypes.js');
+  if (typeof mod.stripThinkBlocks === 'function') stripThink = mod.stripThinkBlocks;
+} catch {
+  stripThink = (t) => String(t).replace(/<\s*think[^>]*>[\s\S]*?<\s*\/\s*think\s*>/gi, '');
+}
+
+// a bare fragment (e.g. "<rect .../>") is wrappable; prose is not, wrapping
+// plain words inside an <svg> root would render a blank png and pass validation
+const HAS_TAG = /<[a-z][\w:-]*[\s/>]/i;
+
 async function tryRender(svg, w, h) {
-  // try once; if sharp rejects, wrap and retry. caller gets the final svg (possibly wrapped)
+  // try once; if sharp rejects, wrap a real fragment and retry
   try {
     const r = await SvgRenderer.toPngBase64(svg, { width: w, height: h });
     return { ...r, svg };
   } catch (e1) {
+    if (!HAS_TAG.test(String(svg || ''))) return { error: e1.message || 'not an svg' };
     const wrapped = SvgRenderer.wrap(svg, w, h);
     try {
       const r = await SvgRenderer.toPngBase64(wrapped, { width: w, height: h });
@@ -34,8 +49,10 @@ class VisionLoop {
     }
   }
 
-  // preferred -> vision-capable list -> defaultModel
+  // explicit env override, then a vision-capable model, then defaultModel
   static async pickVisionModel(engine) {
+    const envModel = (process.env.DEEPTHINK_VISION_MODEL || '').trim();
+    if (envModel) return envModel;
     try {
       const r = await engine.listModels();
       if (r.ok && r.models && r.models.length) {
@@ -51,9 +68,7 @@ class VisionLoop {
   // longest <svg>...</svg>, else from first <svg, else raw
   static extractSvg(text) {
     if (!text) return '';
-    let t = String(text);
-    // strip thinking (some models emit reasoning first)
-    t = t.replace(/ thinking[\s\S]*?<\/think>/gi, '');
+    let t = stripThink(String(text)).trim();
     // strip triple-backtick code fences (any lang tag)
     t = t.replace(/```[a-zA-Z]*\s*/g, '').replace(/```/g, '');
     t = t.trim();
@@ -270,8 +285,17 @@ Return ONLY the revised <svg>...</svg> markup. No prose, no fences, no thinking 
         prompt: revPrompt,
       });
       if (rev.ok) {
-        svg = VisionLoop.extractSvg(rev.content);
-        this._emit('revised', { iter: i, len: svg.length });
+        const revisedSvg = VisionLoop.extractSvg(rev.content);
+        // only commit a revision that actually renders; keep the last
+        // validated svg/png pair when the model hands back junk
+        const revisedRender = await tryRender(revisedSvg, w, h);
+        if (revisedRender.error) {
+          this._emit('revise-render-failed', { iter: i, error: revisedRender.error });
+        } else {
+          svg = revisedRender.svg || revisedSvg;
+          pngBase64 = revisedRender.base64;
+          this._emit('revised', { iter: i, len: svg.length, bytes: revisedRender.bytes });
+        }
       } else {
         this._emit('revise-failed', { iter: i, error: rev.error });
       }

@@ -1,8 +1,6 @@
 // thinking/citationIntegrity.ts
-// citation preservation for the research pipeline. the report writer and the
-// repair agent are *told* to keep [Source N] tags, but telling isn't
-// enforcing — this module checks the actual output and repairs it when tags
-// go missing, so every verified claim keeps its citation end to end.
+// checks the [Source N] tags the report actually carries, repairs missing
+// ones, and removes orphan ids outside 1..refCount.
 
 import { tryParseJsonSafe as parseJsonSafe } from '../parse/json.js';
 import { z } from 'zod';
@@ -11,13 +9,29 @@ const TagSchema = z.object({
   tags: z.array(z.string()).optional(),
 });
 
-// all [Source N] tags in a text, in order of appearance
+// the tag grammar the pipeline emits: [Source 3], [Source 1, Source 2],
+// and date-qualified [Source 3 [published 2026-08-10]] (researchAgent line 693)
+export function sourceTagRegex(): RegExp {
+  return /\[Source\s+(\d+(?:\s*,\s*(?:Source\s+)?\d+)*)(?:\s*\[published[^\]]*\])?\]/g;
+}
+
+function tagIds(tag: string): number[] {
+  const m = /^\[Source\s+(\d+(?:\s*,\s*(?:Source\s+)?\d+)*)/.exec(tag);
+  if (!m) return [];
+  return m[1]
+    .split(',')
+    .map((p) => parseInt(p.replace(/Source/i, '').trim(), 10))
+    .filter((n) => !isNaN(n));
+}
+
+// all [Source N] ids in a text as bare tags, in order of appearance
 export function extractSourceTags(text: string): string[] {
   const out: string[] = [];
-  const re = /\[Source\s+(\d+)\]/g;
+  const re = sourceTagRegex();
+  const s = String(text || '');
   let m: RegExpExecArray | null;
-  while ((m = re.exec(String(text || ''))) !== null) {
-    out.push(`[Source ${m[1]}]`);
+  while ((m = re.exec(s)) !== null) {
+    for (const id of tagIds(m[0])) out.push(`[Source ${id}]`);
   }
   return out;
 }
@@ -26,18 +40,43 @@ export function extractSourceTags(text: string): string[] {
 export function checkCitationIntegrity(report: string, refCount: number): { cited: Set<number>; missing: number[]; orphans: string[] } {
   const cited = new Set<number>();
   const orphans: string[] = [];
-  const re = /\[Source\s+(\d+)\]/g;
+  const re = sourceTagRegex();
+  const s = String(report || '');
   let m: RegExpExecArray | null;
-  while ((m = re.exec(String(report || ''))) !== null) {
-    const id = parseInt(m[1], 10);
-    if (id >= 1 && id <= refCount) cited.add(id);
-    else orphans.push(`[Source ${m[1]}]`);
+  while ((m = re.exec(s)) !== null) {
+    for (const id of tagIds(m[0])) {
+      if (id >= 1 && id <= refCount) cited.add(id);
+      else if (!orphans.includes(`[Source ${id}]`)) orphans.push(`[Source ${id}]`);
+    }
   }
   const missing: number[] = [];
   for (let i = 1; i <= refCount; i++) {
     if (!cited.has(i)) missing.push(i);
   }
   return { cited, missing, orphans };
+}
+
+// drop out-of-range ids from tags, keeping the valid ids of a multi-source tag
+function stripOrphanTags(text: string, refCount: number): { text: string; orphans: string[] } {
+  const re = sourceTagRegex();
+  const orphans: string[] = [];
+  let changed = false;
+  const out = text.replace(re, (tag) => {
+    const ids = tagIds(tag);
+    const bad = ids.filter((id) => id < 1 || id > refCount);
+    if (!bad.length) return tag;
+    changed = true;
+    for (const id of bad) {
+      if (!orphans.includes(`[Source ${id}]`)) orphans.push(`[Source ${id}]`);
+    }
+    const keep = ids.filter((id) => id >= 1 && id <= refCount);
+    if (!keep.length) return '';
+    const pub = /\s*\[published[^\]]*\]/.exec(tag)?.[0] || '';
+    return `[Source ${keep.join(', Source ')}${pub}]`;
+  });
+  if (!changed) return { text, orphans };
+  const tidy = out.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+([.,;:!?])/g, '$1');
+  return { text: tidy, orphans };
 }
 
 // every reference must appear in the References section, and every cited id
@@ -80,18 +119,23 @@ Output ONLY the complete corrected report. No preamble, no explanation.` },
 // one-shot: check + restore + re-check, returns the final report and what happened
 export async function enforceCitations(callChat: any, report: string, refCount: number, claimsByRef: Map<number, string[]>, opts: any = {}): Promise<{ report: string; restored: number[]; orphans: string[] }> {
   let current = report;
-  const { missing, orphans } = checkCitationIntegrity(current, refCount);
+  const first = checkCitationIntegrity(current, refCount);
+  const orphans: string[] = [...first.orphans];
   let restored: number[] = [];
-  if (missing.length) {
-    current = await restoreCitations(callChat, current, missing, claimsByRef, opts);
-    const after = checkCitationIntegrity(current, refCount);
-    restored = missing.filter((id) => !after.missing.includes(id));
+  if (first.missing.length) {
+    current = await restoreCitations(callChat, current, first.missing, claimsByRef, opts);
+    let after = checkCitationIntegrity(current, refCount);
     if (after.missing.length) {
       // second attempt with a stricter prompt
       current = await restoreCitations(callChat, current, after.missing, claimsByRef, { ...opts, strict: true });
+      after = checkCitationIntegrity(current, refCount);
     }
+    restored = first.missing.filter((id) => !after.missing.includes(id));
   }
-  return { report: current, restored, orphans };
+  // orphan tags are actually removed now, not just reported
+  const cleaned = stripOrphanTags(current, refCount);
+  for (const o of cleaned.orphans) if (!orphans.includes(o)) orphans.push(o);
+  return { report: cleaned.text, restored, orphans };
 }
 
 export { TagSchema };

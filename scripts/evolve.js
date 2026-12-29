@@ -4,9 +4,9 @@
 //   generations: how many generations to evolve (default 6)
 'use strict';
 
-import Deepthink from '../thinking/deepthink.js';
-import { evolvePrompts } from '../thinking/evolvedThinking.js';
-import { BENCH, OOD_BENCH } from '../thinking/benchmarkSet.js';
+import Deepthink from '../dist/thinking/deepthink.js';
+import { evolvePrompts } from '../dist/thinking/evolvedThinking.js';
+import { BENCH, OOD_BENCH } from '../dist/thinking/benchmarkSet.js';
 
 const popSize = parseInt(process.argv[2] || '10', 10);
 const generations = parseInt(process.argv[3] || '6', 10);

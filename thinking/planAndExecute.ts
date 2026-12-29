@@ -1,15 +1,21 @@
 // thinking/planAndExecute.ts
 import { stripThinkBlocks, messagesToText } from './dataTypes.js';
-import { parseJsonSafe, tryParseJsonSafe } from '../parse/json.js';
+import { tryParseJsonSafe } from '../parse/json.js';
 import { PlanSchema } from '../parse/llmSchemas.js';
 
 type CallChat = (msgs: unknown[], stream: boolean, onChunk: null, opts: Record<string, unknown>) => Promise<{ content: string }>;
+
+function planCap(opts: Record<string, unknown>): number {
+  const n = Number(opts.maxSteps);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 32) : 8;
+}
 
 export async function makePlan(
   callChat: CallChat,
   input: unknown,
   opts: Record<string, unknown> = {}
 ): Promise<string[]> {
+  const maxSteps = planCap(opts);
   const r = await callChat(
     [
       {
@@ -17,7 +23,7 @@ export async function makePlan(
         content:
           'You are a strategic planner. Decompose the user request into a small, ordered list of atomic steps.\n' +
           'Each step is something one LLM call can answer independently.\n' +
-          'Output ONLY valid JSON: {"plan":["step 1","step 2",...],"reasoning":"one short sentence"}'
+          'Output ONLY valid JSON: {"steps":[{"step":1,"action":"step 1"},{"step":2,"action":"step 2"}],"reasoning":"one short sentence"}'
       },
       { role: 'user', content: messagesToText(input) }
     ],
@@ -27,7 +33,8 @@ export async function makePlan(
   );
   const parsed = tryParseJsonSafe(r.content || '', PlanSchema);
   if (parsed && Array.isArray(parsed.steps) && parsed.steps.length) {
-    return parsed.steps.map(s => s.action);
+    const steps = parsed.steps.map(s => String(s.action ?? '').trim()).filter(Boolean).slice(0, maxSteps);
+    if (steps.length) return steps;
   }
   return [`Address: ${messagesToText(input).slice(0, 400)}`];
 }
@@ -84,10 +91,11 @@ export async function reflect(
 export async function runPlanAndExecute(
   callChat: CallChat,
   input: unknown,
-  opts: { reflect?: boolean; [k: string]: unknown } = {}
+  opts: { reflect?: boolean; maxSteps?: number; [k: string]: unknown } = {}
 ): Promise<{ plan: string[]; steps: { step: string; output: string }[]; answer: string }> {
   const inputText = messagesToText(input);
-  const plan = await makePlan(callChat, input, opts);
+  const maxSteps = planCap(opts);
+  const plan = (await makePlan(callChat, input, opts)).slice(0, maxSteps);
   const results: { step: string; output: string }[] = [];
   let prior = '';
   for (let i = 0; i < plan.length; i++) {

@@ -11,8 +11,12 @@ export interface Store {
         keys: number;
         dirty: boolean;
         file: string;
+        readOnly?: boolean;
+        quarantined?: string | null;
     };
 }
-export declare function makeStore(file?: string): Store;
+export declare function makeStore(file?: string, opts?: {
+    onError?: (err: Error) => void;
+}): Store;
 export declare function makeEphemeralStore(): Store;
 //# sourceMappingURL=memory.d.ts.map

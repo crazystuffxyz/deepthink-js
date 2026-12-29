@@ -18,8 +18,8 @@ async function sampleOnce(
   return (r.content || '').trim();
 }
 
-export function vote(samples: string[]): string {
-  if (!samples.length) return '';
+function tally(samples: string[]): { winner: string; count: number } {
+  if (!samples.length) return { winner: '', count: 0 };
   const counts = new Map<string, number>();
   for (const s of samples) {
     const k = s.replace(/\s+/g, ' ').trim();
@@ -33,7 +33,11 @@ export function vote(samples: string[]): string {
       bestN = n;
     }
   }
-  return best;
+  return { winner: best, count: bestN };
+}
+
+export function vote(samples: string[]): string {
+  return tally(samples).winner;
 }
 
 export async function selfConsistency(
@@ -50,8 +54,8 @@ export async function selfConsistency(
   const out = await Promise.allSettled(tasks);
   const ok = out.filter(r => r.status === 'fulfilled').map(r => (r as PromiseFulfilledResult<string>).value);
   if (!ok.length) throw new Error('selfConsistency: all samples failed');
-  const winner = vote(ok);
-  return { answer: winner, samples: ok, count: ok.length, votes: winner === vote(ok) ? 1 : 0 };
+  const { winner, count } = tally(ok);
+  return { answer: winner, samples: ok, count: ok.length, votes: count };
 }
 
 export { sampleOnce };

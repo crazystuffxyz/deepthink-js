@@ -18,7 +18,7 @@ function arg(name, def) {
   if (i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) return process.argv[i + 1];
   return def;
 }
-const IMG = arg('image', path.join(ROOT, 'benchmarks', 'research', 'test-image.svg'));
+const IMG = arg('image', path.join(ROOT, 'examples', 'test-image.svg'));
 const MODEL = arg('model', 'gemma4:31b-cloud');
 const VISION = arg('vision', process.env.DEEPTHINK_VISION_MODEL || 'qwen3-vl:235b-instruct-cloud');
 
@@ -31,7 +31,7 @@ async function main() {
     images: [IMG],
     visionModel: VISION,
     depth: 0,
-    temperature: 0.1,
+    options: { temperature: 0.1 },
   });
   const ms = Date.now() - t0;
   const text = typeof r === 'object' && r !== null ? JSON.stringify(r) : String(r);

@@ -1,11 +1,13 @@
 // codeGenerator/run.ts
 // full project generator pipeline (12 steps + automation + feedback).
-import { exec, spawn } from 'child_process';
+import { execFileSync, execSync, spawn } from 'child_process';
+import http from 'http';
+import net from 'net';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { getFetchResults, getSearchResults } from '../internet/interactWithInternet.js';
-import { FILE_BLOCK_PROMPT, parseFilesFromResponse, applyPatchBlocks, checkSyntaxAST, detectExternalImages, detectBrokenLinks, generateAutomationScript } from './fileBlocks.js';
+import { FILE_BLOCK_PROMPT, parseFilesFromResponse, applyPatchBlocks, checkSyntaxAST, detectExternalImages, detectBrokenLinks, generateAutomationScript, parseModelJSON, safeJoin } from './fileBlocks.js';
 import { tmpSuffix } from './sandbox.js';
 import { compareResults, runMCTSApproaches } from './python.js';
 import { log } from '../thinking/events.js';
@@ -18,6 +20,27 @@ const excluded1 = new Set(['.DS_Store', 'Thumbs.db', 'package-lock.json', 'yarn.
 function safeRmSync(dir: string): void {
   try { if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); }
   catch (e) { log({ level: 'warn', source: 'codeGenerator', msg: `[CLEANUP] Could not remove ${dir}: ${(e as Error).message}` }); }
+}
+
+function writeProjectFile(projectDir: string, fname: string, content: string): boolean {
+  let filePath: string;
+  try { filePath = safeJoin(projectDir, fname); }
+  catch {
+    log({ level: 'warn', source: 'codeGenerator', msg: `[SECURITY] Rejected unsafe project path: ${String(fname).slice(0, 120)}` });
+    return false;
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content || '', 'utf-8');
+  return true;
+}
+
+function parseModelJsonLogged<T = any>(raw: string | null | undefined, label: string): T | null {
+  const parsed = parseModelJSON<T>(raw);
+  if (!parsed) {
+    const snippet = String(raw ?? '').replace(/\s+/g, ' ').slice(0, 160);
+    log({ level: 'warn', source: 'codeGenerator', msg: `[${label}] JSON parse failed, snippet: ${snippet}` });
+  }
+  return parsed;
 }
 
 export async function fetchPackageDocumentation(callChat: any, packageNames: string[], opts: any = {}): Promise<Record<string, string>> {
@@ -80,12 +103,14 @@ export async function extractPackageList(callChat: any, task: string, requiremen
     }, { role: 'user', content: `Task: ${task}\n\nSpec: ${JSON.stringify(requirementsSpec, null, 2)}` }],
     false, null, { ...opts, think: false, samplingProfile: 'json' }
   );
-  try {
-    const cleaned = (r.content || '').replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    return JSON.parse(cleaned);
-  } catch {
-    return { dependencies: [], devDependencies: [] };
+  const parsed = parseModelJsonLogged<any>(r.content, 'PACKAGES');
+  if (parsed) {
+    return {
+      dependencies: Array.isArray(parsed.dependencies) ? parsed.dependencies.map(String) : [],
+      devDependencies: Array.isArray(parsed.devDependencies) ? parsed.devDependencies.map(String) : [],
+    };
   }
+  return { dependencies: [], devDependencies: [] };
 }
 
 async function requirementExpanderAgent(callChat: any, task: string, opts: any): Promise<any> {
@@ -115,23 +140,17 @@ async function requirementExpanderAgent(callChat: any, task: string, opts: any):
     }, { role: 'user', content: `User prompt: ${task}` }],
     false, null, { ...opts, think: false, samplingProfile: 'json' }
   );
-  try {
-    const raw = (r.content || '').trim();
-    const cleaned = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd = cleaned.lastIndexOf('}');
-    const jsonStr = jsonStart !== -1 && jsonEnd !== -1 ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
-    const spec = JSON.parse(jsonStr);
+  const spec = parseModelJsonLogged<any>(r.content, 'STEP 1');
+  if (spec) {
      log({ level: 'info', source: 'codeGenerator', msg: `[STEP 1] Features: ${spec.coreFeatures?.length ?? 0} core, ${spec.impliedFeatures?.length ?? 0} implied` });
     return spec;
-  } catch {
-     log({ level: 'warn', source: 'codeGenerator', msg: '[STEP 1] JSON parse failed — using raw task' });
-    return {
-      expandedSpec: task, targetAudience: 'general users', coreFeatures: [], impliedFeatures: [],
-      techConstraints: ['Node.js backend', 'SVG-only graphics', 'fullstack'],
-      stackDecision: 'Express.js + EJS + vanilla JS', outOfScope: [],
-    };
   }
+   log({ level: 'warn', source: 'codeGenerator', msg: '[STEP 1] JSON parse failed — using raw task' });
+  return {
+    expandedSpec: task, targetAudience: 'general users', coreFeatures: [], impliedFeatures: [],
+    techConstraints: ['Node.js backend', 'SVG-only graphics', 'fullstack'],
+    stackDecision: 'Express.js + EJS + vanilla JS', outOfScope: [],
+  };
 }
 
 async function architectureAgent(callChat: any, task: string, requirementsSpec: any, packageDocs: Record<string, string>, opts: any): Promise<any> {
@@ -170,28 +189,22 @@ log({ level: 'info', source: 'codeGenerator', msg: '[STEP 2] Architecture planni
     }, { role: 'user', content: `Task: ${task}\n\nSpec: ${JSON.stringify(requirementsSpec, null, 2)}${docsBlock}` }],
     false, null, { ...opts, think: true, samplingProfile: 'planning' }
   );
-  try {
-    const raw = (r.content || '').trim();
-    const cleaned = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd = cleaned.lastIndexOf('}');
-    const jsonStr = jsonStart !== -1 && jsonEnd !== -1 ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
-    const arch = JSON.parse(jsonStr);
+  const arch = parseModelJsonLogged<any>(r.content, 'STEP 2');
+  if (arch) {
      log({ level: 'info', source: 'codeGenerator', msg: `[STEP 2] Architecture: ${arch.folderStructure?.length ?? 0} files planned, ${arch.tasksForWorkers?.length ?? 0} worker tasks` });
     return arch;
-  } catch {
-     log({ level: 'warn', source: 'codeGenerator', msg: '[STEP 2] Architecture parse failed — using defaults' });
-    return {
-      folderStructure: ['server.js', 'package.json', 'public/index.html', 'public/style.css', 'public/app.js'],
-      entryPoint: 'server.js', apiRoutes: [], frontendPages: ['public/index.html'],
-      stateManagement: 'server-side sessions', databaseStrategy: 'JSON file storage',
-      authStrategy: 'none', performanceStrategy: 'static file serving',
-      tasksForWorkers: [
-        { id: 1, label: 'Backend', files: ['server.js', 'package.json'], description: 'Express server and API' },
-        { id: 2, label: 'Frontend', files: ['public/index.html', 'public/style.css', 'public/app.js'], description: 'UI pages' },
-      ],
-    };
   }
+   log({ level: 'warn', source: 'codeGenerator', msg: '[STEP 2] Architecture parse failed — using defaults' });
+  return {
+    folderStructure: ['server.js', 'package.json', 'public/index.html', 'public/style.css', 'public/app.js'],
+    entryPoint: 'server.js', apiRoutes: [], frontendPages: ['public/index.html'],
+    stateManagement: 'server-side sessions', databaseStrategy: 'JSON file storage',
+    authStrategy: 'none', performanceStrategy: 'static file serving',
+    tasksForWorkers: [
+      { id: 1, label: 'Backend', files: ['server.js', 'package.json'], description: 'Express server and API' },
+      { id: 2, label: 'Frontend', files: ['public/index.html', 'public/style.css', 'public/app.js'], description: 'UI pages' },
+    ],
+  };
 }
 
 async function projectManagerAgent(callChat: any, task: string, architecture: any, requirementsSpec: any, opts: any): Promise<any> {
@@ -213,18 +226,13 @@ log({ level: 'info', source: 'codeGenerator', msg: '[STEP 3] Project Manager —
     }, { role: 'user', content: `Task: ${task}\n\nArchitecture:\n${JSON.stringify(architecture, null, 2)}\n\nSpec:\n${JSON.stringify(requirementsSpec, null, 2)}` }],
     false, null, { ...opts, think: false, samplingProfile: 'planning' }
   );
-  try {
-    const raw = (r.content || '').trim();
-    const cleaned = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd = cleaned.lastIndexOf('}');
-    const jsonStr = jsonStart !== -1 && jsonEnd !== -1 ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
-    const pm = JSON.parse(jsonStr);
+  const pm = parseModelJsonLogged<any>(r.content, 'STEP 3');
+  if (pm) {
      log({ level: 'info', source: 'codeGenerator', msg: `[STEP 3] PM: ${pm.tickets?.length ?? 0} sprint tickets created` });
     return pm;
-  } catch {
-    return { tickets: architecture.tasksForWorkers || [] };
   }
+   log({ level: 'warn', source: 'codeGenerator', msg: '[STEP 3] PM parse failed — falling back to architecture tasks' });
+  return { tickets: architecture.tasksForWorkers || [] };
 }
 
 async function coderWorkerAgent(callChat: any, task: string, ticket: any, existingFiles: Record<string, string>, architecture: any, requirementsSpec: any, packageDocs: Record<string, string>, opts: any): Promise<Record<string, string>> {
@@ -314,6 +322,11 @@ async function testGenerationAgent(callChat: any, files: Record<string, string>,
 log({ level: 'info', source: 'codeGenerator', msg: '[STEP 6] Test Generation — unit + integration + edge case tests...' });
   const filesSummary = Object.entries(files).map(([f, c]) => `// FILE: ${f}\n${(c || '').slice(0, 1500)}`).join('\n\n---\n\n');
   const apiRoutes = (Array.isArray(architecture.apiRoutes) ? architecture.apiRoutes : []).map((r: any) => `${r.method || 'GET'} ${r.path || '/'}: ${r.description || ''}`).join('\n');
+  let pkgType = 'commonjs';
+  try { if (JSON.parse(files['package.json'] || '{}')?.type === 'module') pkgType = 'module'; } catch { /* default cjs */ }
+  const moduleRule = pkgType === 'module'
+    ? `  - package.json has "type": "module" — write the test file as ESM (import syntax), not require()\n`
+    : `  - package.json is CommonJS — use require() in the test file\n`;
   const r = await callChat(
     [{ role: 'system', content:
         `You are a Test Engineer. Generate a comprehensive test suite.\n\n` +
@@ -321,6 +334,7 @@ log({ level: 'info', source: 'codeGenerator', msg: '[STEP 6] Test Generation —
         `Output ONE test file named _tests.js using ### FILE: format.\n` +
         `The test file must:\n` +
         `  - Use only Node.js built-ins: assert, http, fs, path, child_process\n` +
+        moduleRule +
         `  - Run standalone with: node _tests.js (server must be running on port 3000)\n` +
         `  - Print "ALL TESTS PASSED" to stdout on full success\n` +
         `  - For each failing test: print the test name and error clearly\n` +
@@ -350,7 +364,7 @@ log({ level: 'info', source: 'codeGenerator', msg: '[STEP 6] Test Generation —
 
 async function debuggingAgent(callChat: any, files: Record<string, string>, errorLog: string[], task: string, opts: any): Promise<Record<string, string>> {
 log({ level: 'info', source: 'codeGenerator', msg: `[STEP 7] Debugging Agent — analyzing ${errorLog.length} errors...` });
-  const currentFilesBlock = Object.entries(files).map(([fname, code]) => `\n${(code || '').slice(0, 3000)}\n`).join('\n\n');
+  const currentFilesBlock = Object.entries(files).map(([fname, code]) => `\n// FILE: ${fname}\n${(code || '').slice(0, 3000)}\n`).join('\n\n');
   const r = await callChat(
     [{ role: 'system', content:
         `You are a Forensic Debugging Engineer. Your goal is to eliminate the provided errors by performing a root-cause analysis of the project state.\n\n${FILE_BLOCK_PROMPT}\n\n` +
@@ -404,16 +418,12 @@ log({ level: 'info', source: 'codeGenerator', msg: '[STEP 8] UX/Design Agent —
     }, { role: 'user', content: `Task: ${task}\n\nFrontend files:\n${htmlCssFiles}\n\nUX review:` }],
     false, null, { ...opts, think: false, samplingProfile: 'reasoning' }
   );
-  try {
-    const raw = (r.content || '').trim();
-    const cleaned = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd = cleaned.lastIndexOf('}');
-    const jsonStr = jsonStart !== -1 && jsonEnd !== -1 ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
-    const result = JSON.parse(jsonStr);
+  const result = parseModelJsonLogged<any>(r.content, 'STEP 8/UX');
+  if (result) {
      log({ level: 'info', source: 'codeGenerator', msg: `[STEP 8] UX: ${result.issues?.length ?? 0} issues, ${result.suggestions?.length ?? 0} suggestions, score=${result.score ?? 'N/A'}` });
     return result;
-  } catch { return null; }
+  }
+  return null;
 }
 
 async function securityPerformanceAgent(callChat: any, files: Record<string, string>, task: string, opts: any): Promise<any> {
@@ -439,17 +449,13 @@ log({ level: 'info', source: 'codeGenerator', msg: '[STEP 9] Security + Performa
     }, { role: 'user', content: `Task: ${task}\n\nFiles:\n${filesSummary}\n\nSecurity and performance audit:` }],
     false, null, { ...opts, think: false, samplingProfile: 'verify' }
   );
-  try {
-    const raw = (r.content || '').trim();
-    const cleaned = raw.replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const jsonStart = cleaned.indexOf('{');
-    const jsonEnd = cleaned.lastIndexOf('}');
-    const jsonStr = jsonStart !== -1 && jsonEnd !== -1 ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
-    const result = JSON.parse(jsonStr);
+  const result = parseModelJsonLogged<any>(r.content, 'STEP 9/SEC');
+  if (result) {
     const criticalCount = result.criticalIssues?.length ?? 0;
      log({ level: 'info', source: 'codeGenerator', msg: `[STEP 9] Security: ${criticalCount} critical | sec=${result.securityScore ?? 'N/A'} perf=${result.performanceScore ?? 'N/A'}` });
     return result;
-  } catch { return null; }
+  }
+  return null;
 }
 
 async function deploymentAgent(callChat: any, files: Record<string, string>, task: string, _projectDir: string, opts: any): Promise<Record<string, string>> {
@@ -492,7 +498,7 @@ log({ level: 'info', source: 'codeGenerator', msg: `[STEP 12/FEEDBACK] Continuou
     return { files, done: true };
   }
 log({ level: 'info', source: 'codeGenerator', msg: `[FEEDBACK] ${allIssues.length} issues to fix in iteration ${iterationNumber}` });
-  const currentFilesBlock = Object.entries(files).map(([fname, code]) => `\n${(code || '').slice(0, 2000)}\n`).join('\n\n');
+  const currentFilesBlock = Object.entries(files).map(([fname, code]) => `\n// FILE: ${fname}\n${(code || '').slice(0, 2000)}\n`).join('\n\n');
   const r = await callChat(
     [{ role: 'system', content:
         `You are a Continuous Improvement Agent (iteration ${iterationNumber}). Fix ALL listed issues.\n\n${FILE_BLOCK_PROMPT}\n\n` +
@@ -516,31 +522,82 @@ log({ level: 'info', source: 'codeGenerator', msg: `[FEEDBACK] ${allIssues.lengt
   return { files: updatedFiles, done: false };
 }
 
+function allocatePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function probeHttp(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = http.get({ host: 'localhost', port, path: '/', timeout: 1000 }, (res) => {
+      res.resume();
+      resolve(true);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+
+async function waitForServer(port: number, exited: () => boolean, timeoutMs = 15000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (exited()) return false;
+    if (await probeHttp(port)) return true;
+    await new Promise(r => setTimeout(r, 200));
+  }
+  return false;
+}
+
 async function runFullAutomationTests(projectDir: string, entryPoint: string, files: Record<string, string>, architecture: any, task: string, _buildCmds: string, _runCmds: string): Promise<{ passed: number; failed: number; errors: string[]; warnings: string[] }> {
-  const automationScript = generateAutomationScript(files, architecture, task);
-  const automationPath = path.join(projectDir, '_automation.js');
-  fs.writeFileSync(automationPath, automationScript, 'utf-8');
-  let serverProc: any = null;
+  let serverProc: ReturnType<typeof spawn> | null = null;
   const results = { passed: 0, failed: 0, errors: [] as string[], warnings: [] as string[] };
   try {
-    const startCmd = `node ${entryPoint}`.split(' ');
-    serverProc = spawn(startCmd[0], startCmd.slice(1), {
+    const port = await allocatePort();
+    const automationScript = generateAutomationScript(files, architecture, task, port);
+    fs.writeFileSync(path.join(projectDir, '_automation.js'), automationScript, 'utf-8');
+    const entryPath = safeJoin(projectDir, entryPoint || 'server.js');
+    let serverExited = false;
+    let serverStderr = '';
+    serverProc = spawn(process.execPath, [entryPath], {
       cwd: projectDir,
-      env: { ...process.env, PORT: '3000', NODE_ENV: 'test' },
+      env: { ...process.env, PORT: String(port), NODE_ENV: 'test' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    serverProc.stderr.on('data', (d: Buffer) => {
+    serverProc.stdout?.on('data', () => { /* drain so a chatty server never blocks on a full pipe */ });
+    serverProc.stderr?.on('data', (d: Buffer) => {
       const msg = d.toString();
+      serverStderr = (serverStderr + msg).slice(-4000);
       if (msg.toLowerCase().includes('error') || msg.toLowerCase().includes('failed')) results.errors.push(`SERVER STDERR: ${msg.trim()}`);
     });
-    await new Promise(r => setTimeout(r, 3000));
+    serverProc.on('error', (e: Error) => { serverExited = true; results.errors.push(`SERVER SPAWN ERROR: ${e.message}`); });
+    serverProc.on('exit', () => { serverExited = true; });
+    const ready = await waitForServer(port, () => serverExited);
+    if (!ready) {
+      const why = `Server not ready on port ${port}${serverExited ? ' (exited early)' : ' (timed out)'}${serverStderr ? `: ${serverStderr.slice(-300).trim()}` : ''}`;
+      results.errors.push(why);
+      log({ level: 'warn', source: 'codeGenerator', msg: `[AUTOMATION] ${why}` });
+      return results;
+    }
     const testOutput = await new Promise<{ out: string; err: string; exitCode: number | null }>((resolve) => {
       let out = '', err = '';
-      const testProc = spawn(process.execPath, ['_automation.js'], { cwd: projectDir, env: { ...process.env, PORT: '3000' }, timeout: 60000 });
-      testProc.stdout.on('data', c => { out += c; process.stdout.write(c); });
-      testProc.stderr.on('data', c => { err += c; });
-      const t = setTimeout(() => { testProc.kill('SIGKILL'); }, 60000);
-      testProc.on('close', code => { clearTimeout(t); resolve({ out, err, exitCode: code }); });
+      let t: NodeJS.Timeout | undefined;
+      const done = (r: { out: string; err: string; exitCode: number | null }): void => {
+        if (t) clearTimeout(t);
+        resolve(r);
+      };
+      const testProc = spawn(process.execPath, ['_automation.js'], { cwd: projectDir, env: { ...process.env, PORT: String(port) }, timeout: 60000 });
+      testProc.stdout?.on('data', (c: Buffer) => { out = (out + c.toString()).slice(-2_000_000); });
+      testProc.stderr?.on('data', (c: Buffer) => { err = (err + c.toString()).slice(-200_000); });
+      testProc.on('error', (e: Error) => done({ out, err: err + e.message, exitCode: null }));
+      t = setTimeout(() => { try { testProc.kill('SIGKILL'); } catch { /* gone */ } }, 60000);
+      testProc.on('close', code => done({ out, err, exitCode: code }));
     });
     const passMatch = testOutput.out.match(/Passed:\s*(\d+)/);
     const failMatch = testOutput.out.match(/Failed:\s*(\d+)/);
@@ -554,17 +611,19 @@ async function runFullAutomationTests(projectDir: string, entryPoint: string, fi
     results.errors.push(`Automation runner error: ${(e as Error).message}`);
      log({ level: 'warn', source: 'codeGenerator', msg: `[AUTOMATION] Runner error: ${(e as Error).message}` });
   } finally {
-    if (serverProc && !serverProc.killed) {
-      serverProc.kill('SIGTERM');
-      await new Promise(r => setTimeout(r, 500));
-      if (!serverProc.killed) serverProc.kill('SIGKILL');
+    if (serverProc && serverProc.exitCode === null) {
+      try { serverProc.kill(); } catch { /* gone */ }
+      await new Promise(r => setTimeout(r, 400));
+      if (serverProc.exitCode === null) {
+        try { serverProc.kill('SIGKILL'); } catch { /* gone */ }
+      }
     }
   }
   return results;
 }
 
 async function oracleFixLoop(callChat: any, files: Record<string, string>, oracleTrace: string, opts: any): Promise<Record<string, string>> {
-  const currentFilesBlock = Object.entries(files).map(([fname, code]) => `\n${(code || '').slice(0, 2000)}\n`).join('\n\n');
+  const currentFilesBlock = Object.entries(files).map(([fname, code]) => `\n// FILE: ${fname}\n${(code || '').slice(0, 2000)}\n`).join('\n\n');
   const r = await callChat(
     [{ role: 'system', content:
         `You are a test-failure repair engine. Fix the code so all tests pass.\n\n${FILE_BLOCK_PROMPT}\n\n` +
@@ -609,8 +668,10 @@ export async function classifyTaskComplexity(callChat: any, task: string, opts: 
        { role: 'user', content: `Task: ${task}` }],
       false, null, { ...opts, think: false, samplingProfile: 'json' }
     );
-    const cleaned = (r.content || '').replace(/^```[a-z]*\n?/i, '').replace(/\n?```$/i, '').trim();
-    const p = JSON.parse(cleaned);
+    const p = parseModelJsonLogged<any>(r.content, 'GATE/classify');
+    if (!p) {
+      return { level: 'medium', backend: true, frontend: true, packages: [], reason: 'classifier returned unparseable JSON — defaulting to medium' };
+    }
     const level = ['small', 'medium', 'large'].includes(p.level) ? p.level : 'medium';
     return {
       level,
@@ -725,18 +786,13 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
     fs.mkdirSync(projectDir, { recursive: true });
     let buildCmds = '';
     const runCmds = `node ${architecture.entryPoint || 'server.js'}`;
-    for (const [fname, fcontent] of Object.entries(files)) {
-      const filePath = path.join(projectDir, fname);
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, fcontent || '', 'utf-8');
-    }
+    for (const [fname, fcontent] of Object.entries(files)) writeProjectFile(projectDir, fname, fcontent || '');
      log({ level: 'info', source: 'codeGenerator', msg: '[STEP 5] Static Analysis...' });
     let staticIssues = await staticAnalysisAgent(callChat, files, expandedTask, opts);
      log({ level: 'info', source: 'codeGenerator', msg: '[STEP 5b] Installing dependencies...' });
     try {
       if (fs.existsSync(path.join(projectDir, 'package.json'))) {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        require('child_process').execSync('npm install', { cwd: projectDir, stdio: 'pipe', timeout: 120_000 });
+        execSync('npm install', { cwd: projectDir, stdio: 'pipe', timeout: 120_000 });
         buildCmds = 'npm install';
          log({ level: 'info', source: 'codeGenerator', msg: '[STEP 5b] npm install succeeded' });
       }
@@ -747,10 +803,8 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
      log({ level: 'info', source: 'codeGenerator', msg: '[STEP 6] Test Generation...' });
     const testOracle = await testGenerationAgent(callChat, files, expandedTask, architecture, opts);
     if (testOracle?.testCode) {
-      const testPath = path.join(projectDir, testOracle.testFile || '_tests.js');
-      fs.mkdirSync(path.dirname(testPath), { recursive: true });
-      fs.writeFileSync(testPath, testOracle.testCode, 'utf-8');
-      files[path.relative(projectDir, testPath)] = testOracle.testCode;
+      const testName = testOracle.testFile || '_tests.js';
+      if (writeProjectFile(projectDir, testName, testOracle.testCode)) files[testName] = testOracle.testCode;
     }
     const automationScript = generateAutomationScript(files, architecture, expandedTask);
     const automationPath = path.join(projectDir, '_automation.js');
@@ -760,7 +814,8 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
     let syntaxPassed = true;
     for (const [fname] of Object.entries(files)) {
       if (fname.startsWith('_')) continue;
-      const filePath = path.join(projectDir, fname);
+      let filePath: string;
+      try { filePath = safeJoin(projectDir, fname); } catch { continue; }
       if (!fs.existsSync(filePath)) continue;
       const chk = checkSyntaxAST(filePath);
       if (!chk.valid) { syntaxPassed = false; execErrorMsg += `[Syntax Error in ${fname}]:\n${chk.error}\n\n`; }
@@ -768,18 +823,14 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
     if (!syntaxPassed) {
        log({ level: 'warn', source: 'codeGenerator', msg: '[STEP 5] Syntax errors — routing to debugger' });
       files = await debuggingAgent(callChat, files, [execErrorMsg], expandedTask, opts);
-      for (const [fname, fcontent] of Object.entries(files)) {
-        const fp2 = path.join(projectDir, fname);
-        fs.mkdirSync(path.dirname(fp2), { recursive: true });
-        fs.writeFileSync(fp2, fcontent || '', 'utf-8');
-      }
+      for (const [fname, fcontent] of Object.entries(files)) writeProjectFile(projectDir, fname, fcontent || '');
     }
     for (let bugIter = 1; bugIter <= maxBugFixLoops; bugIter++) {
        log({ level: 'info', source: 'codeGenerator', msg: `[STEP 7] Bug Fix Loop ${bugIter}/${maxBugFixLoops}...` });
       let runtimeErr = '';
       try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        require('child_process').execSync(`node --check "${path.join(projectDir, architecture.entryPoint || 'server.js')}"`, { stdio: 'pipe' });
+        const entryPath = safeJoin(projectDir, architecture.entryPoint || 'server.js');
+        execFileSync(process.execPath, ['--check', entryPath], { stdio: 'pipe', timeout: 30_000 });
       } catch (e) {
         runtimeErr = ((e as any).stderr ? (e as any).stderr.toString() : '') + ((e as Error).message || '');
       }
@@ -793,11 +844,7 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
       }
       const before = JSON.stringify(files);
       files = await debuggingAgent(callChat, files, allErrors, expandedTask, opts);
-      for (const [fname, fcontent] of Object.entries(files)) {
-        const fp3 = path.join(projectDir, fname);
-        fs.mkdirSync(path.dirname(fp3), { recursive: true });
-        fs.writeFileSync(fp3, fcontent || '', 'utf-8');
-      }
+      for (const [fname, fcontent] of Object.entries(files)) writeProjectFile(projectDir, fname, fcontent || '');
       if (JSON.stringify(files) === before) {
         log({ level: 'warn', source: 'codeGenerator', msg: `[STEP 7] debugger made no changes on iteration ${bugIter} — stopping loop (stuck)` });
         break;
@@ -828,9 +875,7 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
       files = await oracleFixLoop(callChat, files, automationTestResults.errors.join('\n'), opts);
       for (const [fname, fcontent] of Object.entries(files)) {
         if (fname === '_automation.js') continue;
-        const fp4 = path.join(projectDir, fname);
-        fs.mkdirSync(path.dirname(fp4), { recursive: true });
-        fs.writeFileSync(fp4, fcontent || '', 'utf-8');
+        writeProjectFile(projectDir, fname, fcontent || '');
       }
       try {
         automationTestResults = await runFullAutomationTests(projectDir, architecture.entryPoint || 'server.js', files, architecture, expandedTask, buildCmds, runCmds);
@@ -840,11 +885,7 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
        log({ level: 'info', source: 'codeGenerator', msg: '[STEP 11] Deployment Artifacts...' });
       const deployFiles = await deploymentAgent(callChat, files, expandedTask, projectDir, opts);
       Object.assign(files, deployFiles);
-      for (const [fname, fcontent] of Object.entries(deployFiles)) {
-        const fp5 = path.join(projectDir, fname);
-        fs.mkdirSync(path.dirname(fp5), { recursive: true });
-        fs.writeFileSync(fp5, fcontent || '', 'utf-8');
-      }
+      for (const [fname, fcontent] of Object.entries(deployFiles)) writeProjectFile(projectDir, fname, fcontent || '');
     }
      log({ level: 'info', source: 'codeGenerator', msg: '[STEP 12] Continuous Feedback Loop...' });
     for (let feedbackIter = 1; feedbackIter <= maxFeedbackLoops; feedbackIter++) {
@@ -853,9 +894,7 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
       files = updatedFiles;
       for (const [fname, fcontent] of Object.entries(files)) {
         if (fname === '_automation.js') continue;
-        const fp6 = path.join(projectDir, fname);
-        fs.mkdirSync(path.dirname(fp6), { recursive: true });
-        fs.writeFileSync(fp6, fcontent || '', 'utf-8');
+        writeProjectFile(projectDir, fname, fcontent || '');
       }
       if (done) break;
     }
@@ -866,9 +905,7 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
       files = await debuggingAgent(callChat, files, remainingImgIssues.map(i => `[ASSET] ${i.file}: ${i.match || i.ref} — REPLACE WITH INLINE SVG`), expandedTask, opts);
       for (const [fname, fcontent] of Object.entries(files)) {
         if (fname === '_automation.js') continue;
-        const fp7 = path.join(projectDir, fname);
-        fs.mkdirSync(path.dirname(fp7), { recursive: true });
-        fs.writeFileSync(fp7, fcontent || '', 'utf-8');
+        writeProjectFile(projectDir, fname, fcontent || '');
       }
     }
     log({ level: 'info', source: 'codeGenerator', msg: '[FINAL] Extracting artifacts...' });
@@ -877,7 +914,8 @@ export async function generateAndRunProject(callChat: any, task: string, opts: a
       const parts = fname.split(/[/\\]/);
       if (parts.some(p => excluded.has(p))) continue;
       if (excluded1.has(path.basename(fname))) continue;
-      const finalPath = path.join(projectDir, fname);
+      let finalPath: string;
+      try { finalPath = safeJoin(projectDir, fname); } catch { continue; }
       if (fs.existsSync(finalPath)) {
         try { finalFilesMap[fname] = fs.readFileSync(finalPath, 'utf-8'); } catch { /* ignore */ }
       }

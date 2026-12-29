@@ -17,14 +17,24 @@ export function parseDataType(text, dataType) {
             return matches ? parseFloat(matches[matches.length - 1] ?? '0') : 0.0;
         }
         case 'boolean': {
-            const l = t.toLowerCase().trim();
-            const trueSignals = ['true', 'yes', '1', 'correct', 'valid'];
-            const falseSignals = ['false', 'no', '0', 'incorrect', 'invalid'];
-            if (trueSignals.some(s => l.endsWith(s)))
-                return true;
-            if (falseSignals.some(s => l.endsWith(s)))
+            // whole-word matching only: "invalid" ends with "valid" and "10" ends
+            // with "0", so suffix checks flip answers backwards
+            const l = t.toLowerCase();
+            if (/\b(?:not|never|no)\b[\s-]*(?:true|yes|correct|valid|right|1)\b/.test(l))
                 return false;
-            return l.includes('true') && !l.match(/\b(not|never|isn't|false)\b/);
+            if (/\b(?:false|incorrect|invalid|wrong|untrue|nope)\b/.test(l))
+                return false;
+            if (/\b(?:true|yes|correct|valid|right|1)\b/.test(l))
+                return true;
+            return false;
+        }
+        case 'json': {
+            try {
+                return extractJSON(t);
+            }
+            catch {
+                return t;
+            }
         }
         default:
             return t;
@@ -41,6 +51,14 @@ export function extractJSON(text) {
         catch (e) {
             throw new Error(`JSON boundary extraction failed: ${e.message}`);
         }
+    }
+    const firstBracket = clean.indexOf('[');
+    const lastBracket = clean.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+        try {
+            return JSON.parse(clean.substring(firstBracket, lastBracket + 1));
+        }
+        catch { /* fall through to the plain parse */ }
     }
     return JSON.parse(stripCodeFences(clean));
 }

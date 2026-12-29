@@ -2,6 +2,47 @@
 // graph-based agent runtime. a "program" is a JSON object of named nodes
 // + a starting node; each node advances the shared `state` and picks the next.
 // all engine/tool/js work goes through the shared ctx — no direct ollama.
+
+// state still crosses JSON boundaries in the worker pool and prompts, so a
+// cycle is rejected up front with a readable error instead of blowing up mid-run
+function hasCycle(value, stack = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return false;
+  if (stack.has(value)) return true;
+  stack.add(value);
+  let cyclic = false;
+  if (Array.isArray(value)) {
+    cyclic = value.some((v) => hasCycle(v, stack));
+  } else if (value instanceof Map) {
+    for (const [k, v] of value) {
+      if (hasCycle(k, stack) || hasCycle(v, stack)) {
+        cyclic = true;
+        break;
+      }
+    }
+  } else if (value instanceof Set) {
+    for (const v of value) {
+      if (hasCycle(v, stack)) {
+        cyclic = true;
+        break;
+      }
+    }
+  } else if (
+    !(value instanceof Date) &&
+    !(value instanceof RegExp) &&
+    !ArrayBuffer.isView(value) &&
+    !(value instanceof ArrayBuffer)
+  ) {
+    for (const k of Object.keys(value)) {
+      if (hasCycle(value[k], stack)) {
+        cyclic = true;
+        break;
+      }
+    }
+  }
+  stack.delete(value);
+  return cyclic;
+}
+
 class AgentRuntime {
   constructor(ctx) {
     this.ctx = ctx;
@@ -209,8 +250,12 @@ class AgentRuntime {
   }
 
   async _execTry(node, state, ctx) {
+    // a successful try node clears any caught flag an earlier failure left
+    delete state.__tryCaught;
     try {
-      return await this._runGraph(node.body, state, ctx);
+      const out = await this._runGraph(node.body, state, ctx);
+      delete state.__tryCaught;
+      return out;
     } catch (err) {
       const patch = {};
       patch[storeAs_try(node)] = { error: err.message };
@@ -245,7 +290,7 @@ class AgentRuntime {
     // full state snapshot before the generator runs. each trial restores
     // everything the generator touched — no leaked keys from attempt N
     // polluting attempt N+1
-    const snapshot = JSON.parse(JSON.stringify(state));
+    const snapshot = structuredClone(state);
     // episodic memory: every critique text, not just the latest verdict
     const feedbackHistory = [];
     // loop-managed keys survive the per-trial restore
@@ -258,7 +303,7 @@ class AgentRuntime {
         if (managed.has(k)) continue;
         delete state[k];
       }
-      Object.assign(state, JSON.parse(JSON.stringify(snapshot)));
+      Object.assign(state, structuredClone(snapshot));
       genCtx.done = false;
       genCtx.steps = 0;
       await this._runGraph(genEntry, state, genCtx);
@@ -319,11 +364,11 @@ class AgentRuntime {
 
   async _execParallel(node, state, ctx) {
     const nodeNames = node.nodes || [];
-    const stateCopy = JSON.parse(JSON.stringify(state));
+    const stateCopy = structuredClone(state);
 
     const results = await Promise.all(
       nodeNames.map(async (nodeName) => {
-        const branchState = JSON.parse(JSON.stringify(stateCopy));
+        const branchState = structuredClone(stateCopy);
         const branchCtx = {
           nodes: ctx.nodes,
           maxSteps: ctx.maxSteps,
@@ -342,12 +387,10 @@ class AgentRuntime {
       }),
     );
 
-    // merge child step counts/log into parent ctx
+    // merge child step counts/log into parent ctx. branch steps already hit
+    // pushLog inside _execNode, so only ctx.log needs the merge here.
     ctx.steps = results.reduce((m, r) => Math.max(m, r.steps), ctx.steps);
-    for (const r of results) {
-      ctx.log.push(...r.log);
-      for (const e of r.log) this.ctx.pushLog(e);
-    }
+    for (const r of results) ctx.log.push(...r.log);
 
     // merge new keys (anything not already in stateCopy)
     const patch = {};
@@ -531,8 +574,33 @@ class AgentRuntime {
   }
 
   async run(program, onStep) {
-    const nodes = program.nodes || {};
-    const state = JSON.parse(JSON.stringify(program.state || {}));
+    const nodes = program?.nodes || {};
+    if (hasCycle(program?.state || {})) {
+      return {
+        output: null,
+        state: {},
+        steps: 0,
+        log: [],
+        aborted: true,
+        error: 'program.state contains a circular reference; state must be a tree',
+        durationMs: 0,
+      };
+    }
+    let state;
+    try {
+      // structuredClone keeps Date/Buffer/Map intact (JSON round-trip did not)
+      state = structuredClone(program?.state || {});
+    } catch (e) {
+      return {
+        output: null,
+        state: {},
+        steps: 0,
+        log: [],
+        aborted: true,
+        error: `program.state is not cloneable: ${e.message}`,
+        durationMs: 0,
+      };
+    }
     const entry = program.entry || Object.keys(nodes)[0];
     const maxSteps = Math.min(program.maxSteps || 200, 2000);
     const maxLoopIterations = Math.min(program.maxLoopIterations || 50, 500);

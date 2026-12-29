@@ -10,12 +10,17 @@ import { messagesToText } from './dataTypes.js';
 type Candidate = { id: string; parent: string | null; operator: string; systemPrompt: string; n: number; names: string[]; thinkers: string[]; tone: string; outputs?: Record<string, string>; score?: { aggregate: number; detail: unknown[]; totalWeight: number; totalWeighted: number }; fitness?: number | null; [k: string]: unknown };
 type CallChat = (msgs: ChatMessage[], stream: boolean, onChunk: null, opts: Record<string, unknown>) => Promise<{ content: string }>;
 type ChatMessage = { role: string; content: string };
-type EvolveOpts = { popSize?: number; generations?: number; bench?: typeof BENCH; oodBench?: typeof BENCH | null; dataDir?: string; runId?: string; tournamentK?: number; seedPrompt?: string; [k: string]: unknown };
+type EvolveOpts = { popSize?: number; generations?: number; bench?: typeof BENCH; oodBench?: typeof BENCH | null; dataDir?: string; runId?: string; tournamentK?: number; seedPrompt?: string; verbose?: boolean; log?: boolean; [k: string]: unknown };
 
 let _idSeq = 0;
 function nextId(prefix: string): string {
   _idSeq++;
   return `${prefix}-${String(_idSeq).padStart(4, '0')}`;
+}
+
+// library calls stay quiet; scripts opt in with verbose: true
+function wantsLog(opts: Record<string, unknown>): boolean {
+  return opts.verbose === true || Boolean(opts.log);
 }
 
 function seedPopulation(n: number, rand: () => number = Math.random): Candidate[] {
@@ -102,19 +107,21 @@ async function evalCandidate(callChat: CallChat, candidate: Candidate, bench: ty
     ];
     try {
       const t0 = Date.now();
+      const temp = item.kind === 'code' ? 0.1 : 0.4;
       const r = await callChat(msgs, false, null, {
         ...opts,
         think: false,
         autoSystemPrompt: false,
         samplingProfile: item.kind === 'code' ? 'code' : 'reasoning',
-        temperature: item.kind === 'code' ? 0.1 : 0.4
+        temperature: temp,
+        options: { ...((opts.options as Record<string, unknown>) || {}), temperature: temp }
       });
       const dt = Date.now() - t0;
       outputs[item.id] = r.content || '';
-      if (process.stdout?.write) process.stdout.write(`  [eval] ${candidate.id} ${item.id} (${item.kind}) ${dt}ms len=${outputs[item.id].length}\n`);
+      if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`  [eval] ${candidate.id} ${item.id} (${item.kind}) ${dt}ms len=${outputs[item.id].length}\n`);
     } catch (e) {
       outputs[item.id] = `__ERROR__: ${(e as Error).message}`;
-      if (process.stdout?.write) process.stdout.write(`  [eval] ${candidate.id} ${item.id} ERR: ${(e as Error).message}\n`);
+      if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`  [eval] ${candidate.id} ${item.id} ERR: ${(e as Error).message}\n`);
     }
   }
   const score = await scoreAgainstBench(callChat, outputs, items, opts);
@@ -218,7 +225,7 @@ async function evolvePrompts(callChat: CallChat, opts: EvolveOpts = {}): Promise
       })), null, 2), 'utf-8');
     const best = population[0];
     const median = population[Math.floor(population.length / 2)].fitness as number;
-    if (process.stdout?.write) process.stdout.write(`[evolve] gen ${log.gen}  best=${(best.fitness as number).toFixed(3)} (${best.id})  median=${median.toFixed(3)}  op=${best.operator || 'seed'}\n`);
+    if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`[evolve] gen ${log.gen}  best=${(best.fitness as number).toFixed(3)} (${best.id})  median=${median.toFixed(3)}  op=${best.operator || 'seed'}\n`);
   }
 
   let best = population[0];
@@ -228,9 +235,9 @@ async function evolvePrompts(callChat: CallChat, opts: EvolveOpts = {}): Promise
       const r = await evalCandidate(callChat, best, bench, opts);
       best.fitness = r.score.aggregate;
       best.score = r.score;
-      if (process.stdout?.write) process.stdout.write(`[evolve] full-bank re-eval of best: ${(best.fitness as number).toFixed(3)}\n`);
+      if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`[evolve] full-bank re-eval of best: ${(best.fitness as number).toFixed(3)}\n`);
     } catch (e) {
-      if (process.stdout?.write) process.stdout.write(`[evolve] full-bank re-eval failed: ${(e as Error).message}\n`);
+      if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`[evolve] full-bank re-eval failed: ${(e as Error).message}\n`);
     }
   }
   let oodScore: number | null = null;
@@ -239,11 +246,11 @@ async function evolvePrompts(callChat: CallChat, opts: EvolveOpts = {}): Promise
       const r = await evalCandidate(callChat, best, oodBench, opts);
       oodScore = r.score.aggregate;
       const gap = (best.fitness as number) - oodScore;
-      if (process.stdout?.write) process.stdout.write(`[evolve] OOD fitness: ${oodScore.toFixed(3)}  gap: ${gap.toFixed(3)}${gap > 0.20 ? '  overfit' : '  generalizes'}\n`);
+      if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`[evolve] OOD fitness: ${oodScore.toFixed(3)}  gap: ${gap.toFixed(3)}${gap > 0.20 ? '  overfit' : '  generalizes'}\n`);
       fs.writeFileSync(path.join(runDir, 'ood-score.json'),
         JSON.stringify({ idFitness: best.fitness, oodFitness: oodScore, gap, detail: r.score.detail }, null, 2), 'utf-8');
     } catch (e) {
-      if (process.stdout?.write) process.stdout.write(`[evolve] OOD probe failed: ${(e as Error).message}\n`);
+      if (wantsLog(opts) && process.stdout?.write) process.stdout.write(`[evolve] OOD probe failed: ${(e as Error).message}\n`);
     }
   }
   const finalSummary = {

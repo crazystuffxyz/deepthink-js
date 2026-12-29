@@ -5,24 +5,60 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+// these names sit on Object.prototype, never let a namespace or key use them
+const RESERVED = new Set(['__proto__', 'prototype', 'constructor']);
+
+function isReserved(name) {
+  return RESERVED.has(String(name));
+}
+
+function reservedError(namespace, key) {
+  if (isReserved(namespace)) return `reserved namespace name: ${String(namespace)}`;
+  if (isReserved(key)) return `reserved key name: ${String(key)}`;
+  return null;
+}
+
+function nsMap() {
+  return Object.create(null);
+}
+
+function isExpired(entry, now = Date.now()) {
+  return !!(entry && entry.ttlMs && now - entry.ts > entry.ttlMs);
+}
+
+// one freshness check so get/list/search/gc all agree
+function _alive(entry, now = Date.now()) {
+  return !!entry && typeof entry === 'object' && !isExpired(entry, now);
+}
+
 export class MemoryStore {
   // ~256kb of json per value — enough for agent notes, not whole files
   static MAX_VALUE_BYTES = 256 * 1024;
 
   constructor(storePath) {
     this.path = storePath;
-    this.data = { namespaces: {} };
+    this.data = { namespaces: nsMap() };
     this._load();
   }
 
   _load() {
+    this.data = { namespaces: nsMap() };
     try {
-      if (fs.existsSync(this.path)) {
-        this.data = JSON.parse(fs.readFileSync(this.path, 'utf8'));
-        if (!this.data.namespaces) this.data.namespaces = {};
+      if (!fs.existsSync(this.path)) return;
+      const raw = JSON.parse(fs.readFileSync(this.path, 'utf8'));
+      const namespaces = nsMap();
+      for (const [ns, entries] of Object.entries((raw && raw.namespaces) || {})) {
+        if (isReserved(ns) || !entries || typeof entries !== 'object') continue;
+        const map = nsMap();
+        for (const [k, entry] of Object.entries(entries)) {
+          if (isReserved(k)) continue;
+          map[k] = entry;
+        }
+        namespaces[ns] = map;
       }
+      this.data = { namespaces };
     } catch {
-      this.data = { namespaces: {} };
+      this.data = { namespaces: nsMap() };
     }
   }
 
@@ -35,12 +71,19 @@ export class MemoryStore {
     }
   }
 
-  _ns(ns) {
-    if (!this.data.namespaces[ns]) this.data.namespaces[ns] = {};
-    return this.data.namespaces[ns];
+  _ns(ns, create = true) {
+    if (isReserved(ns)) return null;
+    const all = this.data.namespaces;
+    if (!Object.prototype.hasOwnProperty.call(all, ns)) {
+      if (!create) return null;
+      all[ns] = nsMap();
+    }
+    return all[ns];
   }
 
   set(namespace, key, value, { ttlMs } = {}) {
+    const bad = reservedError(namespace, key);
+    if (bad) return { ok: false, error: bad };
     // hard cap so a 50mb dump can't freeze the event loop on every save
     let raw;
     try {
@@ -61,10 +104,12 @@ export class MemoryStore {
   }
 
   get(namespace, key) {
-    const n = this._ns(namespace);
+    if (isReserved(namespace) || isReserved(key)) return null;
+    const n = this._ns(namespace, false);
+    if (!n) return null;
     const entry = n[key];
     if (!entry) return null;
-    if (entry.ttlMs && Date.now() - entry.ts > entry.ttlMs) {
+    if (!_alive(entry)) {
       delete n[key];
       this._save();
       return null;
@@ -77,30 +122,44 @@ export class MemoryStore {
   }
 
   delete(namespace, key) {
-    const n = this._ns(namespace);
-    const had = key in n;
-    delete n[key];
-    this._save();
+    const bad = reservedError(namespace, key);
+    if (bad) return { ok: false, error: bad, key, namespace };
+    const n = this._ns(namespace, false);
+    if (!n) return { ok: false, key, namespace };
+    const had = Object.prototype.hasOwnProperty.call(n, key);
+    if (had) {
+      delete n[key];
+      this._save();
+    }
     return { ok: had, key, namespace };
   }
 
   list(namespace) {
-    const n = this._ns(namespace);
-    return Object.keys(n).map((k) => ({
-      key: k,
-      ts: n[k].ts,
-      ttlMs: n[k].ttlMs,
-      hash: n[k].hash,
-    }));
+    if (isReserved(namespace)) return [];
+    const n = this._ns(namespace, false);
+    if (!n) return [];
+    const now = Date.now();
+    return Object.keys(n)
+      .filter((k) => _alive(n[k], now))
+      .map((k) => ({
+        key: k,
+        ts: n[k].ts,
+        ttlMs: n[k].ttlMs,
+        hash: n[k].hash,
+      }));
   }
 
   // substring "search" — real vector search would plug an embedding here.
   // good enough for short agent memory.
   search(namespace, query, limit = 10) {
-    const n = this._ns(namespace);
+    if (isReserved(namespace)) return [];
+    const n = this._ns(namespace, false);
+    if (!n) return [];
     const q = String(query || '').toLowerCase();
+    const now = Date.now();
     const out = [];
     for (const [k, entry] of Object.entries(n)) {
+      if (!_alive(entry, now)) continue;
       const hay = (k + ' ' + JSON.stringify(entry.value)).toLowerCase();
       if (!q || hay.includes(q)) {
         out.push({ key: k, value: entry.value, ts: entry.ts, score: q ? _score(hay, q) : 1 });
@@ -112,11 +171,18 @@ export class MemoryStore {
 
   // dedupe by content hash before storing
   setDedup(namespace, key, value, opts) {
-    const h = _hash(value);
+    const bad = reservedError(namespace, key);
+    if (bad) return { ok: false, error: bad };
+    let h;
+    try {
+      h = _hash(value);
+    } catch (e) {
+      return { ok: false, error: 'value not serializable: ' + e.message };
+    }
     const n = this._ns(namespace);
     const now = Date.now();
     for (const [k, entry] of Object.entries(n)) {
-      if (entry.ttlMs && now - entry.ts > entry.ttlMs) continue;
+      if (!_alive(entry, now)) continue;
       if (entry.hash === h && k !== key) {
         return { ok: true, deduped: true, existingKey: k };
       }
@@ -129,10 +195,11 @@ export class MemoryStore {
     let removed = 0;
     const now = Date.now();
     for (const ns of Object.keys(this.data.namespaces)) {
-      for (const k of Object.keys(this.data.namespaces[ns])) {
-        const e = this.data.namespaces[ns][k];
-        if (e.ttlMs && now - e.ts > e.ttlMs) {
-          delete this.data.namespaces[ns][k];
+      const n = this.data.namespaces[ns];
+      if (!n || typeof n !== 'object') continue;
+      for (const k of Object.keys(n)) {
+        if (!_alive(n[k], now)) {
+          delete n[k];
           removed++;
         }
       }
@@ -166,34 +233,33 @@ function missing(args, ...keys) {
 }
 
 async function deepthink_memory_set(args, ctx) {
-  const err = missing(args, 'namespace', 'key', 'value');
+  const err = missing(args, 'key', 'value');
   if (err) return { ok: false, error: err };
-  if (args.dedup) return ctx.memory.setDedup(args.namespace, args.key, args.value, { ttlMs: args.ttlMs });
-  return ctx.memory.set(args.namespace, args.key, args.value, { ttlMs: args.ttlMs });
+  const namespace = args.namespace || 'default';
+  if (args.dedup) return ctx.memory.setDedup(namespace, args.key, args.value, { ttlMs: args.ttlMs });
+  return ctx.memory.set(namespace, args.key, args.value, { ttlMs: args.ttlMs });
 }
 
 async function deepthink_memory_get(args, ctx) {
-  const err = missing(args, 'namespace', 'key');
+  const err = missing(args, 'key');
   if (err) return { ok: false, error: err };
-  return { ok: true, value: ctx.memory.get(args.namespace, args.key) };
+  return { ok: true, value: ctx.memory.get(args.namespace || 'default', args.key) };
 }
 
 async function deepthink_memory_search(args, ctx) {
-  const err = missing(args, 'namespace');
-  if (err) return { ok: false, error: err };
-  return { ok: true, results: ctx.memory.search(args.namespace, args.query, args.limit || 10) };
+  const namespace = args.namespace || 'default';
+  return { ok: true, results: ctx.memory.search(namespace, args.query, args.limit || 10) };
 }
 
 async function deepthink_memory_list(args, ctx) {
-  const err = missing(args, 'namespace');
-  if (err) return { ok: false, error: err };
-  return { ok: true, keys: ctx.memory.list(args.namespace) };
+  const namespace = args.namespace || 'default';
+  return { ok: true, keys: ctx.memory.list(namespace) };
 }
 
 async function deepthink_memory_delete(args, ctx) {
-  const err = missing(args, 'namespace', 'key');
+  const err = missing(args, 'key');
   if (err) return { ok: false, error: err };
-  return ctx.memory.delete(args.namespace, args.key);
+  return ctx.memory.delete(args.namespace || 'default', args.key);
 }
 
 async function deepthink_memory_gc(args, ctx) {

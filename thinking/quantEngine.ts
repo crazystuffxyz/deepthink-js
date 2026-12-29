@@ -287,8 +287,31 @@ export function runQuantModel(claims: string[], rawTexts: string[] = []): QuantM
   };
   // same claims-first rule as the implied price: a raw-sourced range is
   // stale (extraction dropped it) — it must not reject a quoted price.
-  const rangeFromClaims = rangeRe.map((r) => text.match(r)).find(validRange);
-  const rangeM = rangeFromClaims ?? rangeRe.map((r) => raw.match(r)).find(validRange);
+  const findRange = (src: string): RegExpMatchArray | null => {
+    // walk every match: a dated first hit ("52-week range as of 2026-08-10")
+    // captures the date components and must not hide the real pair
+    for (const r of rangeRe) {
+      const g = new RegExp(r.source, r.flags.replace(/g/g, '') + 'g');
+      let m: RegExpExecArray | null;
+      while ((m = g.exec(src)) !== null) {
+        if (validRange(m)) return m;
+        if (m.index === g.lastIndex) g.lastIndex++;
+      }
+    }
+    const anchor = /52[- ]?week|52week/i.exec(src);
+    if (anchor) {
+      const tail = src.slice(anchor.index, anchor.index + 240);
+      const pairRe = /\$?([\d,]+\.\d+)\s*(?:to|and|–|—|-)\s*\$?([\d,]+\.\d+)/gi;
+      let p: RegExpExecArray | null;
+      while ((p = pairRe.exec(tail)) !== null) {
+        if (validRange(p)) return p;
+        if (p.index === pairRe.lastIndex) pairRe.lastIndex++;
+      }
+    }
+    return null;
+  };
+  const rangeFromClaims = findRange(text);
+  const rangeM = rangeFromClaims ?? findRange(raw);
   if (price != null && rangeM && rangeFromClaims) {
     const lo = parseFloat(rangeM[1].replace(/,/g, ''));
     const hi = parseFloat(rangeM[2].replace(/,/g, ''));
@@ -338,7 +361,7 @@ export function runQuantModel(claims: string[], rawTexts: string[] = []): QuantM
         // EPS value is never followed by % within a few chars, and a longer
         // window crosses into the NEXT claim ("...$6.53. Revenue grew 50%")
         // and sees its %.
-        const after = text.slice(mm.index + mm[0].length, mm.index + mm[0].length + 8).toLowerCase();
+        const after = harvestText.slice(mm.index + mm[0].length, mm.index + mm[0].length + 8).toLowerCase();
         if (/%/.test(after) || /growth|increase|cagr|rate|jump|surge|rise/.test(ctx)) continue;
         const quarterly = /q[1-4]|quarterly|quarter\b/.test(ctx) ? 1 : 0;
         const annual = /annual|full[- ]year|\bttm\b|trailing|fiscal year/.test(ctx) ? 1 : 0;
@@ -385,7 +408,24 @@ export function runQuantModel(claims: string[], rawTexts: string[] = []): QuantM
     /(?:beta|Beta|β)(?:\s*\([^)]*\)|[^0-9]){0,40}([\d.]+)/i,
     /([\d.]+)\s*(?:beta|Beta|β)/i,
   ]).filter((b) => b >= 0.2 && b <= 3.0));
-  const sigma = pct(harvestText.match(/(?:volatility|annualized volatility|vol(?!ume))[\s\S]{0,40}?([\d.]+)\s*%/i));
+  // volatility drag and implied volatility are other metrics, so scan every
+  // hit, skip those contexts and prefer an explicitly annualized match
+  const sigma = (() => {
+    const re = /(?:volatility|annualized volatility|vol(?!ume))[\s\S]{0,40}?([\d.]+)\s*%/gi;
+    const cands: { v: number; annualized: boolean }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(harvestText)) !== null) {
+      const pre = harvestText.slice(Math.max(0, m.index - 30), m.index).toLowerCase();
+      // keep the clause tight: "drag" sits in this match, "implied" just before it
+      const clause = (pre.split(/\n|\.(?=\s|$)|[!?](?=\s|$)/).pop() || '') + m[0].toLowerCase();
+      if (/drag/.test(m[0].toLowerCase()) || /\bimplied\b/.test(clause) || /historical\s+volatility\s*\(/.test(clause)) continue;
+      const v = parseFloat(m[1]) / 100;
+      if (isNaN(v) || v <= 0) continue;
+      cands.push({ v, annualized: /annuali[sz]ed\s+volatility/.test(clause) });
+    }
+    cands.sort((a, b) => Number(b.annualized) - Number(a.annualized));
+    return cands.length ? cands[0].v : null;
+  })();
   const rf = pct(harvestText.match(/(?:risk[- ]free rate|Rf|treasury)[^0-9]{0,30}([\d.]+)\s*%/i)) ?? RF_DEFAULT;
   const erp = pct(harvestText.match(/(?:equity risk premium|ERP|market risk premium)[^0-9]{0,30}([\d.]+)\s*%/i)) ?? ERP_DEFAULT;
 
@@ -461,9 +501,9 @@ export function runQuantModel(claims: string[], rawTexts: string[] = []): QuantM
     L.push(`**Discounted Cash Flow:** cannot compute — need ${missingBits} from sources.`);
   }
   if (expectedReturn != null && vol != null) {
-    L.push(`**Geometric Brownian Motion:** $dS_t = \\mu S_t dt + \\sigma S_t dW_t$ with $\\mu = ${(expectedReturn * 100).toFixed(1)}\\%$, $\\sigma = ${(vol * 100).toFixed(1)}\\%$. Ito's lemma on $f(S)=\\ln S$ gives the expected log-return $(\\mu - \\sigma^2/2) = ${(expectedLogReturn! * 100).toFixed(1)}\\%$ per year — the drift correction $\\sigma^2/2 = ${((vol * vol / 2) * 100).toFixed(1)}\\%$ is the volatility drag. Expected price in one year: $E[S_T] = S_0 e^{\\mu T} = $${expectedPrice != null ? '$' + expectedPrice.toFixed(2) : 'n/a'}.`);
+    L.push(`**Geometric Brownian Motion:** $dS_t = \\mu S_t dt + \\sigma S_t dW_t$ with $\\mu = ${(expectedReturn * 100).toFixed(1)}\\%$, $\\sigma = ${(vol * 100).toFixed(1)}\\%$. Ito's lemma on $f(S)=\\ln S$ gives the expected log-return $(\\mu - \\sigma^2/2) = ${(expectedLogReturn! * 100).toFixed(1)}\\%$ per year — the drift correction $\\sigma^2/2 = ${((vol * vol / 2) * 100).toFixed(1)}\\%$ is the volatility drag. Expected price in one year: $E[S_T] = S_0 e^{\\mu T} = ${expectedPrice != null ? '$' + expectedPrice.toFixed(2) : 'n/a'}.`);
     L.push(`**Risk-adjusted return:** Sharpe $= (\\mu - R_f)/\\sigma = ${(sharpe!.toFixed(2))}$.`);
-    L.push(`**Value at Risk (normal model):** 1-day 95\\% VaR $= 1.645 \\cdot \\sigma \\cdot P / \\sqrt{252} = $${var95_1d != null ? '$' + var95_1d.toFixed(2) : 'n/a'} (${vol * 100 >= 1 ? (var95_1d != null && price ? ((var95_1d / price) * 100).toFixed(2) + '\\%' : 'n/a') : 'n/a'}); 1-day 99\\% VaR $= $${var99_1d != null ? '$' + var99_1d.toFixed(2) : 'n/a'}; 1-year 95\\% VaR $= $${var95_1y != null ? '$' + var95_1y.toFixed(2) : 'n/a'}.`);
+    L.push(`**Value at Risk (normal model):** 1-day 95\\% VaR $= 1.645 \\cdot \\sigma \\cdot P / \\sqrt{252} = ${var95_1d != null ? '$' + var95_1d.toFixed(2) : 'n/a'} (${vol * 100 >= 1 ? (var95_1d != null && price ? ((var95_1d / price) * 100).toFixed(2) + '\\%' : 'n/a') : 'n/a'}); 1-day 99\\% VaR $= ${var99_1d != null ? '$' + var99_1d.toFixed(2) : 'n/a'}; 1-year 95\\% VaR $= ${var95_1y != null ? '$' + var95_1y.toFixed(2) : 'n/a'}.`);
   } else {
     L.push('**GBM/Ito:** cannot compute — need price and EPS from sources.');
   }

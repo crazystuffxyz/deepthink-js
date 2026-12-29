@@ -2,6 +2,8 @@
 // npm run proxy → http://127.0.0.1:8000/v1 (OpenAI) + /v1/messages (Anthropic) + /mcp (MCP)
 import Fastify from 'fastify';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { TraceStore } from '../dist/index.js';
 import { attachMcpRoutes, destroyEngines, getEngine } from './mcp.js';
 
@@ -72,7 +74,7 @@ function systemOf(messages) {
 }
 
 function clampNum(v, fallback, min, max) {
-  const n = Number(v);
+  let n = Number(v);
   if (!Number.isFinite(n)) n = Number(fallback);
   if (!Number.isFinite(n)) return min;
   return Math.max(min, Math.min(max, Math.round(n)));
@@ -113,6 +115,34 @@ function err(reply, code, message, type) {
   return reply.code(code).send({ error: { message, type, param: null, code: null } });
 }
 
+function answerText(answer) {
+  return typeof answer === 'object' && answer !== null ? JSON.stringify(answer) : String(answer);
+}
+
+// reject the await when the client disconnects instead of waiting out the engine
+function raceAbort(p, signal) {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(new Error('client disconnected'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error('client disconnected'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
+// one signal per request, tripped when the socket dies before the reply finishes
+function abortOnDisconnect(req, reply) {
+  const ac = new AbortController();
+  const kill = () => { if (!ac.signal.aborted) ac.abort(); };
+  reply.raw.once('close', () => { if (!reply.raw.writableEnded) kill(); });
+  req.raw.once('aborted', kill);
+  req.raw.once('error', kill);
+  return ac;
+}
+
 const sseHeaders = {
   'Content-Type': 'text/event-stream',
   'Cache-Control': 'no-cache',
@@ -121,6 +151,7 @@ const sseHeaders = {
 };
 
 function sseWrite(res, obj) {
+  if (res.destroyed || res.writableEnded) return;
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
 }
 
@@ -167,7 +198,8 @@ app.post('/v1/chat/completions', async (req, reply) => {
   const model = engine.model;
   const id = `chatcmpl-${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
-  const genOpts = { ...opts, systemPrompt: system, _trace: trace };
+  const ac = abortOnDisconnect(req, reply);
+  const genOpts = { ...opts, systemPrompt: system, autoSystemPrompt: true, _trace: trace, signal: ac.signal };
 
   inflight++;
   try {
@@ -175,29 +207,36 @@ app.post('/v1/chat/completions', async (req, reply) => {
       reply.hijack();
       reply.raw.writeHead(200, sseHeaders);
       startHeartbeat(reply.raw);
-      sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] });
-      if (wantTrace) {
-        sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { reasoning_content: traceSummary(trace) }, finish_reason: null }] });
-      }
-      await engine.generate(prompt, {
+      const delta = (d, finish = null) => sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: d, finish_reason: finish }] });
+      delta({ role: 'assistant', content: '' });
+      let streamed = false;
+      const answer = await raceAbort(engine.generate(prompt, {
         ...genOpts,
         onChunk: (chunk, meta) => {
           if (meta.kind !== 'content' || reply.raw.destroyed) return;
           const text = chunk.replace(MARKER, '');
           if (!text) return;
-          sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] });
+          streamed = true;
+          delta({ content: text });
         },
-      });
-      sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+      }), ac.signal);
+      if (ac.signal.aborted) return reply;
+      // non-stream fallback hands the answer back as a value, never as a chunk
+      if (!streamed) {
+        const text = answerText(answer).replace(MARKER, '');
+        if (text) delta({ content: text });
+      }
+      if (wantTrace) delta({ reasoning_content: traceSummary(trace) });
+      delta({}, 'stop');
       if (body.stream_options && body.stream_options.include_usage) {
         sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [], usage: usageOf(trace) });
       }
-      reply.raw.end('data: [DONE]\n\n');
+      if (!reply.raw.destroyed) reply.raw.end('data: [DONE]\n\n');
       return reply;
     }
 
-    const answer = await engine.generate(prompt, genOpts);
-    const text = typeof answer === 'object' && answer !== null ? JSON.stringify(answer) : String(answer);
+    const answer = await raceAbort(engine.generate(prompt, genOpts), ac.signal);
+    const text = answerText(answer);
     const payload = {
       id,
       object: 'chat.completion',
@@ -218,9 +257,15 @@ app.post('/v1/chat/completions', async (req, reply) => {
     if (stream) {
       // stream already hijacked — end it so the client sees a clean stop
       try {
-        sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
-        reply.raw.end('data: [DONE]\n\n');
+        if (!reply.raw.destroyed) {
+          sseWrite(reply.raw, { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+          reply.raw.end('data: [DONE]\n\n');
+        }
       } catch {}
+      return reply;
+    }
+    if (ac.signal.aborted || reply.raw.destroyed) {
+      try { reply.hijack(); } catch {}
       return reply;
     }
     return err(reply, 500, e.message, 'server_error');
@@ -247,7 +292,8 @@ app.post('/v1/messages', async (req, reply) => {
   const engine = getEngine(opts.model);
   const model = engine.model;
   const id = `msg_${randomUUID()}`;
-  const genOpts = { ...opts, systemPrompt: system, _trace: trace };
+  const ac = abortOnDisconnect(req, reply);
+  const genOpts = { ...opts, systemPrompt: system, autoSystemPrompt: true, _trace: trace, signal: ac.signal };
   // body.max_tokens is required by the real API but we don't cap the engine
 
   inflight++;
@@ -256,32 +302,42 @@ app.post('/v1/messages', async (req, reply) => {
       reply.hijack();
       reply.raw.writeHead(200, sseHeaders);
       startHeartbeat(reply.raw);
-      const ev = (obj) => reply.raw.write(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`);
+      const ev = (obj) => { if (!reply.raw.destroyed) reply.raw.write(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`); };
       ev({ type: 'message_start', message: { id, type: 'message', role: 'assistant', content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
-      if (wantTrace) {
-        ev({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: traceSummary(trace) } });
-        ev({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '' } });
-        ev({ type: 'content_block_stop', index: 0 });
-      }
-      ev({ type: 'content_block_start', index: wantTrace ? 1 : 0, content_block: { type: 'text', text: '' } });
-      await engine.generate(prompt, {
+      const textIndex = wantTrace ? 1 : 0;
+      if (wantTrace) ev({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } });
+      ev({ type: 'content_block_start', index: textIndex, content_block: { type: 'text', text: '' } });
+      let streamed = false;
+      const answer = await raceAbort(engine.generate(prompt, {
         ...genOpts,
         onChunk: (chunk, meta) => {
           if (meta.kind !== 'content' || reply.raw.destroyed) return;
           const text = chunk.replace(MARKER, '');
           if (!text) return;
-          ev({ type: 'content_block_delta', index: wantTrace ? 1 : 0, delta: { type: 'text_delta', text } });
+          streamed = true;
+          ev({ type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text } });
         },
-      });
-      ev({ type: 'content_block_stop', index: wantTrace ? 1 : 0 });
+      }), ac.signal);
+      if (ac.signal.aborted) return reply;
+      // non-stream fallback hands the answer back as a value, never as a chunk
+      if (!streamed) {
+        const text = answerText(answer).replace(MARKER, '');
+        if (text) ev({ type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text } });
+      }
+      if (wantTrace) {
+        // trace is only complete after generate resolves
+        ev({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: traceSummary(trace) } });
+        ev({ type: 'content_block_stop', index: 0 });
+      }
+      ev({ type: 'content_block_stop', index: textIndex });
       ev({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: usageOf(trace).completion_tokens } });
       ev({ type: 'message_stop' });
-      reply.raw.end();
+      if (!reply.raw.destroyed) reply.raw.end();
       return reply;
     }
 
-    const answer = await engine.generate(prompt, genOpts);
-    const text = typeof answer === 'object' && answer !== null ? JSON.stringify(answer) : String(answer);
+    const answer = await raceAbort(engine.generate(prompt, genOpts), ac.signal);
+    const text = answerText(answer);
     const usage = usageOf(trace);
     const content = [];
     if (wantTrace) content.push({ type: 'thinking', thinking: traceSummary(trace) });
@@ -304,8 +360,12 @@ app.post('/v1/messages', async (req, reply) => {
   } catch (e) {
     if (stream) {
       try {
-        reply.raw.end();
+        if (!reply.raw.destroyed) reply.raw.end();
       } catch {}
+      return reply;
+    }
+    if (ac.signal.aborted || reply.raw.destroyed) {
+      try { reply.hijack(); } catch {}
       return reply;
     }
     return reply.code(500).send({ type: 'error', error: { type: 'api_error', message: e.message }, request_id: id });
@@ -338,7 +398,13 @@ export function stopProxy() {
 }
 
 // CLI: node src/proxy.js
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).pop())) {
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  const a = path.resolve(process.argv[1]);
+  const b = fileURLToPath(import.meta.url);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+})();
+if (isMain) {
   startProxy().catch((e) => {
     console.error('proxy failed to start:', e);
     process.exit(1);

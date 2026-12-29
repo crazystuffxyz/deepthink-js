@@ -1,11 +1,15 @@
 # Benchmarks
 
 Public benchmark numbers for `deepthink-js` against
-`gemma4:31b-cloud` on Ollama. The harness is plain Node — no Python
-dependency. It pulls questions from public official sources (HuggingFace
-+ openai/grade-school-math github), runs each question through both
-**plain ollama** and **Deepthink** with `depth=3, checks=2`, then writes
-a per-row CSV and a summary JSON.
+`gemma4:31b-cloud` on Ollama. `run.js`, `freshRun.js`, `codingRun.js`,
+`gradeCheck.js` and `join.js` are plain Node. `all.js`, `checkModes.js` and
+`verify.js` check math answers with Python + sympy (the shared AST-safe
+`safe_parse`); when sympy is not installed, simple numeric answers fall back
+to the pure-Node evaluator and anything else reports `ok:false` with the
+reason instead of guessing. The harness pulls questions from public official
+sources (HuggingFace + openai/grade-school-math github), runs each question
+through both **plain ollama** and **Deepthink** with `depth=3, checks=2`,
+then writes a per-row CSV and a summary JSON.
 
 ## Datasets
 
@@ -33,7 +37,7 @@ python3 -c "import json,re; [(lambda r: print(json.dumps({'id':r['unique_id'],'s
 
 ```bash
 # one benchmark
-node scripts/benchmarks/run.js --bench aime2024 --depth 3 --checks 2 --out benchmarks/results_aime.csv
+node scripts/benchmarks/run.js --bench aime2024 --depth 3 --checks 2 --out benchmarks/results_aime2024.csv
 
 # all three, then join
 node scripts/benchmarks/run.js --bench gsm8k --depth 3 --checks 2 --out benchmarks/results_gsm8k.csv
@@ -41,9 +45,16 @@ node scripts/benchmarks/run.js --bench math500 --depth 3 --checks 2 --out benchm
 node scripts/benchmarks/join.js
 ```
 
-The `join.js` script concatenates the per-bench CSVs into
-`benchmarks/results.csv`, writes a summary JSON, and regenerates the
-README table at `benchmarks/results.table.md`.
+`join.js` expects per-bench files named `results_<bench>.csv` (`results_aime2024.csv`,
+`results_gsm8k.csv`, `results_math500.csv`); the bench name is read from the
+CSV's own `bench` column, so the file name must match the bench id used with
+`run.js --bench`. It concatenates them into `benchmarks/results.csv`, writes
+`benchmarks/results.summary.json`, and regenerates the README table at
+`benchmarks/results.table.md`.
+
+Proof contests (USAMO 2024, IMO 2024) produce `kind: "math-proof"` rows with
+no objective answer key. Those rows are ungraded (`graded: false`): keyword
+hits never count as solved, and they stay out of the accuracy denominator.
 
 ## Output
 

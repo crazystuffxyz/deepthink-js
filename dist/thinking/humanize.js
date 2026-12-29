@@ -1,21 +1,9 @@
 // thinking/humanize.ts
-// iterative humanize -> AI-check -> fix -> re-humanize until the detector
-// says 0% AI-ness. every pass is a separate LLM call so the loop is
-// observable and each stage can be tuned independently.
-//
-// stages per iteration:
-//   1. humanize  — rewrite with a human voice (vary sentence length, kill
-//      AI-tell words, add concrete texture, break perfect parallelism)
-//   2. integrity — AI compares original vs rewrite: grammar broken? content
-//      lost? facts/numbers/names changed? returns issues
-//   3. fix       — targeted replacements for the issues (no full rewrite)
-//   4. detect    — AI judge scores AI-ness 0-100 and lists the tells
-// loop until score <= threshold (default 0) or maxIterations.
-//
-// claim preservation is enforced structurally: every number, name, and date
-// in the original must survive into the final text (checked by the integrity
-// stage AND by a local regex sweep as a backstop).
+// loop per iteration: humanize, integrity check, fix, detector, until the
+// score is <= threshold or maxIterations. claims are checked against the
+// original text by the integrity stage and a local regex sweep.
 import { tryParseJsonSafe as parseJsonSafe } from '../parse/json.js';
+import { sourceTagRegex } from './citationIntegrity.js';
 import { z } from 'zod';
 const IntegritySchema = z.object({
     issues: z.array(z.object({
@@ -68,7 +56,7 @@ const FIX_SYS = `You are a careful editor. Apply ONLY the listed fixes to the te
 
 Output ONLY the complete corrected text. No preamble, no explanation.`;
 // plateau escalation: when the tells feedback converges above 0, the normal
-// humanizer has run out of moves — one radical persona rewrite transplants a
+// humanizer has run out of moves; one radical persona rewrite transplants a
 // completely different register (run 14: stuck at 15% with the standard
 // prompt). if the radical pass scores better, the loop keeps going.
 const RADICAL_SYS = `You are a specific human professional — a senior analyst at a boutique research firm writing a client memo at the end of a long day. Rewrite the text completely in your own voice, as if you typed it yourself at your desk.
@@ -116,14 +104,14 @@ Output ONLY valid JSON — no markdown fences, no prose:
 {"aiScore": 0-100, "tells": ["specific phrase or pattern that gave it away"], "verdict": "human|ai"}
 aiScore 0 = reads 100% human. aiScore 100 = reads 100% AI. A text whose prose reads like a specific person wrote it scores 0 — do not hedge with a floor score.`;
 function extractClaims(text) {
-    // numbers, percentages, dollar amounts, years, and [Source N] tags
+    // numbers, percentages, dollar amounts, years, and full [Source ...] tags
     const out = new Set();
     const patterns = [
         /\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, // 1,000,000
         /\b\d+(?:\.\d+)?%/g, // 12.5%, 42%
         /\b\d+(?:\.\d+)?\b/g, // 42, 3.5, 2024
         /\$\d+(?:\.\d+)?[bm]?\b/gi, // $12.8b
-        /\[Source \d+\]/g, // [Source 3]
+        sourceTagRegex(), // [Source 3], [Source 1, Source 2]
     ];
     for (const p of patterns) {
         for (const m of text.match(p) || [])
@@ -144,35 +132,44 @@ export async function humanizeText(callChat, text, opts = {}) {
     const threshold = opts.detectorThreshold ?? 0;
     const log = opts.log || (() => { });
     let current = String(text ?? '');
-    // the References section is metadata (titles, years, URLs) — the
-    // humanizer must never touch it. run 10: a rewrite dropped the whole
-    // References section and the integrity check only catches individual
-    // claims, so the report shipped without sources. split it off, humanize
-    // the body only, re-attach at the end.
+    // the References section is metadata (titles, years, URLs) and must not
+    // be touched; split it off, humanize the body only, re-attach at the end
+    // (run 10: a rewrite dropped the whole section and shipped no sources).
     const refIdx = current.search(/\n---\n## References|\n## References/i);
     const refTail = refIdx > -1 ? current.slice(refIdx) : '';
     if (refTail)
         current = current.slice(0, refIdx);
-    // run 22: claims were checked against the PREVIOUS iteration's text, so a
-    // number lost in iteration 1 was invisible to iteration 2's check — the
-    // loop could "succeed" with facts missing. check against the ORIGINAL
-    // every pass; the loop is not done while any claim is missing.
+    // claims are checked against the ORIGINAL every pass; run 22 showed a
+    // number lost in iteration 1 was invisible to iteration 2's check, so the
+    // loop could "succeed" with facts missing.
     const original = current;
     const history = [];
-    // best-text memory: run 17 oscillated 15 -> 92 -> 85 because every rewrite
-    // replaced the previous one even when it scored worse. keep the best-scoring
-    // COMPLETE text (all claims survived) and feed THAT back to the humanizer —
-    // the tells from the best pass are the most useful feedback anyway.
-    let best = { text: current, score: Infinity };
+    // best-text memory: run 17 oscillated 15 -> 92 -> 85 because a worse rewrite
+    // replaced the previous one. keep the best COMPLETE text and its historyIndex
+    // (score ties otherwise point at an unrelated earlier pass).
+    let best = { text: current, score: Infinity, historyIndex: -1 };
+    const complete = (t) => claimsSurvived(original, t).length === 0;
+    // single exit path: never ship a claims-losing draft, and report the score
+    // of the text actually returned
+    const finish = (iterations, lastScore) => {
+        const textOut = complete(current) ? current : best.text;
+        const isBest = textOut === best.text;
+        const finalScore = isBest ? (best.historyIndex >= 0 ? best.score : 100) : lastScore;
+        return {
+            text: textOut + refTail,
+            iterations,
+            finalScore,
+            history,
+            ok: complete(textOut) && finalScore <= threshold,
+        };
+    };
     for (let iter = 1; iter <= maxIterations; iter++) {
         log({ level: 'info', msg: `[humanize] iteration ${iter}/${maxIterations} — humanize pass`, source: 'humanize', ts: Date.now() });
-        // feedback loop: the previous detector pass told us exactly what reads
-        // as AI — hand those tells to the humanizer so it targets them instead
-        // of guessing blind every iteration.
+        // feedback loop: hand the detector's tells to the humanizer so it targets
+        // them instead of guessing blind. from the best text, use the best pass's
+        // tells; the last pass's tells describe a different (worse) text.
         const lastDet = history.at(-1);
-        // when working from the best text, feed the tells from the best pass —
-        // the last pass's tells describe a different (worse) text.
-        const bestDet = history.find((h) => h.aiScore === best.score);
+        const bestDet = best.historyIndex >= 0 ? history[best.historyIndex] : undefined;
         const tellsSource = (current === best.text && bestDet) ? bestDet : lastDet;
         const tellsNote = tellsSource && tellsSource.tells?.length
             ? `\n\nThe detector flagged these tells in the previous pass — eliminate them specifically:\n${tellsSource.tells.map((t) => `- ${t}`).join('\n')}`
@@ -183,13 +180,13 @@ export async function humanizeText(callChat, text, opts = {}) {
             log({ level: 'warn', msg: '[humanize] rewrite suspiciously short — keeping original', source: 'humanize', ts: Date.now() });
             rewritten = current;
         }
-        // integrity check: did the humanizer ruin anything?
+        // integrity check: did the humanizer ruin anything? judge against the
+        // ORIGINAL every pass so drift from an earlier iteration stays visible
         log({ level: 'info', msg: `[humanize] iteration ${iter} — integrity check`, source: 'humanize', ts: Date.now() });
-        const iR = await callChat([{ role: 'system', content: INTEGRITY_SYS }, { role: 'user', content: `ORIGINAL:\n${current}\n\n---\n\nREWRITE:\n${rewritten}` }], false, null, { ...opts, think: false, samplingProfile: 'json' });
+        const iR = await callChat([{ role: 'system', content: INTEGRITY_SYS }, { role: 'user', content: `ORIGINAL:\n${original}\n\n---\n\nREWRITE:\n${rewritten}` }], false, null, { ...opts, think: false, samplingProfile: 'json' });
         const integrity = parseJsonSafe(iR.content || '', IntegritySchema) || { issues: [], ok: true };
         const issues = Array.isArray(integrity.issues) ? integrity.issues : [];
-        // local backstop: claims must survive (vs the ORIGINAL, not the last
-        // iteration — a value lost once must be restored, not forgotten)
+        // local backstop: claims must survive vs the ORIGINAL, not the last pass
         const missingClaims = claimsSurvived(original, rewritten);
         if (missingClaims.length) {
             log({ level: 'warn', msg: `[humanize] ${missingClaims.length} claims lost in rewrite: ${missingClaims.slice(0, 5).join(', ')}`, source: 'humanize', ts: Date.now() });
@@ -203,8 +200,7 @@ export async function humanizeText(callChat, text, opts = {}) {
             // run 22: the fix model echoed the instruction ("Restore these exact
             // values into the text: 253,491, ...") into its output and the
             // detector scored the leak 0. strip instruction-echo lines, then
-            // re-check the claims actually survived — a fix that didn't restore
-            // them is not a fix.
+            // re-check the claims actually survived; a fix that lost them is no fix
             fixed = fixed.replace(/^restore these exact values into the text:.*$/gim, '').trim();
             if (fixed.length >= rewritten.length * 0.5) {
                 const stillMissing = claimsSurvived(original, fixed);
@@ -220,16 +216,16 @@ export async function humanizeText(callChat, text, opts = {}) {
         log({ level: 'info', msg: `[humanize] iteration ${iter} — detector`, source: 'humanize', ts: Date.now() });
         const dR = await callChat([{ role: 'system', content: DETECTOR_SYS }, { role: 'user', content: rewritten }], false, null, { ...opts, think: false, samplingProfile: 'json' });
         const det = parseJsonSafe(dR.content || '', DetectorSchema) || { aiScore: 100, tells: [], verdict: 'ai' };
-        // careful: Number(0) || 100 would turn a legit 0 into 100 — check null, not falsy
+        // check null, not falsy: Number(0) || 100 would turn a legit 0 into 100
         const score = Math.max(0, Math.min(100, det.aiScore == null ? 100 : Number(det.aiScore)));
         history.push({ iteration: iter, aiScore: score, tells: det.tells || [], issuesFixed: issues.length });
         log({ level: 'info', msg: `[humanize] iteration ${iter} — detector score: ${score} (verdict: ${det.verdict})`, source: 'humanize', ts: Date.now() });
-        if (score < best.score && !claimsSurvived(original, rewritten).length)
-            best = { text: rewritten, score };
+        if (score < best.score && complete(rewritten))
+            best = { text: rewritten, score, historyIndex: history.length - 1 };
         current = rewritten;
-        if (score <= threshold && !claimsSurvived(original, rewritten).length) {
+        if (score <= threshold && complete(rewritten)) {
             log({ level: 'success', msg: `[humanize] detector at ${score} <= ${threshold} with all claims intact — done after ${iter} iterations`, source: 'humanize', ts: Date.now() });
-            return { text: current + refTail, iterations: iter, finalScore: score, history, ok: true };
+            return finish(iter, score);
         }
         // regression guard: if this pass scored worse than the best so far, the
         // next humanize pass starts from the best text, not the worse one.
@@ -237,22 +233,20 @@ export async function humanizeText(callChat, text, opts = {}) {
             log({ level: 'warn', msg: `[humanize] iteration ${iter} regressed (${best.score} -> ${score}) — next pass starts from best text`, source: 'humanize', ts: Date.now() });
             current = best.text;
         }
-        // plateau guard: if the score stopped improving two passes in a row,
-        // more rewrites just burn calls — the tells feedback has converged.
+        // plateau guard: two non-improving passes in a row mean the tells
+        // feedback has converged, so escalate to one radical persona rewrite
+        // (run 14 stuck at 15% on the standard prompt); keep looping only if it
+        // improves the best score.
         const prev = history.at(-2)?.aiScore;
         const prev2 = history.at(-3)?.aiScore;
         if (prev != null && prev2 != null && score >= prev && prev >= prev2) {
-            // escalation: one radical persona rewrite can break the register
-            // plateau (run 14: stuck at 15% — the normal humanizer converged but
-            // the text still read as AI). if the radical pass improves, keep
-            // looping; if not, stop.
             log({ level: 'warn', msg: `[humanize] score plateaued (${prev2} -> ${prev} -> ${score}) — trying radical persona rewrite`, source: 'humanize', ts: Date.now() });
             const rR = await callChat([{ role: 'system', content: RADICAL_SYS }, { role: 'user', content: current }], false, null, { ...opts, think: false, samplingProfile: 'creative' });
             const radical = (rR.content || '').trim();
             if (radical.length >= current.length * 0.3) {
-                // the radical pass gets the same integrity treatment as a normal
-                // rewrite — facts must survive the voice transplant
-                const iR2 = await callChat([{ role: 'system', content: INTEGRITY_SYS }, { role: 'user', content: `ORIGINAL:\n${current}\n\n---\n\nREWRITE:\n${radical}` }], false, null, { ...opts, think: false, samplingProfile: 'json' });
+                // same integrity treatment as a normal rewrite, judged against the
+                // ORIGINAL: facts must survive the voice transplant
+                const iR2 = await callChat([{ role: 'system', content: INTEGRITY_SYS }, { role: 'user', content: `ORIGINAL:\n${original}\n\n---\n\nREWRITE:\n${radical}` }], false, null, { ...opts, think: false, samplingProfile: 'json' });
                 const integrity2 = parseJsonSafe(iR2.content || '', IntegritySchema) || { issues: [], ok: true };
                 const issues2 = Array.isArray(integrity2.issues) ? integrity2.issues : [];
                 const missing2 = claimsSurvived(original, radical);
@@ -273,25 +267,34 @@ export async function humanizeText(callChat, text, opts = {}) {
                 const score2 = Math.max(0, Math.min(100, det2.aiScore == null ? 100 : Number(det2.aiScore)));
                 history.push({ iteration: iter, aiScore: score2, tells: det2.tells || [], issuesFixed: issues2.length, radical: true });
                 log({ level: 'info', msg: `[humanize] radical rewrite — detector score: ${score2} (verdict: ${det2.verdict})`, source: 'humanize', ts: Date.now() });
-                if (score2 < score) {
+                // a radical rewrite that lost claims is never accepted, even if it
+                // scored better; the detector only judges voice
+                const radicalComplete = complete(radicalFinal);
+                if (radicalComplete && score2 < best.score) {
+                    best = { text: radicalFinal, score: score2, historyIndex: history.length - 1 };
                     current = radicalFinal;
-                    if (score2 <= threshold && !claimsSurvived(original, radicalFinal).length) {
+                    if (score2 <= threshold) {
                         log({ level: 'success', msg: `[humanize] radical rewrite hit ${score2} <= ${threshold} — done`, source: 'humanize', ts: Date.now() });
-                        return { text: current + refTail, iterations: iter, finalScore: score2, history, ok: true };
+                        return finish(iter, score2);
                     }
+                    log({ level: 'info', msg: `[humanize] radical rewrite improved the best (${score} -> ${score2}) — continuing`, source: 'humanize', ts: Date.now() });
                     continue; // improved — keep the normal loop going
                 }
-                log({ level: 'warn', msg: `[humanize] radical rewrite did not improve (${score} -> ${score2}) — stopping early`, source: 'humanize', ts: Date.now() });
-                return { text: current + refTail, iterations: iter, finalScore: score, history, ok: score <= threshold };
+                if (!radicalComplete) {
+                    log({ level: 'warn', msg: `[humanize] radical rewrite lost claims (${claimsSurvived(original, radicalFinal).slice(0, 5).join(', ')}) — rejected`, source: 'humanize', ts: Date.now() });
+                }
+                else {
+                    log({ level: 'warn', msg: `[humanize] radical rewrite did not improve (${score} -> ${score2}) — stopping early`, source: 'humanize', ts: Date.now() });
+                }
+                return finish(iter, score);
             }
             log({ level: 'warn', msg: '[humanize] radical rewrite suspiciously short — stopping early', source: 'humanize', ts: Date.now() });
-            return { text: current + refTail, iterations: iter, finalScore: score, history, ok: score <= threshold };
+            return finish(iter, score);
         }
     }
     log({ level: 'warn', msg: `[humanize] hit max iterations (${maxIterations}) — final score ${history.at(-1)?.aiScore ?? '?'}`, source: 'humanize', ts: Date.now() });
     // never ship lost numbers: if the last text is missing claims, fall back
     // to the best complete text (the original if no rewrite kept everything)
-    const finalText = claimsSurvived(original, current).length ? best.text : current;
-    return { text: finalText + refTail, iterations: maxIterations, finalScore: history.at(-1)?.aiScore ?? 100, history, ok: history.at(-1)?.aiScore <= threshold };
+    return finish(maxIterations, history.at(-1)?.aiScore ?? 100);
 }
 export { AI_TELL_WORDS, extractClaims, claimsSurvived };

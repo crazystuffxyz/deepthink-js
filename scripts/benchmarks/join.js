@@ -1,5 +1,5 @@
 // scripts/benchmarks/join.js
-// merge per-bench csv files (results_aime.csv, results_gsm8k.csv,
+// merge per-bench csv files (results_aime2024.csv, results_gsm8k.csv,
 // results_math500.csv) into a single results.csv + summary.json.
 // also regenerates the README table from gen_readme_table.js
 //
@@ -9,34 +9,37 @@ import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
+import { parseCsvLine } from './csv.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..', '..', 'benchmarks');
 
-const parts = ['results_aime.csv', 'results_gsm8k.csv', 'results_math500.csv']
-  .map((p) => path.join(root, p))
-  .filter((p) => fs.existsSync(p));
-
-if (!parts.length) {
-  console.error('no per-bench csv files found');
-  process.exit(1);
-}
-
 const outCsv = path.join(root, 'results.csv');
 const header = 'bench,id,gold,plain_answer,plain_correct,dt_answer,dt_correct,dt_seconds\n';
-const out = fs.openSync(outCsv, 'w');
-fs.writeSync(out, header);
 
 const summary = { model: 'gemma4:31b-cloud', depth: 3, checks: 2, rows: [] };
 const benchCounts = {};
+const seen = new Set();
+const out = fs.openSync(outCsv, 'w');
+fs.writeSync(out, header);
 
-for (const p of parts) {
+for (const name of ['results_aime2024.csv', 'results_aime.csv', 'results_gsm8k.csv', 'results_math500.csv']) {
+  const p = path.join(root, name);
+  if (!fs.existsSync(p)) continue;
   const lines = fs.readFileSync(p, 'utf-8').split('\n').filter(Boolean);
-  const bench = path.basename(p, '.csv').replace(/^results_/, '');
+  // bench comes from the row's first column when present — the filename is
+  // only a fallback ('results_aime.csv' -> 'aime2024')
+  const fileBench = path.basename(p, '.csv').replace(/^results_/, '').replace(/^aime$/, 'aime2024');
+  let bench = fileBench;
+  const parsed = lines.slice(1).map(parseCsvLine);
+  if (parsed.length && parsed[0][0] && parsed[0][0] !== 'bench') bench = parsed[0][0];
+  if (seen.has(bench)) continue;
+  seen.add(bench);
+
   let pN = 0, dN = 0, n = 0;
   for (let i = 1; i < lines.length; i++) {
-    const cells = lines[i].split(',');
-    // bench is the first cell — but parts are already per-bench so trust filename
+    const cells = parsed[i - 1];
+    if (cells.length < 2 || !cells[0] || cells[0] === 'bench') continue;
     fs.writeSync(out, lines[i] + '\n');
     const plainOk = parseInt(cells[4], 10) || 0;
     const dtOk = parseInt(cells[6], 10) || 0;
@@ -44,17 +47,24 @@ for (const p of parts) {
     dN += dtOk;
     n++;
   }
+  if (!n) continue;
   summary.rows.push({
     bench,
     total: n,
-    plain: pN / (n || 1),
-    dt: dN / (n || 1),
-    delta: dN / (n || 1) - pN / (n || 1),
+    plain: pN / n,
+    dt: dN / n,
+    delta: dN / n - pN / n,
   });
   benchCounts[bench] = n;
 }
 
 fs.closeSync(out);
+
+if (!summary.rows.length) {
+  console.error('no per-bench csv files found');
+  process.exit(1);
+}
+
 fs.writeFileSync(path.join(root, 'results.summary.json'), JSON.stringify(summary, null, 2));
 
 console.log('joined:', benchCounts);

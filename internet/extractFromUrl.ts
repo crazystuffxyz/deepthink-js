@@ -15,6 +15,9 @@ import rtfToHtml from '@iarna/rtf-to-html';
 import Papa from 'papaparse';
 import path from 'node:path';
 
+// stdout is the MCP stdio JSON-RPC channel — library diagnostics go to stderr
+const log = (m: string) => { if (process.stderr?.write) process.stderr.write(m); };
+
 function escapeHtml(str: string): string {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -61,7 +64,7 @@ async function extractPdf(buffer: Buffer, url: string): Promise<string> {
 async function extractDocx(buffer: Buffer): Promise<string> {
   const result = await mammoth.convertToHtml({ buffer });
   if (result.messages.length) {
-    if (process.stdout?.write) process.stdout.write(`[extractDocx] Mammoth warnings: ${JSON.stringify(result.messages)}\n`);
+    log(`[extractDocx] Mammoth warnings: ${JSON.stringify(result.messages)}\n`);
   }
   return `<article>${result.value}</article>`;
 }
@@ -215,7 +218,7 @@ function extractHtml(html: string, url: string): string {
   const reader = new Readability(dom.window.document);
   const article = reader.parse();
   if (article?.content) return article.content;
-  if (process.stdout?.write) process.stdout.write(`[extractHtml] Readability could not find main content on ${url}.\n`);
+  log(`[extractHtml] Readability could not find main content on ${url}.\n`);
   return `Error: Could not extract readable content from ${url}. The page might not be an article or is structured in a way that Readability cannot process.`;
 }
 
@@ -251,7 +254,7 @@ export async function extractLocalFile(filePath: string): Promise<string> {
 
 export async function extractArticleText(url: string): Promise<string> {
   try {
-    if (process.stdout?.write) process.stdout.write(`[extractArticleText] Fetching URL: ${url}\n`);
+    log(`[extractArticleText] Fetching URL: ${url}\n`);
     const response = await axios.get(url, {
       responseType: 'arraybuffer',
       headers: {
@@ -265,7 +268,7 @@ export async function extractArticleText(url: string): Promise<string> {
     const buffer = Buffer.from(response.data as ArrayBuffer | string);
     const rawMime = normaliseMime(response.headers['content-type'] || '');
     const mime = (rawMime === 'application/octet-stream' || rawMime === 'binary/octet-stream' || !rawMime) ? (mimeFromExtension(url) || rawMime) : rawMime;
-    if (process.stdout?.write) process.stdout.write(`[extractArticleText] Detected MIME type: ${mime}\n`);
+    log(`[extractArticleText] Detected MIME type: ${mime}\n`);
     if (mime.includes('html')) return extractHtml(buffer.toString('utf8'), url);
     if (mime === 'application/pdf') return await extractPdf(buffer, url);
     if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || mime === 'application/docx') return await extractDocx(buffer);
@@ -300,12 +303,13 @@ export async function extractArticleText(url: string): Promise<string> {
     if (axios.isAxiosError(error)) {
       errorMessage += `Status ${(error as any).response?.status || 'N/A'} - ${(error as Error).message}`;
       if ((error as any).code === 'ECONNABORTED') errorMessage += ' (Timeout)';
-      else if ((error as any).response?.status === 404) return `<p>Error: Content not found (404) at ${escapeHtml(url)}.</p>`;
-      else if ((error as any).response?.status === 403) return `<p>Error: Access forbidden (403) at ${escapeHtml(url)}.</p>`;
+      else if ((error as any).response?.status === 404) return `Error: Content not found (404) at ${url}.`;
+      else if ((error as any).response?.status === 403) return `Error: Access forbidden (403) at ${url}.`;
     } else {
       errorMessage += (error as Error).message || 'Unknown error';
     }
-    if (process.stdout?.write) process.stdout.write(`[extractArticleText] ${errorMessage}\n`);
-    return `<p>Error: ${escapeHtml(errorMessage)}</p>`;
+    log(`[extractArticleText] ${errorMessage}\n`);
+    // plain "Error:" sentinel: callers detect failures before caching or converting
+    return `Error: ${errorMessage}`;
   }
 }

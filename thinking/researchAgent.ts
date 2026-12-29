@@ -5,6 +5,7 @@ import { reformulateQuery } from '../internet/ollamaSearch.js';
 import { extractLocalFile } from '../internet/extractFromUrl.js';
 import { generateCitation } from '../internet/extractCitation.js';
 import path from 'node:path';
+import { statSync, realpathSync } from 'node:fs';
 import { runCognitiveFlow } from './cognitive.js';
 import { humanizeText } from './humanize.js';
 import { runQuantModel } from './quantEngine.js';
@@ -44,7 +45,7 @@ const STOCK_SPEC = {
     'risks',
     'recommendation: buy/hold/sell with conviction level',
   ],
-  timeConstraints: ['current date: 2026-08-10', 'use the most recent financial data available'],
+  timeConstraints: [] as string[],
   entityTypes: ['company name', 'stock ticker', 'industry peers', 'financial metrics'],
   queryHints: [
     '<company> latest quarterly results revenue EPS guidance',
@@ -57,6 +58,18 @@ const STOCK_SPEC = {
   ],
   directAnswerTemplate: 'A clear buy/hold/sell recommendation for TICKER with a price target, backed by quantitative analysis (Ito/GBM-based expected return and risk) and company/industry research.',
 };
+
+// the stock spec's current date must be today at run time. a frozen literal
+// ages every later report (opts.now lets callers and tests pin the clock)
+function stockSpec(now?: any) {
+  const raw = typeof now === 'function' ? now() : now;
+  const d = raw instanceof Date ? raw : raw != null ? new Date(raw) : new Date();
+  const day = isNaN(d.getTime()) ? new Date().toISOString().slice(0, 10) : d.toISOString().slice(0, 10);
+  return {
+    ...STOCK_SPEC,
+    timeConstraints: [`current date: ${day}`, 'use the most recent financial data available'],
+  };
+}
 
 const HIGH_CREDIBILITY_TLDS = new Set(['.edu', '.gov', '.org', '.ac.uk', '.ac.au', '.ac.nz']);
 const LOW_CREDIBILITY_SIGNALS = [
@@ -208,6 +221,18 @@ async function crawlerAgent(queries: any[], maxConcurrency = 5, opts: any = {}):
   return results;
 }
 
+// domain sets match subdomains too: www.reuters.com is reuters.com,
+// zhuanlan.zhihu.com is zhihu.com
+function hostMatches(host: string, domains: Set<string>): boolean {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (!h) return false;
+  for (const d of domains) {
+    const dd = String(d || '').toLowerCase().replace(/^\./, '').replace(/\.$/, '');
+    if (dd && (h === dd || h.endsWith('.' + dd))) return true;
+  }
+  return false;
+}
+
 function scoreCredibility(result: any, opts: any = {}): number {
   let score = 40;
   const { url = '', snippet = '', title = '' } = result;
@@ -221,7 +246,7 @@ function scoreCredibility(result: any, opts: any = {}): number {
     const tld1 = '.' + hostname.split('.').pop();
     if (HIGH_CREDIBILITY_TLDS.has(tld2)) score += 30;
     else if (HIGH_CREDIBILITY_TLDS.has(tld1)) score += 20;
-    if (QNA_SPAM_DOMAINS.has(hostname) && !topicCjk) score -= 60;
+    if (hostMatches(hostname, QNA_SPAM_DOMAINS) && !topicCjk) score -= 60;
   } catch { score -= 20; }
   const text = (snippet + ' ' + title).toLowerCase();
   // CJK title/snippet = the fallback search instance returned a foreign
@@ -258,8 +283,8 @@ function verificationAgent(rawResults: any[], threshold = 35, opts: any = {}): a
     results = results.filter((r: any) => {
       let hostname = '';
       try { hostname = new URL(r.url || '').hostname; } catch { return false; }
-      if (blacklist.has(hostname)) return false;
-      if (whitelist.has(hostname)) return true;
+      if (hostMatches(hostname, blacklist)) return false;
+      if (hostMatches(hostname, whitelist)) return true;
       const parts = hostname.split('.');
       const tld2 = '.' + parts.slice(-2).join('.');
       const tld1 = '.' + parts[parts.length - 1];
@@ -377,7 +402,7 @@ async function extractWithFallback(callChat: any, primarySources: any[], fallbac
   log({ level: 'info', msg: `[STEP 4] Raw extraction: ${results.length} valid summaries`, source: 'researchAgent', ts: Date.now() });
   if (results.length === 0) return [];
   if (results.length <= 5) return results;
-  const summaryIndex = results.map((s, i) => `[${i}] URL: ${s.url}\nCredibility: ${s.credibilityScore}\nExcerpt: ${s.summary || ''}`).join('\n\n---\n\n');
+  const summaryIndex = results.map((s, i) => `[${i}] URL: ${s.url}\nCredibility: ${s.credibilityScore}\nExcerpt: ${(s.summary || '').slice(0, 1200)}`).join('\n\n---\n\n');
   try {
     const rankR = await isolatedCall(callChat,
       `You are a Research Relevance Ranker.\nGiven a topic and source summaries, rank them by how directly they answer the topic.\nOutput ONLY valid JSON — no prose, no markdown fences: {"ranked": [0, 3, 1, ...]}\nInclude ALL indices in the output. Do not filter any out.`,
@@ -397,19 +422,31 @@ async function extractWithFallback(callChat: any, primarySources: any[], fallbac
 
 function applyMMR(summaries: any[], maxResults = 20, diversityLambda = 0.6): any[] {
   if (summaries.length <= maxResults) return summaries;
-  function tokenize(text: string): Set<string> { return new Set((text || '').toLowerCase().match(/\b\w{4,}\b/g) || []); }
-  function jaccardSim(a: string, b: string): number {
-    const sa = tokenize(a), sb = tokenize(b);
-    const inter = [...sa].filter(x => sb.has(x)).length;
-    const union = new Set([...sa, ...sb]).size;
+  const tokenize = (text: string): Set<string> => new Set((text || '').toLowerCase().match(/\b\w{4,}\b/g) || []);
+  // tokenize each summary once; the pair loop used to rebuild both sets per comparison
+  const tokens = new Map<any, Set<string>>();
+  const tokensOf = (s: any): Set<string> => {
+    let t = tokens.get(s);
+    if (!t) { t = tokenize(s?.summary || ''); tokens.set(s, t); }
+    return t;
+  };
+  const jaccard = (a: Set<string>, b: Set<string>): number => {
+    let inter = 0;
+    for (const x of a) if (b.has(x)) inter++;
+    const union = a.size + b.size - inter;
     return union === 0 ? 0 : inter / union;
-  }
+  };
   const selected: any[] = [], candidates = [...summaries];
   while (selected.length < maxResults && candidates.length > 0) {
     let bestIdx = 0, bestScore = -Infinity;
     for (let i = 0; i < candidates.length; i++) {
       const relevance = candidates[i].credibilityScore / 100;
-      const maxSim = selected.length > 0 ? Math.max(...selected.map(s => jaccardSim(s.summary || '', candidates[i].summary || ''))) : 0;
+      const candTokens = tokensOf(candidates[i]);
+      let maxSim = 0;
+      for (const s of selected) {
+        const sim = jaccard(tokensOf(s), candTokens);
+        if (sim > maxSim) maxSim = sim;
+      }
       const mmrScore = diversityLambda * relevance - (1 - diversityLambda) * maxSim;
       if (mmrScore > bestScore) { bestScore = mmrScore; bestIdx = i; }
     }
@@ -539,13 +576,16 @@ function mergeDuplicateClaims(nodes: any[]): any[] {
     return out;
   };
   const wordsOf = (s: string) => new Set((s.toLowerCase().match(/[a-z]{4,}/g) || []).slice(0, 12));
+  // precompute per-node tokens once; the pair loop used to re-tokenize b every pass
+  const nodeNums = nodes.map((n) => numsOf(n.claim || ''));
+  const nodeWords = nodes.map((n) => wordsOf(n.claim || ''));
   const out: any[] = [];
   const used = new Set<number>();
   for (let i = 0; i < nodes.length; i++) {
     if (used.has(i)) continue;
     const a = nodes[i];
-    const numsA = numsOf(a.claim || '');
-    const wordsA = wordsOf(a.claim || '');
+    const numsA = nodeNums[i];
+    const wordsA = nodeWords[i];
     // srcMeta keeps each source's own title/citation — a merged claim cites
     // 4 URLs, and each reference must carry ITS page's metadata, not the
     // first source's (run 7: 4 refs all titled "NVDA Stock Beta History").
@@ -553,10 +593,10 @@ function mergeDuplicateClaims(nodes: any[]): any[] {
     for (let j = i + 1; j < nodes.length; j++) {
       if (used.has(j)) continue;
       const b = nodes[j];
-      const numsB = numsOf(b.claim || '');
+      const numsB = nodeNums[j];
       const sharedNums = [...numsA].filter((n) => numsB.has(n)).length;
       if (sharedNums < 1) continue;
-      const wordsB = wordsOf(b.claim || '');
+      const wordsB = nodeWords[j];
       const sharedWords = [...wordsA].filter((w) => wordsB.has(w)).length;
       // same distinctive number twice (exact + rounded variants) is nearly
       // proof of the same fact; one number + a shared content word also
@@ -579,14 +619,9 @@ function mergeDuplicateClaims(nodes: any[]): any[] {
   return out;
 }
 
-async function reportWriterAgent(callChat: any, topic: string, answerSpec: any, verifiedNodes: any[], opts: any, plannedQueries: any[] = [], quantModel: any = null): Promise<any> {
-  log({ level: 'info', msg: `[STEP 6] Report Writer — ${verifiedNodes.length} verified claims, ${plannedQueries.length} planned queries`, source: 'researchAgent', ts: Date.now() });
-  const chunk = opts.chunkSize ?? 20;
-  const tail = opts.tailChars ?? 1500;
-  const coverageGaps = buildCoverageGapsDisclaimer(plannedQueries, verifiedNodes);
-  if (coverageGaps) log({ level: 'warn', msg: '[STEP 6] Coverage gaps detected — disclaimer will be appended after the conclusion', source: 'researchAgent', ts: Date.now() });
-  const deduped = mergeDuplicateClaims(verifiedNodes);
-  if (deduped.length < verifiedNodes.length) log({ level: 'info', msg: `[STEP 6] Claim dedup: ${verifiedNodes.length} -> ${deduped.length}`, source: 'researchAgent', ts: Date.now() });
+// one URL -> [Source N] map for the whole pipeline: the writer, the critique
+// loop's citation repair and the fidelity auditor must agree on ids
+function buildRefMap(deduped: any[]): Map<string, any> {
   const refMap = new Map<string, any>();
   for (const node of deduped) {
     // merged claims carry per-URL metadata (srcMeta); everything else uses
@@ -608,11 +643,25 @@ async function reportWriterAgent(callChat: any, topic: string, answerSpec: any, 
           return seg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase());
         } catch { return ''; }
       })();
-      const title = cData.title && cData.title !== 'Untitled' ? cData.title : (m.title && m.title !== 'Untitled' ? m.title : (urlTitle || node.citedSummary || 'Untitled'));
+      const rawTitle = cData.title && cData.title !== 'Untitled' ? cData.title : (m.title && m.title !== 'Untitled' ? m.title : (urlTitle || siteFallback || 'Untitled'));
+      // never fall back to citedSummary, it is a whole paragraph not a title
+      const title = String(rawTitle).split('\n')[0].trim().slice(0, 120) || 'Untitled';
       refMap.set(m.url, { id: refMap.size + 1, url: m.url, title, author: cData.author || '', year: cData.year || m.publicationDate || 'n.d.', site: cData.site || siteFallback });
     }
   }
   for (const [, ref] of refMap) ref.apa = buildAPACitation(ref);
+  return refMap;
+}
+
+async function reportWriterAgent(callChat: any, topic: string, answerSpec: any, verifiedNodes: any[], opts: any, plannedQueries: any[] = [], quantModel: any = null): Promise<any> {
+  log({ level: 'info', msg: `[STEP 6] Report Writer — ${verifiedNodes.length} verified claims, ${plannedQueries.length} planned queries`, source: 'researchAgent', ts: Date.now() });
+  const chunk = opts.chunkSize ?? 20;
+  const tail = opts.tailChars ?? 1500;
+  const coverageGaps = buildCoverageGapsDisclaimer(plannedQueries, verifiedNodes);
+  if (coverageGaps) log({ level: 'warn', msg: '[STEP 6] Coverage gaps detected — disclaimer will be appended after the conclusion', source: 'researchAgent', ts: Date.now() });
+  const deduped = mergeDuplicateClaims(verifiedNodes);
+  if (deduped.length < verifiedNodes.length) log({ level: 'info', msg: `[STEP 6] Claim dedup: ${verifiedNodes.length} -> ${deduped.length}`, source: 'researchAgent', ts: Date.now() });
+  const refMap = buildRefMap(deduped);
   // theme-cluster the claims before chunking (run 15: 5 chunks × 4
   // subheadings each = 21 overlapping ## sections — "Industry Status
   // Quo" appeared in 3 different chunks because claims were chunked by
@@ -736,7 +785,7 @@ async function reportWriterAgent(callChat: any, topic: string, answerSpec: any, 
   const refCheck = checkReferencesSection(fullReport, refMap.size);
   if (!refCheck.ok) log({ level: 'warn', msg: `[STEP 6] References section missing entries: [${refCheck.missingRefs.join('], [')}]`, source: 'researchAgent', ts: Date.now() });
   log({ level: 'success', msg: `[STEP 6] Report done — ${fullReport.length} chars, ${refMap.size} sources, ${integrity.restored.length} citations restored`, source: 'researchAgent', ts: Date.now() });
-  return { report: fullReport, references: [...refMap.values()], claimCount: verifiedNodes.length };
+  return { report: fullReport, references: [...refMap.values()], claimCount: verifiedNodes.length, refMap };
 }
 
 async function detectResearchDomain(callChat: any, topic: string, opts: any = {}): Promise<any> {
@@ -754,18 +803,40 @@ async function detectResearchDomain(callChat: any, topic: string, opts: any = {}
   return { domain: 'General Research', subdomain: 'Academic Research', expertPersona: 'You are a senior research professor with 30 years of experience. You apply rigorous standards and do not accept unsupported claims. You check every assertion against cited evidence.', keyRigorStandards: ['Every claim must have a citation', 'Logical steps must be explicitly justified', 'Conclusions must follow from evidence presented'], commonErrors: ['Overgeneralization from limited data', 'Circular reasoning', 'Missing edge cases'] };
 }
 
-async function sourceFidelityVerifier(callChat: any, report: string, verifiedNodes: any[], opts: any = {}): Promise<any> {
+async function sourceFidelityVerifier(callChat: any, report: string, verifiedNodes: any[], opts: any = {}, refMap?: Map<string, any>): Promise<any> {
   log({ level: 'info', msg: '[STEP 8A] Source Fidelity Verifier starting...', source: 'researchAgent', ts: Date.now() });
-  const evidenceIndex = verifiedNodes.slice(0, 30).map((node: any, i: number) => `SOURCE_EVIDENCE[${i + 1}]: "${node.citedSummary || node.claim || ''}"`).join('\n\n');
-  const claimsList = verifiedNodes.slice(0, 30).map((node: any, i: number) => `CLAIM[${i + 1}]: ${node.claim} (citing source ${i + 1})`).join('\n');
+  const idMap = refMap || opts.refMap || buildRefMap(mergeDuplicateClaims(verifiedNodes));
+  const claimNodes = verifiedNodes.slice(0, 30);
+  const refIdsOf = (node: any): number[] => {
+    const ids: number[] = [];
+    for (const u of (node.urls || [node.url])) {
+      const id = idMap.get(u)?.id;
+      if (typeof id === 'number' && !ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  };
+  const evidenceIndex = claimNodes.map((node: any, i: number) => `SOURCE_EVIDENCE[${i + 1}]: "${node.citedSummary || node.claim || ''}"`).join('\n\n');
+  // label each claim with the report's real [Source N] id, not its raw index
+  const claimsList = claimNodes.map((node: any, i: number) => {
+    const ids = refIdsOf(node);
+    const cite = ids.length ? ids.map((id) => `[Source ${id}]`).join(', ') : 'unmapped source';
+    return `CLAIM[${i + 1}]: ${node.claim} (citing ${cite})`;
+  }).join('\n');
   const r = await isolatedCall(callChat,
     `You are a Forensic Source Fidelity Auditor. Your mission is to detect "Evidence Drift"—where the report's claims subtly deviate from the source text.\n\nAUDIT PROTOCOL:\n  1. Map every claim to its specific source evidence.\n  2. Check for "Overreach": Did the report infer something the source only hinted at?\n  3. Check for "Precision Loss": Did the report round a number or simplify a technical term inaccurately?\n  4. Check for "Date Misattribution": Is a 2022 fact being presented as a 2026 fact?\n\nOutput ONLY valid JSON — no markdown fences, no prose:\n{"issues": [{"claimIndex": 1, "severity": "critical|major|minor", "type": "hallucinated|overreach|date_mismatch|number_mismatch|unsupported", "description": "...", "suggestion": "..."}], "totalChecked": 0, "fidelityScore": 0}\nIf zero issues are found, you must still justify why the fidelity is 100%.`,
     `CLAIMS TO CHECK:\n${claimsList}\n\nSOURCE EVIDENCE:\n${evidenceIndex}\n\nREPORT EXCERPT:\n${report}`,
     { ...opts, samplingProfile: 'verify' });
   const parsed = parseJsonSafe(r.content || '', SourceFidelitySchema);
   if (parsed) {
-    log({ level: 'info', msg: `[STEP 8A] Source Fidelity: ${parsed.issues?.length ?? 0} issues found, score=${parsed.fidelityScore ?? 'N/A'}`, source: 'researchAgent', ts: Date.now() });
-    return { agent: 'sourceFidelity', ...parsed };
+    // give the repair agent a locator; a bare claimIndex points at nothing
+    const issues = (parsed.issues || []).map((issue: any) => {
+      if (issue.location || issue.claim) return issue;
+      const idx = Number(issue.claimIndex);
+      const node = Number.isInteger(idx) && idx >= 1 && idx <= claimNodes.length ? claimNodes[idx - 1] : null;
+      return node ? { ...issue, location: String(node.claim || '').slice(0, 200) } : issue;
+    });
+    log({ level: 'info', msg: `[STEP 8A] Source Fidelity: ${issues.length} issues found, score=${parsed.fidelityScore ?? 'N/A'}`, source: 'researchAgent', ts: Date.now() });
+    return { agent: 'sourceFidelity', ...parsed, issues };
   }
   log({ level: 'warn', msg: '[STEP 8A] Source fidelity parse failed', source: 'researchAgent', ts: Date.now() });
   return { agent: 'sourceFidelity', issues: [], totalChecked: 0, fidelityScore: 100 };
@@ -914,11 +985,25 @@ async function constrainedRepairAgent(callChat: any, report: string, allIssues: 
   return repaired;
 }
 
-async function critiqueAndRepairLoop(callChat: any, report: string, verifiedNodes: any[], topic: string, opts: any = {}, quantModel: any = null): Promise<any> {
+async function critiqueAndRepairLoop(callChat: any, report: string, verifiedNodes: any[], topic: string, opts: any = {}, quantModel: any = null, refMapInput?: Map<string, any>): Promise<any> {
   const maxLoops = opts.maxCritiqueLoops ?? 4;
   const issueThreshold = opts.critiqueThreshold ?? 2;
   const severityWeights: Record<string, number> = { critical: 3, major: 2, minor: 1 };
   const domainInfo = await detectResearchDomain(callChat, topic, opts);
+  // same URL -> ref id map as the writer: a claim merge reorders ids, so
+  // re-deriving them from verifiedNodes mismatched claimsByRef (AUX-05)
+  const deduped = mergeDuplicateClaims(verifiedNodes);
+  const refMap = refMapInput || opts.refMap || buildRefMap(deduped);
+  const refCount = refMap.size;
+  const claimsByRef = new Map<number, string[]>();
+  for (const node of deduped) {
+    for (const u of node.urls || [node.url]) {
+      const id = refMap.get(u)?.id;
+      if (id == null) continue;
+      if (!claimsByRef.has(id)) claimsByRef.set(id, []);
+      claimsByRef.get(id)!.push(node.claim);
+    }
+  }
   let currentReport = report;
   // best-report tracking: repair passes can REGRESS (run 7: 54 -> 28 -> 39
   // — the third pass made things worse). keep the best-scoring version and
@@ -932,7 +1017,7 @@ async function critiqueAndRepairLoop(callChat: any, report: string, verifiedNode
   for (let loop = 1; loop <= maxLoops; loop++) {
     log({ level: 'info', msg: `[CRITIQUE LOOP ${loop}/${maxLoops}] Running all critics in parallel...`, source: 'researchAgent', ts: Date.now() });
     const criticTasks = [
-      sourceFidelityVerifier(callChat, currentReport, verifiedNodes, opts),
+      sourceFidelityVerifier(callChat, currentReport, verifiedNodes, opts, refMap),
       mathLogicVerifier(callChat, currentReport, domainInfo, opts),
       domainExpertCritic(callChat, currentReport, domainInfo, opts),
       adversarialCritic(callChat, currentReport, topic, opts),
@@ -965,18 +1050,6 @@ async function critiqueAndRepairLoop(callChat: any, report: string, verifiedNode
     if (issueScore < issueThreshold && criticalCount === 0) {
       log({ level: 'success', msg: `[CRITIQUE LOOP ${loop}] Issue score below threshold (${issueScore} < ${issueThreshold}) — report accepted`, source: 'researchAgent', ts: Date.now() });
       break;
-    }
-    // citation integrity data — computed once per loop, used by both the
-    // normal repair and the regression retry below
-    const refCount = new Set(verifiedNodes.map((n: any) => n.url)).size;
-    const claimsByRef = new Map<number, string[]>();
-    const urlToId = new Map<string, number>();
-    let nextId = 1;
-    for (const node of verifiedNodes) {
-      if (!urlToId.has(node.url)) urlToId.set(node.url, nextId++);
-      const id = urlToId.get(node.url)!;
-      if (!claimsByRef.has(id)) claimsByRef.set(id, []);
-      claimsByRef.get(id)!.push(node.claim);
     }
     // convergence guard: if the last repair pass barely moved the score
     // (<20% improvement), more loops just burn calls — the report has
@@ -1058,28 +1131,31 @@ function quantConformanceRepair(report: string, quantModel: any): string {
   // EPS must never be rewritten to the annual figure.
   const PRICE_BAN = ['target', 'forecast', 'guidance', 'projection', 'estimate', 'expect', 'range', 'high', 'low', 'week', 'year', 'times', 'multiple'];
   const EPS_BAN = ['q1', 'q2', 'q3', 'q4', 'quarter', 'quarterly'];
-  const rules: { re: RegExp; banned?: string[]; fn: (m: string, num: string) => string | null }[] = [
+  const addCommas = (s: string): string => {
+    const [intPart, frac] = s.split('.');
+    return intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (frac != null ? '.' + frac : '');
+  };
+  const rules: { re: RegExp; banned?: string[]; fn: (m: string, num: string, capEnd: number) => string | null }[] = [
     // current/market/share/stock price — the consensus quote, never a target.
     // $ is optional ("trading at a current price of 218.14 USD"); the trailing
     // window pulls the %-and-banned-word context ("fell 5% to $210", "closed
     // at 52-week high of $150") INTO the match so the guards can see it; the
     // strict decimal capture stops "2021." from swallowing the sentence
     // period; the year-guard keeps years.
-    { re: /(?:current|market|share|stock|trading|last)\s+price[^$\n]{0,40}?\$?([\d,]+(?:\.\d+)?)[^$\n]{0,15}/gi, banned: PRICE_BAN, fn: (m, n) => {
-        const i = m.indexOf(n);
-        return (i > -1 && (m[i + n.length] === '%' || m[i + n.length] === 'x')) || /^(19|20)\d{2}$/.test(n) ? null : (R(q.price) && n !== R(q.price) ? R(q.price)! : null);
+    { re: /(?:current|market|share|stock|trading|last)\s+price[^$\n]{0,40}?\$?([\d,]+(?:\.\d+)?)[^$\n]{0,15}/gi, banned: PRICE_BAN, fn: (m, n, capEnd) => {
+        const next = m[capEnd]?.toLowerCase();
+        return next === '%' || next === 'x' || /^(19|20)\d{2}$/.test(n) ? null : (R(q.price) && n !== R(q.price) ? R(q.price)! : null);
       } },
     // price actions ("closed at $217.55", "trades at $150.42") — "trades at
     // 27 times forward earnings" is a P/E multiple, never a price (run 11)
-    { re: /(?:trades? at|trading at|closed at|currently trading at|currently sits at|quoted at|price (?:is|of))[^$\n]{0,30}?\$?([\d,]+(?:\.\d+)?)[^$\n]{0,15}/gi, banned: PRICE_BAN, fn: (m, n) => {
-        const i = m.indexOf(n);
-        return (i > -1 && (m[i + n.length] === '%' || m[i + n.length] === 'x')) || /^(19|20)\d{2}$/.test(n) ? null : (R(q.price) && n !== R(q.price) ? R(q.price)! : null);
+    { re: /(?:trades? at|trading at|closed at|currently trading at|currently sits at|quoted at|price (?:is|of))[^$\n]{0,30}?\$?([\d,]+(?:\.\d+)?)[^$\n]{0,15}/gi, banned: PRICE_BAN, fn: (m, n, capEnd) => {
+        const next = m[capEnd]?.toLowerCase();
+        return next === '%' || next === 'x' || /^(19|20)\d{2}$/.test(n) ? null : (R(q.price) && n !== R(q.price) ? R(q.price)! : null);
       } },
     // EPS — trailing context so "EPS of $1.30 for Q3" is caught by the ban;
-    // %-guard stops "EPS growth of 5%" from grabbing the growth number
-    { re: /(?:EPS|earnings per share)[^$\n]{0,40}?\$?([\d,]+\.\d{2})[^$\n]{0,25}/gi, banned: EPS_BAN, fn: (m, n) => {
-        const i = m.indexOf(n);
-        return (i > -1 && m[i + n.length] === '%') || /^(19|20)\d{2}$/.test(n) ? null : (R(q.eps) && n !== R(q.eps) ? R(q.eps)! : null);
+    // %-guard stops "EPS growth of 5%" / "5.00 %" from grabbing a growth number
+    { re: /(?:EPS|earnings per share)[^$\n]{0,40}?\$?([\d,]+\.\d{2})[^$\n]{0,25}/gi, banned: EPS_BAN, fn: (m, n, capEnd) => {
+        return /^\s*%/.test(m.slice(capEnd, capEnd + 6)) || /^(19|20)\d{2}$/.test(n) ? null : (R(q.eps) && n !== R(q.eps) ? R(q.eps)! : null);
       } },
     // beta (same windowed anchors as the engine)
     { re: /(?:beta|Beta)\s+(?:of|at|is|:|=)\s*([\d.]+)/gi, banned: [], fn: (_m, n) => R(q.beta) && n !== R(q.beta) ? R(q.beta)! : null },
@@ -1092,16 +1168,15 @@ function quantConformanceRepair(report: string, quantModel: any): string {
     // intrinsic value (DCF output)
     { re: /intrinsic value[^$\n]{0,40}?\$([\d,]+\.?\d*)/gi, banned: [], fn: (_m, n) => R(q.intrinsicValue) && n !== R(q.intrinsicValue) ? R(q.intrinsicValue)! : null },
     // forward price E[S_T] — "expected price of $X in one year" (run 8's
-    // writer said "expected MEAN price of $217.55" — S0 instead of E[S_T])
-    { re: /expected (?:mean )?price[^$\n]{0,40}?\$?([\d,]+(?:\.\d+)?)/gi, banned: ['target'], fn: (m, n) => {
-        const i = m.indexOf(n);
-        return (i > -1 && m[i + n.length] === '%') || /^(19|20)\d{2}$/.test(n) ? null : (R(q.expectedPrice) && n !== R(q.expectedPrice) ? R(q.expectedPrice)! : null);
+    // writer said "expected MEAN price of $217.55" — S0 instead of E[S_T]).
+    // year tokens are consumed by the window so "expected price in 2027 of
+    // $254.71" captures the dollar amount, never the year (AUX-18).
+    { re: /expected (?:mean )?price(?:[^\d$\n]|\b(?:19|20)\d{2}\b){0,40}?\$?(?!(?:19|20)\d{2}\b)([\d,]+(?:\.\d+)?)/gi, banned: ['target'], fn: (_m, n) => {
+        return /^(19|20)\d{2}$/.test(n) ? null : (R(q.expectedPrice) && n !== R(q.expectedPrice) ? R(q.expectedPrice)! : null);
       } },
     // expected returns — log-return FIRST (its own rule), then plain μ
     { re: /expected log-return[^%0-9]{0,30}?([\d.]+)\s*%/gi, banned: [], fn: (_m, n) => Rpc(q.expectedLogReturn, 1) && n !== Rpc(q.expectedLogReturn, 1) ? Rpc(q.expectedLogReturn, 1)! : null },
     { re: /expected (?:annual )?return[^%0-9]{0,30}?([\d.]+)\s*%/gi, banned: [], fn: (_m, n) => Rpc(q.expectedReturn, 1) && n !== Rpc(q.expectedReturn, 1) ? Rpc(q.expectedReturn, 1)! : null },
-    // Sharpe
-    { re: /Sharpe[^0-9]{0,30}?([\d.]+)/gi, banned: [], fn: (_m, n) => R(q.sharpe) && n !== R(q.sharpe) ? R(q.sharpe)! : null },
     // VaR — specific horizons first, then bare VaR. the bare rule's negative
     // lookbehinds skip VaRs already qualified by a horizon, and the optional
     // trailing parens ("VaR of $12.05 (1-day 99%)") carry the qualifier the
@@ -1110,7 +1185,7 @@ function quantConformanceRepair(report: string, quantModel: any): string {
     { re: /1-day\s*95\s*%?\s*VaR[^$\n]{0,30}?\$([\d,]+\.?\d*)/gi, banned: [], fn: (_m, n) => R(q.var95_1d) && n !== R(q.var95_1d) ? R(q.var95_1d)! : null },
     { re: /1-day\s*99\s*%?\s*VaR[^$\n]{0,30}?\$([\d,]+\.?\d*)/gi, banned: [], fn: (_m, n) => R(q.var99_1d) && n !== R(q.var99_1d) ? R(q.var99_1d)! : null },
     { re: /1-year\s*95\s*%?\s*VaR[^$\n]{0,30}?\$([\d,]+\.?\d*)/gi, banned: [], fn: (_m, n) => R(q.var95_1y) && n !== R(q.var95_1y) ? R(q.var95_1y)! : null },
-    { re: /(?<!1-day\s*(?:95|99)\s*%?\s*)(?<!1-year\s*95\s*%?\s*)\bVaR\b[^$\n]{0,30}?\$([\d,]+\.?\d*)(?:\s*\(([^)]*)\))?/gi, banned: [], fn: (m, n) => {
+    { re: /(?<!1-day\s*(?:95|99)\s*%?\s*)(?<!1-year\s*95\s*%?\s*)\bVaR\b[^$\n]{0,30}?\$([\d,]+\.?\d*)(?:\s*\([^)]*\))?/gi, banned: [], fn: (m, n) => {
         const ctx = m.toLowerCase();
         const target = /99/.test(ctx) ? q.var99_1d : /year|1y/.test(ctx) ? q.var95_1y : q.var95_1d;
         const s = R(target);
@@ -1119,11 +1194,55 @@ function quantConformanceRepair(report: string, quantModel: any): string {
   ];
   for (const rule of rules) {
     // run against head only — the references tail never passes a rule
-    head = head.replace(rule.re, (m: string, num: string) => {
+    head = head.replace(rule.re, (...args: any[]) => {
+      const m = args[0] as string;
+      const num = args[1] as string;
       if (rule.banned?.some((w) => m.toLowerCase().includes(w))) return m;
-      const rep = rule.fn(m.toLowerCase(), num.replace(/,/g, ''));
-      return rep != null ? m.replace(num, rep) : m;
+      // group offset comes from a /d exec of the match itself; indexOf(num)
+      // missed comma'd numbers and could hit an earlier number in the window
+      const ex = new RegExp(rule.re.source, rule.re.flags.replace(/g/g, '') + 'd').exec(m);
+      const span = (ex as any)?.indices?.[1];
+      if (!span) return m;
+      const rep = rule.fn(m.toLowerCase(), num.replace(/,/g, ''), span[1]);
+      if (rep == null) return m;
+      const styled = num.includes(',') ? addCommas(rep) : rep;
+      return m.slice(0, span[0]) + styled + m.slice(span[1]);
     });
+  }
+  // Sharpe: anchor on a connector ("of/is/was/at/=/:" or bare) and skip
+  // %-rates; the old 30-char window rewrote "a 14.5% cost of equity" (AUX-18)
+  const sharpeTarget = R(q.sharpe);
+  if (sharpeTarget) {
+    const anchorRe = /\bSharpe(?:\s+ratio)?\b/gi;
+    const edits: { start: number; end: number; rep: string }[] = [];
+    let am: RegExpExecArray | null;
+    while ((am = anchorRe.exec(head)) !== null) {
+      const afterAnchor = am.index + am[0].length;
+      const tail = head.slice(afterAnchor, afterAnchor + 90);
+      const endIdx = tail.search(/\n|[!?](?=\s|$)|\.(?=\s|$)/);
+      const sent = endIdx >= 0 ? tail.slice(0, endIdx) : tail;
+      const numRe = /(?:^\s*|[:=]|\b(?:of|is|was|at|equals|approximately|around|about))\s*[:=]?\s*\$?(-?\d[\d,]*(?:\.\d+)?)(?!\s*[%xX])/g;
+      let nm: RegExpExecArray | null;
+      let hit: { start: number; end: number; num: string } | null = null;
+      while ((nm = numRe.exec(sent)) !== null) {
+        const raw = nm[1];
+        if (/^(19|20)\d{2}$/.test(raw.replace(/,/g, ''))) continue;
+        hit = { start: nm.index + nm[0].length - raw.length, end: nm.index + nm[0].length, num: raw };
+        break;
+      }
+      if (!hit) continue;
+      if (hit.num.replace(/,/g, '') === sharpeTarget) continue;
+      edits.push({
+        start: afterAnchor + hit.start,
+        end: afterAnchor + hit.end,
+        rep: hit.num.includes(',') ? addCommas(sharpeTarget) : sharpeTarget,
+      });
+    }
+    for (let i = edits.length - 1; i >= 0; i--) {
+      const e = edits[i];
+      if (i < edits.length - 1 && e.end > edits[i + 1].start) continue;
+      head = head.slice(0, e.start) + e.rep + head.slice(e.end);
+    }
   }
   return head + tail;
 }
@@ -1145,27 +1264,117 @@ function mdToPlain(md: string): string {
     .replace(/\n{3,}/g, '\n\n');
 }
 
+// report text comes from arbitrary web pages, so marked output passes a strict
+// allowlist first. a small tokenizer drops unsafe elements and attributes.
+const HTML_SAFE_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'ul', 'ol', 'li', 'strong', 'em', 'code', 'pre', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a', 'br', 'hr']);
+const HTML_VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const HTML_DROP_CONTENT = new Set(['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'template', 'noscript', 'textarea', 'title', 'xmp', 'plaintext', 'form', 'select', 'option', 'button']);
+
+function decodeHtmlEntities(s: string): string {
+  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);?/gi, (m, body: string) => {
+    const b = body.toLowerCase();
+    if (b.startsWith('#x')) { const n = parseInt(b.slice(2), 16); return isNaN(n) ? m : String.fromCodePoint(Math.min(0x10ffff, n)); }
+    if (b.startsWith('#')) { const n = parseInt(b.slice(1), 10); return isNaN(n) ? m : String.fromCodePoint(Math.min(0x10ffff, n)); }
+    const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", colon: ':', tab: '\t', newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')', num: '#', semi: ';', nbsp: ' ' };
+    return Object.prototype.hasOwnProperty.call(named, b) ? named[b] : m;
+  });
+}
+
+function escapeHtmlText(s: string): string {
+  return String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeHtmlAttr(s: string): string {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function safeHref(raw: string): string | null {
+  const decoded = decodeHtmlEntities(raw);
+  // strip control chars and whitespace attackers hide in "java\tscript:"
+  const compact = decoded.replace(/[\u0000-\u0020\u007f]/g, '');
+  if (/^(https?:|mailto:)/i.test(compact) || compact.startsWith('#')) return escapeHtmlAttr(decoded.trim());
+  return null;
+}
+
+function sanitizeHtml(html: string): string {
+  const src = String(html || '');
+  const tagRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<![^>]*>|<\/?[a-zA-Z][^>]*>/g;
+  let out = '';
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(src)) !== null) {
+    out += escapeHtmlText(src.slice(last, m.index));
+    last = tagRe.lastIndex;
+    const tok = m[0];
+    if (tok.startsWith('<!--') || tok.startsWith('<!')) continue;
+    const close = /^<\//.test(tok);
+    const nameMatch = /^<\/?\s*([a-zA-Z][a-zA-Z0-9-]*)/.exec(tok);
+    const name = nameMatch ? nameMatch[1].toLowerCase() : '';
+    if (!name) { out += escapeHtmlText(tok); continue; }
+    if (HTML_DROP_CONTENT.has(name)) {
+      if (close) continue;
+      if (/\/>\s*$/.test(tok) || HTML_VOID_TAGS.has(name)) continue;
+      // swallow the whole subtree up to its closing tag
+      const closeRe = new RegExp(`<\\/\\s*${name}\\s*>`, 'i');
+      const rest = src.slice(last);
+      const cm = closeRe.exec(rest);
+      last = cm ? last + cm.index + cm[0].length : src.length;
+      tagRe.lastIndex = last;
+      continue;
+    }
+    if (!HTML_SAFE_TAGS.has(name)) continue;
+    if (close) { out += `</${name}>`; continue; }
+    if (HTML_VOID_TAGS.has(name)) { out += `<${name}>`; continue; }
+    // only <a href> survives, and only http(s)/mailto/# targets
+    let attrs = '';
+    if (name === 'a') {
+      const attrSrc = tok.replace(/^<\s*a\b/i, '').replace(/\/?>$/, '');
+      const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+      let am: RegExpExecArray | null;
+      while ((am = attrRe.exec(attrSrc)) !== null) {
+        if (am[1].toLowerCase() !== 'href') continue;
+        const href = safeHref(am[2] ?? am[3] ?? am[4] ?? '');
+        if (href != null) { attrs = ` href="${href}"`; break; }
+      }
+    }
+    out += `<${name}${attrs}>`;
+  }
+  out += escapeHtmlText(src.slice(last));
+  return out;
+}
+
 function mdToHtml(md: string): string {
   // full markdown renderer (headings, bold, links, lists, tables, code) —
-  // marked is already a dependency, and the conversion is mechanical so
-  // [Source N] citation tags pass through untouched.
-  return marked.parse(String(md || ''), { gfm: true, breaks: false }) as string;
+  // marked is already a dependency; the sanitizer keeps its output to the
+  // allowlist so raw HTML from the report can never execute
+  return sanitizeHtml(marked.parse(String(md || ''), { gfm: true, breaks: false }) as string);
 }
 
 function mdToJson(md: string, topic: string, answerSpec: any, references: any[]): string {
   const text = String(md || '');
   const sections: any[] = [];
-  const re = /^##\s+(.*)$/gm;
-  let last: any = null;
-  let m: RegExpExecArray | null;
-  const body = text.split(re);
-  // body[0] is preamble, then alternating title/content
-  for (let i = 1; i < body.length; i += 2) {
-    const title = body[i].trim();
-    const content = body[i + 1]?.trim() || '';
-    if (title.toLowerCase() === 'references') continue;
-    sections.push({ title, content });
+  const preamble: string[] = [];
+  let cur: { title: string; lines: string[] } | null = null;
+  let fenceChar = '';
+  // line scan with a fence state machine: "## " inside a code fence is code
+  for (const line of text.split(/\r?\n/)) {
+    const fence = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const ch = fence[1][0];
+      if (!fenceChar) fenceChar = ch;
+      else if (ch === fenceChar) fenceChar = '';
+    }
+    const heading = !fenceChar ? /^##\s+(.*)$/.exec(line) : null;
+    if (heading) {
+      if (cur) sections.push({ title: cur.title, content: cur.lines.join('\n').trim() });
+      cur = { title: heading[1].trim(), lines: [] };
+      continue;
+    }
+    if (cur) cur.lines.push(line);
+    else preamble.push(line);
   }
+  if (cur) sections.push({ title: cur.title, content: cur.lines.join('\n').trim() });
+  const kept = sections.filter((s) => s.title.toLowerCase() !== 'references');
   const refs = (references || []).map((r: any, i: number) => ({
     id: i + 1,
     title: r.title || '',
@@ -1177,8 +1386,8 @@ function mdToJson(md: string, topic: string, answerSpec: any, references: any[])
     topic,
     answerType: answerSpec?.answerType || 'analysis',
     generatedAt: new Date().toISOString(),
-    summary: body[0]?.trim() || '',
-    sections,
+    summary: preamble.join('\n').trim(),
+    sections: kept,
     references: refs,
   }, null, 2);
 }
@@ -1274,6 +1483,40 @@ async function recoverQuoteDirect(callChat: any, topic: string, opts: any = {}):
   return await factVerificationLoop(callChat, sums.slice(0, 3), topic, opts);
 }
 
+const LOCAL_FILE_EXTENSIONS = new Set(['.pdf', '.docx', '.doc', '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.xml', '.html', '.htm', '.rtf', '.odt', '.xlsx', '.xls', '.pptx', '.odp', '.epub']);
+
+// opts.files can be agent/tool supplied, so confine reads to configured roots
+// (cwd by default), a document-extension allowlist and a byte cap
+function resolveLocalFile(file: string, opts: any): { path: string; error?: string } {
+  const raw = String(file || '');
+  if (!raw) return { path: raw, error: 'empty path' };
+  const abs = path.resolve(raw);
+  const rootList = Array.isArray(opts.allowedFileRoots) ? opts.allowedFileRoots : Array.isArray(opts.fileRoots) ? opts.fileRoots : [process.cwd()];
+  const roots: string[] = rootList.map((r: any) => path.resolve(String(r)));
+  const norm = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
+  const within = (p: string, root: string) => {
+    const rel = path.relative(norm(root), norm(p));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const real = (() => { try { return realpathSync(abs); } catch { return abs; } })();
+  const inside = roots.some((r) => {
+    const rr = (() => { try { return realpathSync(r); } catch { return r; } })();
+    return within(abs, r) || within(real, r) || within(real, rr);
+  });
+  if (!inside) return { path: abs, error: `outside allowed roots (${roots.join(', ')})` };
+  const ext = path.extname(real).toLowerCase();
+  if (!LOCAL_FILE_EXTENSIONS.has(ext)) return { path: abs, error: `extension ${ext || '(none)'} not allowed` };
+  const maxBytes = opts.maxLocalFileBytes ?? 5 * 1024 * 1024;
+  try {
+    const st = statSync(real);
+    if (!st.isFile()) return { path: abs, error: 'not a regular file' };
+    if (st.size > maxBytes) return { path: abs, error: `file too large (${st.size} bytes > ${maxBytes})` };
+  } catch (e) {
+    return { path: abs, error: `not readable: ${(e as Error).message}` };
+  }
+  return { path: real };
+}
+
 export default async function runDeepResearch(callChat: any, topic: string, opts: any = {}): Promise<any> {
   // thread the topic through opts so language-aware guards (CJK penalties)
   // can decide per-query instead of blanket-rejecting non-English content
@@ -1286,7 +1529,7 @@ export default async function runDeepResearch(callChat: any, topic: string, opts
   try {
     let answerSpec = await detectAnswerFormat(callChat, topic, opts);
     if (opts.mode === 'stock') {
-      answerSpec = { ...answerSpec, ...STOCK_SPEC };
+      answerSpec = { ...answerSpec, ...stockSpec(opts.now) };
       log({ level: 'info', msg: '[CONFIG] Stock research mode: fixed quant+fundamentals answer spec', source: 'researchAgent', ts: Date.now() });
     }
     stepSummary.step0 = { answerType: answerSpec.answerType, requiredFields: answerSpec.requiredFields };
@@ -1300,11 +1543,18 @@ export default async function runDeepResearch(callChat: any, topic: string, opts
     // article text and injected as max-credibility sources, so they flow
     // through the same summarize → verify → cite path as web sources.
     if (opts.files && opts.files.length) {
+      const maxLocalChars = opts.maxLocalFileChars ?? 120000;
       const localSources = await Promise.all(opts.files.map(async (f: string) => {
         try {
-          const content = await extractLocalFile(f);
-          const base = path.basename(f);
-          const abs = path.resolve(f).replace(/\\/g, '/');
+          const vetted = resolveLocalFile(f, opts);
+          if (vetted.error) {
+            log({ level: 'warn', msg: `[STEP 3] Local file rejected: ${f} — ${vetted.error}`, source: 'researchAgent', ts: Date.now() });
+            return null;
+          }
+          // cap what reaches the provider, a huge document is a context bomb
+          const content = (await extractLocalFile(vetted.path)).slice(0, maxLocalChars);
+          const base = path.basename(vetted.path);
+          const abs = vetted.path.replace(/\\/g, '/');
           return { url: 'file://' + abs, title: base, snippet: content.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 300), cite: '', query: 'local file', goal: 'local file content', depth: 0, topic: 'local', localContent: content, credibilityScore: 100 };
         } catch (e) {
           log({ level: 'error', msg: `[STEP 3] Local file failed: ${f} — ${(e as Error).message}`, source: 'researchAgent', ts: Date.now() });
@@ -1395,7 +1645,7 @@ export default async function runDeepResearch(callChat: any, topic: string, opts
       };
       log({ level: quantModel.ok ? 'success' : 'warn', msg: `[QUANT] ${quantModel.ok ? 'Computed' : 'Partial'} model — IV $${quantModel.intrinsicValue?.toFixed(2) ?? 'n/a'}/share, Re ${quantModel.costOfEquity != null ? (quantModel.costOfEquity * 100).toFixed(2) + '%' : 'n/a'}, Sharpe ${quantModel.sharpe?.toFixed(2) ?? 'n/a'}`, source: 'researchAgent', ts: Date.now() });
     }
-    let { report: initialReport, references, claimCount } = await reportWriterAgent(callChat, topic, answerSpec, verifiedNodes, opts, queries, quantModel);
+    let { report: initialReport, references, claimCount, refMap } = await reportWriterAgent(callChat, topic, answerSpec, verifiedNodes, opts, queries, quantModel);
     stepSummary.step6 = { reportLength: initialReport.length, uniqueSources: references.length };
     // quant conformance (pre-critique): align the writer's prose numbers
     // with the computed model BEFORE the critics see the report, so the
@@ -1409,7 +1659,7 @@ export default async function runDeepResearch(callChat: any, topic: string, opts
     let finalReport = initialReport;
     let critiqueHistory: any[] = [];
     if (opts.enableCritique !== false) {
-      const critiqueResult = await critiqueAndRepairLoop(callChat, initialReport, verifiedNodes, topic, opts, quantModel);
+      const critiqueResult = await critiqueAndRepairLoop(callChat, initialReport, verifiedNodes, topic, opts, quantModel, refMap);
       finalReport = critiqueResult.report;
       critiqueHistory = critiqueResult.critiqueHistory;
       stepSummary.steps789 = {
@@ -1500,4 +1750,5 @@ export {
   mathLogicVerifier, domainExpertCritic, adversarialCritic, constrainedRepairAgent,
   critiqueAndRepairLoop, quantConformanceRepair, isolatedCall, mergeDuplicateClaims, recoverStockQuote,
   DEFAULT_ACADEMIC_WHITELIST, DEFAULT_ACADEMIC_BLACKLIST, DEFAULT_NEGATIVE_URL_PATTERNS,
+  mdToHtml, mdToJson, formatReport, buildRefMap, resolveLocalFile, sanitizeHtml,
 };

@@ -10,30 +10,50 @@ import * as cheerio from 'cheerio';
 import { marked } from 'marked';
 import TurndownService from 'turndown';
 
-// lazy so a missing pdf-parse doesn't crash the module
-let pdfParse = null;
+// lazy so a missing pdf-parse doesn't crash the module. v2 ships a PDFParse
+// class (no default export), so keep the constructor, not the namespace.
+let PDFParse = null;
 try {
   const mod = await import('pdf-parse');
-  pdfParse = mod.default ?? mod;
+  PDFParse = typeof mod.PDFParse === 'function' ? mod.PDFParse : null;
 } catch {
-  pdfParse = null;
+  PDFParse = null;
 }
 
 const td = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
 
 async function readPdf(filePath) {
-  if (!pdfParse) return { ok: false, error: 'pdf-parse not installed' };
+  if (!PDFParse) return { ok: false, error: 'pdf-parse not installed' };
+  let parser = null;
   try {
-    const buf = fs.readFileSync(filePath);
-    const data = await pdfParse(buf);
+    parser = new PDFParse({ data: fs.readFileSync(filePath) });
+    const text = await parser.getText();
+    let pages = text.total ?? (text.pages ? text.pages.length : 0);
+    let info = {};
+    try {
+      const meta = await parser.getInfo();
+      info = meta.info || {};
+      pages = meta.total ?? pages;
+    } catch {
+      // metadata is optional, text alone is enough
+    }
     return {
       ok: true,
       type: 'pdf',
-      text: data.text,
-      metadata: { pages: data.numpages, info: data.info || {} },
+      text: text.text || '',
+      pages: text.pages || [],
+      metadata: { pages, info },
     };
   } catch (e) {
     return { ok: false, error: e.message };
+  } finally {
+    if (parser) {
+      try {
+        await parser.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
   }
 }
 

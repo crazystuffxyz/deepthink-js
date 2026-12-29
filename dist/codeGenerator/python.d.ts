@@ -3,7 +3,7 @@ export { PYTHON_BIN };
 export declare function compareResults(a: string | number | null, b: string | number | null): boolean;
 export declare function mathematicianAgent(callChat: any, task: string, inputText: string, opts: any): Promise<string>;
 export declare function engineerAgent(callChat: any, mathSpec: string, task: string, inputText: string, language: string, opts: any): Promise<string>;
-export declare function fixCodeRuntime(callChat: any, task: string, code: string, language: string, error: string): Promise<string>;
+export declare function fixCodeRuntime(callChat: any, task: string, code: string, language: string, error: string, opts?: any): Promise<string>;
 export declare function runMCTSApproaches(callChat: any, task: string, inputText: string, opts?: any): Promise<{
     result: string;
     count: number;

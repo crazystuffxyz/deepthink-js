@@ -74,7 +74,12 @@ export class JsWorkerPool {
   async eval(code, state = {}, { timeout = this.timeout } = {}) {
     if (this._closed) throw new Error('worker pool closed');
     const id = this._nextId++;
-    const payload = JSON.stringify({ id, code, state }) + '\n';
+    let payload;
+    try {
+      payload = JSON.stringify({ id, code, state, timeout }) + '\n';
+    } catch (e) {
+      throw new Error(`js worker payload not serializable: ${e.message}`);
+    }
     const w = await this._acquire();
 
     return new Promise((resolve, reject) => {

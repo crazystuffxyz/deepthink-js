@@ -1,7 +1,10 @@
 // codeGenerator/python.ts
 // MCTS-of-approaches + JS+Python double-checked computation.
 import { stripCodeFences } from '../thinking/dataTypes.js';
+import { log } from '../thinking/events.js';
 import { runPythonSandbox, runJSSandbox, PYTHON_BIN } from './sandbox.js';
+import { parseModelJSON } from './fileBlocks.js';
+import { evalMathExpr } from '../thinking/safeMath.js';
 export { PYTHON_BIN };
 const MATH_DOMAINS = [
     'brute_force', 'dynamic_programming', 'recursion', 'divide_and_conquer',
@@ -37,20 +40,59 @@ const MATH_DOMAINS = [
     'markov_chains', 'stochastic_processes', 'combinatorial_game_theory', 'fluid_dynamics',
     'string_topology', 'quantum_field_theory_formulations',
 ];
+function normMathText(s) {
+    return String(s ?? '')
+        .replace(/\\left|\\right|\\[,;! ]/g, '')
+        .replace(/\\boxed\s*\{([^{}]*)\}/g, '$1')
+        .replace(/\\sqrt\s*\[([^\]]+)\]\s*\{([^{}]+)\}/g, '(($2)^(1/($1)))')
+        .replace(/\\sqrt\s*\{([^{}]+)\}/g, 'sqrt($1)')
+        .replace(/\\[dt]?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '(($1)/($2))')
+        .replace(/\\pi\b/g, 'pi')
+        .replace(/\\cdot|\\times/g, '*')
+        .replace(/\\div/g, '/')
+        .replace(/\\(?:text|mathrm|operatorname)\s*\{([^{}]*)\}/g, '$1')
+        .replace(/\{/g, '(').replace(/\}/g, ')')
+        .replace(/[\u2212\u2013\u2014]/g, '-')
+        .replace(/[\u00d7\u22c5]/g, '*')
+        .replace(/\u00f7/g, '/')
+        .replace(/\u03c0/g, 'pi')
+        .replace(/\u221a/g, 'sqrt')
+        .replace(/\u00b2/g, '^2')
+        .replace(/\u00b3/g, '^3')
+        .trim();
+}
+function normResultText(s) {
+    let t = String(s ?? '').trim();
+    t = t.replace(/^(?:Integer|Float|Rational|Real|Number)\(([\s\S]+)\)$/i, '$1').trim();
+    t = t.replace(/^\\boxed\s*\{([\s\S]*)\}$/, '$1').trim();
+    t = t.replace(/^\\\(([\s\S]*)\\\)$/, '$1').trim();
+    t = t.replace(/^\$+|\$+$/g, '').trim();
+    return t;
+}
+// numeric value of a result string via safeMath (never eval)
+function resultNumber(s) {
+    let t = normMathText(s).replace(/(\d),(?=\d)/g, '$1').replace(/^\$\s*/, '');
+    if (!t)
+        return null;
+    let percent = false;
+    if (t.endsWith('%')) {
+        percent = true;
+        t = t.slice(0, -1).trim();
+    }
+    const v = evalMathExpr(t);
+    if (v === null)
+        return null;
+    return percent ? v / 100 : v;
+}
 export function compareResults(a, b) {
-    const norm = (s) => {
-        let t = String(s ?? '').trim().replace(/^(?:Integer|Float)\((.+)\)$/, '$1').trim();
-        const frac = t.match(/^(-?\d+)\/(-?\d+)$/);
-        if (frac)
-            return Number(frac[1]) / Number(frac[2]);
-        const n = Number(t.replace(/[$,%\s]/g, ''));
-        return isNaN(n) ? t.toLowerCase() : n;
-    };
-    const na = norm(a), nb = norm(b);
-    if (typeof na === 'number' && typeof nb === 'number') {
+    const sa = normResultText(a), sb = normResultText(b);
+    if (sa === sb)
+        return true;
+    const na = resultNumber(sa), nb = resultNumber(sb);
+    if (na !== null && nb !== null) {
         return Math.abs(na - nb) / Math.max(Math.abs(na), Math.abs(nb), 1) < 1e-9;
     }
-    return na === nb;
+    return sa.toLowerCase() === sb.toLowerCase();
 }
 export async function mathematicianAgent(callChat, task, inputText, opts) {
     const r = await callChat([{
@@ -80,11 +122,11 @@ export async function engineerAgent(callChat, mathSpec, task, inputText, languag
         }, { role: 'user', content: `Spec:\n${mathSpec}\n\nTask: ${task}\n\nProblem:\n${inputText}\n\nWrite the complete ${label} script:` }], false, null, { ...opts, think: false, samplingProfile: 'code' });
     return stripCodeFences(r.content || '');
 }
-export async function fixCodeRuntime(callChat, task, code, language, error) {
+export async function fixCodeRuntime(callChat, task, code, language, error, opts = {}) {
     const r = await callChat([{
             role: 'system',
             content: `Fix the ${language} runtime error below.\nOutput ONLY the complete corrected script — no explanation, no markdown fences.`,
-        }, { role: 'user', content: `Task: ${task}\n\nCode:\n${code}\n\nError:\n${error}\n\nFixed script:` }], false, null, { think: false, samplingProfile: 'code' });
+        }, { role: 'user', content: `Task: ${task}\n\nCode:\n${code}\n\nError:\n${error}\n\nFixed script:` }], false, null, { ...opts, think: false, samplingProfile: 'code' });
     return stripCodeFences(r.content || '');
 }
 export async function runMCTSApproaches(callChat, task, inputText, opts = {}) {
@@ -105,7 +147,11 @@ export async function runMCTSApproaches(callChat, task, inputText, opts = {}) {
                 role: 'system',
                 content: 'Generate ONE unique algorithmic approach using the GIVEN mathematical domain.\nOutput ONLY valid JSON: {"name":"...","domain":"...","algorithm":"..."}\nNo prose, no markdown fences.',
             }, { role: 'user', content: `Task: ${task}\nProblem: ${inputText}\nDomain to use (required): ${domain}\nApproach ${i + 1}:` }], false, null, { ...opts, think: false, samplingProfile: 'json' });
-        const p = JSON.parse(stripCodeFences(r.content || '{}'));
+        const p = parseModelJSON(r.content);
+        if (!p || !p.algorithm) {
+            log({ level: 'warn', source: 'codeGenerator', msg: `[MCTS] approach "${domain}" dropped: unparseable JSON (${String(r.content || '').replace(/\s+/g, ' ').slice(0, 120)})` });
+            throw new Error(`approach ${domain} unparseable`);
+        }
         return { name: p.name || domain, domain: p.domain || domain, algorithm: p.algorithm || '' };
     }));
     const approaches = [];
@@ -113,8 +159,10 @@ export async function runMCTSApproaches(callChat, task, inputText, opts = {}) {
         if (s.status === 'fulfilled' && s.value.algorithm)
             approaches.push(s.value);
     }
-    if (new Set(approaches.map(a => a.domain)).size < 2)
+    if (new Set(approaches.map(a => a.domain)).size < 2) {
+        log({ level: 'warn', source: 'codeGenerator', msg: `[MCTS] only ${approaches.length}/${domains.length} usable approaches — returning null` });
         return null;
+    }
     const settled = await Promise.allSettled(approaches.map(async (ap) => {
         const aTask = `${task}\nAlgorithm to use: ${ap.algorithm}`;
         const spec = await mathematicianAgent(callChat, aTask, inputText, opts);
@@ -127,15 +175,14 @@ export async function runMCTSApproaches(callChat, task, inputText, opts = {}) {
             }
             catch (e) {
                 if (a < 1)
-                    code = await fixCodeRuntime(callChat, aTask, code, 'python', e.message);
+                    code = await fixCodeRuntime(callChat, aTask, code, 'python', e.message, opts);
                 else
                     throw e;
             }
         }
         if (!output)
             throw new Error(`No output from "${ap.name}"`);
-        // eslint-disable-next-line no-console
-        console.log(`[MCTS] "${ap.name}" [${ap.domain}] → ${output.slice(0, 60)}`);
+        log({ level: 'info', source: 'codeGenerator', msg: `[MCTS] "${ap.name}" [${ap.domain}] → ${output.slice(0, 60)}` });
         return { domain: ap.domain, result: output };
     }));
     const ok = settled.filter(r => r.status === 'fulfilled').map(r => r.value);
@@ -166,8 +213,7 @@ export async function runMCTSApproaches(callChat, task, inputText, opts = {}) {
         : best.count >= 2 ? 'MEDIUM' : 'LOW';
     // validated = independent approaches from >=2 domains agree at HIGH
     // (>=3 votes). MEDIUM (2 votes) is a candidate, not ground truth.
-    // eslint-disable-next-line no-console
-    console.log(`[MCTS] Consensus: ${best.result} — ${best.count}/${ok.length} agree — confidence=${confidence}`);
+    log({ level: 'info', source: 'codeGenerator', msg: `[MCTS] Consensus: ${best.result} — ${best.count}/${ok.length} agree — confidence=${confidence}` });
     return { result: best.result, count: best.count, total: ok.length, confidence, sandboxValidated: confidence === 'HIGH' };
 }
 export async function reconcileResults(jsResult, pyResult) {
@@ -189,48 +235,57 @@ export async function generateAndRunCode(callChat, task, inputText, opts = {}) {
             }
         }
         catch (e) {
-            // eslint-disable-next-line no-console
-            console.warn(`[MCTS] ${e.message} — falling back`);
+            log({ level: 'warn', source: 'codeGenerator', msg: `[MCTS] ${e.message} — falling back` });
         }
     }
     const spec = await mathematicianAgent(callChat, task, inputText, opts);
     let jsCode = await engineerAgent(callChat, spec, task, inputText, 'javascript', opts);
-    let jsResult = '';
+    let jsResult = null;
+    let jsError = '';
     for (let a = 0; a < max; a++) {
         try {
             jsResult = await runJSSandbox(jsCode);
+            jsError = '';
             break;
         }
         catch (e) {
-            const isOOM = /killed|oom|timeout/i.test(e.message);
+            jsError = e.message;
+            const isOOM = /killed|oom|timeout/i.test(jsError);
             if (isOOM && a === 0) {
                 const constrained = task + '\nPREVIOUS FAILED: OOM/TIMEOUT. Derive O(N²) or better algorithm.';
                 jsCode = await engineerAgent(callChat, await mathematicianAgent(callChat, constrained, inputText, opts), constrained, inputText, 'javascript', opts);
             }
             else if (a < max - 1) {
-                jsCode = await fixCodeRuntime(callChat, task, jsCode, 'javascript', e.message);
+                jsCode = await fixCodeRuntime(callChat, task, jsCode, 'javascript', jsError, opts);
             }
-            else
-                throw e;
         }
     }
     let pyResult = null;
+    let pyError = '';
     if (PYTHON_BIN) {
         let pyCode = await engineerAgent(callChat, spec, task, inputText, 'python', opts);
         for (let a = 0; a < max; a++) {
             try {
                 pyResult = await runPythonSandbox(pyCode);
+                pyError = '';
                 break;
             }
             catch (e) {
+                pyError = e.message;
                 if (a < max - 1)
-                    pyCode = await fixCodeRuntime(callChat, task, pyCode, 'python', e.message);
-                else {
-                    pyResult = null;
+                    pyCode = await fixCodeRuntime(callChat, task, pyCode, 'python', pyError, opts);
+                else
                     break;
-                }
             }
         }
+    }
+    if (jsResult === null) {
+        // a failed JS implementation still gets the python cross-check before giving up
+        if (pyResult !== null) {
+            log({ level: 'warn', source: 'codeGenerator', msg: `[SANDBOX] JS failed (${jsError.slice(0, 160)}) — falling back to Python result` });
+            return { result: pyResult, jsResult: null, pyResult, sandboxValidated: false, disagreement: null };
+        }
+        throw new Error(`Both implementations failed — JS: ${jsError || 'no result'}; Python: ${pyError || 'unavailable'}`);
     }
     const disagree = pyResult !== null && !compareResults(jsResult, pyResult);
     // when they disagree, keep the JS value as the headline (it's the primary
@@ -243,8 +298,7 @@ export async function generateAndRunCode(callChat, task, inputText, opts = {}) {
     // stamping it "validated" forced wrong answers down the whole pipeline.
     const validated = pyResult !== null && compareResults(jsResult, pyResult);
     if (disagree) {
-        // eslint-disable-next-line no-console
-        console.warn(`[SANDBOX] JS "${jsResult}" vs PY "${pyResult}" disagree — treating as candidate, not ground truth`);
+        log({ level: 'warn', source: 'codeGenerator', msg: `[SANDBOX] JS "${jsResult}" vs PY "${pyResult}" disagree — treating as candidate, not ground truth` });
     }
     return { result, jsResult, pyResult, sandboxValidated: validated, disagreement: disagree ? { js: jsResult, py: pyResult } : null };
 }

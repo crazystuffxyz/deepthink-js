@@ -10,7 +10,29 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 
 export const CACHE_DIR = path.join(process.cwd(), 'data', 'img-cache');
-const isFilePath = (s) => /[\\/]/.test(s) || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(s);
+const B64_RE = /^[A-Za-z0-9+/=\s]+$/;
+
+// standard base64 contains '/', so a long base64-shaped blob is never a path
+function looksLikeBase64(s) {
+  const compact = String(s).replace(/\s+/g, '');
+  if (compact.length < 16 || compact.length % 4 !== 0) return false;
+  return B64_RE.test(compact);
+}
+
+function pathExists(s) {
+  if (!s || s.length > 1024) return false;
+  try {
+    return fs.existsSync(s);
+  } catch {
+    return false;
+  }
+}
+
+const isFilePath = (s) => {
+  if (pathExists(s)) return true;
+  if (looksLikeBase64(s)) return false;
+  return /[\\/]/.test(s) || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(s);
+};
 
 export function sniffMime(buf) {
   if (!buf || buf.length < 4) return 'application/octet-stream';
@@ -54,27 +76,66 @@ async function ensureCacheDir() {
   await fsp.mkdir(CACHE_DIR, { recursive: true });
 }
 
-// 5 redirect cap
-function fetchUrlWithRedirects(url, { timeoutMs = 30_000 } = {}) {
+// 5 redirect cap, body capped so a hostile/broken url can't exhaust memory
+const MAX_FETCH_BYTES = 32 * 1024 * 1024;
+
+export function fetchUrlWithRedirects(url, { timeoutMs = 30_000, maxBytes = MAX_FETCH_BYTES } = {}) {
   const go = (u, depth) =>
     new Promise((resolve, reject) => {
       if (depth > 5) return reject(new Error('too many redirects'));
-      const lib = u.startsWith('https') ? https : http;
-      const req = lib.get(u, { timeout: timeoutMs }, (res) => {
+      let current;
+      try {
+        current = new URL(u);
+      } catch {
+        return reject(new Error(`invalid url: ${u}`));
+      }
+      const lib = current.protocol === 'https:' ? https : http;
+      let settled = false;
+      const done = (fn, v) => {
+        if (settled) return;
+        settled = true;
+        fn(v);
+      };
+      const req = lib.get(current, { timeout: timeoutMs }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          return resolve(go(res.headers.location, depth + 1));
+          let next;
+          try {
+            next = new URL(res.headers.location, current).toString();
+          } catch {
+            return done(reject, new Error(`bad redirect location: ${res.headers.location}`));
+          }
+          return done(resolve, go(next, depth + 1));
         }
         if (res.statusCode >= 400) {
-          return reject(new Error(`http ${res.statusCode} fetching ${u}`));
+          res.resume();
+          return done(reject, new Error(`http ${res.statusCode} fetching ${u}`));
         }
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve(Buffer.concat(chunks)));
-        res.on('error', reject);
+        let total = 0;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total > maxBytes) {
+            done(reject, new Error(`response too large (> ${maxBytes} bytes): ${u}`));
+            res.destroy();
+            req.destroy();
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on('end', () => done(resolve, Buffer.concat(chunks)));
+        res.on('error', (e) => done(reject, e));
+        res.on('aborted', () => done(reject, new Error(`response aborted: ${u}`)));
+        res.on('close', () => {
+          if (!res.complete) done(reject, new Error(`connection closed before response completed: ${u}`));
+        });
       });
-      req.on('error', reject);
-      req.on('timeout', () => req.destroy(new Error(`timeout after ${timeoutMs}ms: ${u}`)));
+      req.on('error', (e) => done(reject, e));
+      req.on('timeout', () => {
+        const err = new Error(`timeout after ${timeoutMs}ms: ${u}`);
+        req.destroy(err);
+        done(reject, err);
+      });
     });
   return go(url, 0);
 }
@@ -154,8 +215,15 @@ export class ImageUtils {
       buf = norm.payload;
       source = 'buffer';
     } else if (norm.type === 'file') {
-      buf = await fsp.readFile(norm.payload);
-      source = `file:${norm.payload}`;
+      try {
+        buf = await fsp.readFile(norm.payload);
+        source = `file:${norm.payload}`;
+      } catch (e) {
+        // a base64 string with '/' can slip into the file branch, so decode instead
+        if (!looksLikeBase64(norm.payload)) throw e;
+        buf = Buffer.from(norm.payload, 'base64');
+        source = 'base64';
+      }
     } else if (norm.type === 'url') {
       await ensureCacheDir();
       // url hash cache; skip on force

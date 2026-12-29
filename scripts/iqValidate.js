@@ -94,7 +94,7 @@ async function runOne(item) {
   const r = await callChat(
     [{ role: 'system', content: sys }, { role: 'user', content: item.prompt }],
     false, null,
-    { think: false, autoSystemPrompt: false, temperature: 0.2 }
+    { think: false, autoSystemPrompt: false, options: { temperature: 0.2 } }
   );
   return r.content || '';
 }

@@ -22,6 +22,8 @@ import { fileURLToPath } from 'url';
 import PQueue from 'p-queue';
 import Deepthink, { TraceStore } from '../../dist/index.js';
 import { parseAnswer, answersMatch } from './parse.js';
+import { csvEscape, parseCsvLine } from './csv.js';
+import { signed } from './fmt.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..', 'benchmarks');
@@ -63,7 +65,7 @@ async function runPlain(dt, item) {
   const r = await dt.callChat(
     [{ role: 'system', content: PLAIN_SYS }, { role: 'user', content: item.prompt }],
     false, null,
-    { think: false, autoSystemPrompt: false, temperature: 0.2 }
+    { think: false, autoSystemPrompt: false, options: { temperature: 0.2 } }
   );
   const parsed = parseAnswer(r.content);
   return { answer: parsed[0] ?? null, candidates: parsed, raw: r.content, ms: Date.now() - t0, tokens: r.usage?.total_tokens ?? 0 };
@@ -91,13 +93,12 @@ async function runDeepThink(dt, item) {
 // ---- csv ----
 const CSV = path.join(RES, SET + '.csv');
 const csvHeader = 'id,kind,mode,answer,gold,ok,ms,tokens,calls,raw';
-function csvEscape(s) {
-  const t = String(s ?? '').replace(/\r?\n/g, ' ').slice(0, 2000);
-  return t.includes(',') || t.includes('"') ? '"' + t.replace(/"/g, '""') + '"' : t;
-}
 function loadDone() {
   if (!fs.existsSync(CSV)) return new Set();
-  return new Set(fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map((l) => l.split(',')[0] + '|' + l.split(',')[2]));
+  return new Set(fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map((l) => {
+    const c = parseCsvLine(l);
+    return c[0] + '|' + c[2];
+  }));
 }
 
 (async () => {
@@ -151,23 +152,7 @@ function loadDone() {
   }
   fs.appendFileSync(CSV, lines.join('\n') + '\n', 'utf-8');
 
-  // summary from full csv (all completed rows). quote-aware parse — raw
-  // answers can contain commas inside quotes, and a naive split shifts the
-  // ok column (that's how 34/35 became 33/35 in the old summaries).
-  function parseCsvLine(l) {
-    const c = []; let cur = '', inQ = false;
-    for (let i = 0; i < l.length; i++) {
-      const ch = l[i];
-      if (inQ) {
-        if (ch === '"') { if (l[i + 1] === '"') { cur += '"'; i++; } else inQ = false; }
-        else cur += ch;
-      } else if (ch === '"') inQ = true;
-      else if (ch === ',') { c.push(cur); cur = ''; }
-      else cur += ch;
-    }
-    c.push(cur);
-    return c;
-  }
+  // summary from full csv (all completed rows) — the shared quote-aware parser
   const allRows = fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map((l) => {
     const c = parseCsvLine(l);
     return { id: c[0], kind: c[1], mode: c[2], ok: c[5] === '1' };
@@ -190,13 +175,13 @@ function loadDone() {
   for (const k of kinds) {
     const pk = pRows.filter((r) => r.kind === k), dk = dRows.filter((r) => r.kind === k);
     const pn = pk.filter((r) => r.ok).length, dn = dk.filter((r) => r.ok).length;
-    md.push(`| ${k} | ${pn}/${pk.length} | ${dn}/${dk.length} | ${dk.length ? '+' + (dn / dk.length * 100 - pn / Math.max(pk.length, 1) * 100).toFixed(0) : ''} |`);
+    md.push(`| ${k} | ${pn}/${pk.length} | ${dn}/${dk.length} | ${dk.length ? signed(dn / dk.length * 100 - pn / Math.max(pk.length, 1) * 100, 0) : ''} |`);
   }
-  md.push(`| **total** | **${pOk}/${pRows.length}** | **${dOk}/${dRows.length}** | **+${summary.delta}** |`);
+  md.push(`| **total** | **${pOk}/${pRows.length}** | **${dOk}/${dRows.length}** | **${signed(summary.delta, 1)}** |`);
   fs.writeFileSync(path.join(RES, SET + '.table.md'), md.join('\n'), 'utf-8');
 
   console.log('\n' + md.join('\n'));
-  console.log(`\n[${SET}] plain ${pOk}/${pRows.length} (${summary.plain.pct}%) | dt ${dOk}/${dRows.length} (${summary.dt.pct}%) | delta +${summary.delta} pts`);
+  console.log(`\n[${SET}] plain ${pOk}/${pRows.length} (${summary.plain.pct}%) | dt ${dOk}/${dRows.length} (${summary.dt.pct}%) | delta ${signed(summary.delta, 1)} pts`);
   console.log(`[${SET}] saved ${CSV}`);
   process.exit(0);
-})().catch((e) => { console.error('[${SET}] fatal:', e); process.exit(1); });
+})().catch((e) => { console.error(`[${SET}] fatal:`, e); process.exit(1); });

@@ -1,3 +1,6 @@
+export declare const DEFAULT_MODEL = "3.0 Flash";
+export declare function resolveModel(requested?: string): string;
+export declare function sanitizeMultipartFilename(name: string): string;
 export declare function isGeminiWebAvailable(cookieMap: Record<string, string>): boolean;
 export declare function getActiveGoogleEmail(cookieMap: Record<string, string>): Promise<string | null>;
 export type QueryOptions = {

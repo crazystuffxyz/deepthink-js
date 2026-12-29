@@ -5,22 +5,46 @@ import os from 'os';
 
 export const DEFAULT_PATH = path.join(os.homedir(), '.deepthink-js', 'memory.json');
 
-function safeRead(file: string): Record<string, unknown> {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf-8')) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
+interface LoadResult {
+  state: Record<string, unknown>;
+  readOnly: boolean;
+  quarantined: string | null;
+  error: Error | null;
 }
 
-function safeWrite(file: string, data: Record<string, unknown>): void {
+// a missing file starts fresh; an unparseable one is quarantined and the
+// store goes read-only so a later flush can never overwrite the old bytes
+function loadStore(file: string): LoadResult {
+  let raw: string;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-    fs.renameSync(tmp, file);
-  } catch {
-    // memory writes are best-effort
+    raw = fs.readFileSync(file, 'utf-8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { state: {}, readOnly: false, quarantined: null, error: null };
+    }
+    return { state: {}, readOnly: true, quarantined: null, error: e as Error };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('memory store root is not an object');
+    }
+    return { state: parsed as Record<string, unknown>, readOnly: false, quarantined: null, error: null };
+  } catch (e) {
+    const dest = `${file}.corrupt-${Date.now()}`;
+    let quarantined: string | null = null;
+    try {
+      fs.renameSync(file, dest);
+      quarantined = dest;
+    } catch {
+      try {
+        fs.copyFileSync(file, dest);
+        quarantined = dest;
+      } catch {
+        // still read-only: the unparsed file stays where it is
+      }
+    }
+    return { state: {}, readOnly: true, quarantined, error: e as Error };
   }
 }
 
@@ -32,24 +56,52 @@ export interface Store {
   push(key: string, val: unknown): void;
   list<T = unknown>(key: string): T[];
   flush(): void;
-  stats(): { keys: number; dirty: boolean; file: string };
+  stats(): { keys: number; dirty: boolean; file: string; readOnly?: boolean; quarantined?: string | null };
 }
 
-export function makeStore(file: string = DEFAULT_PATH): Store {
-  let state = safeRead(file);
+export function makeStore(file: string = DEFAULT_PATH, opts: { onError?: (err: Error) => void } = {}): Store {
+  const loaded = loadStore(file);
+  const state = loaded.state;
+  const readOnly = loaded.readOnly;
+  const quarantined = loaded.quarantined;
+  if (loaded.error) opts.onError?.(loaded.error);
   let dirty = false;
   let flushTimer: NodeJS.Timeout | null = null;
+  let retryDelay = 200;
+  const MAX_RETRY_DELAY = 5000;
+  const tmp = file + '.tmp';
 
-  function scheduleFlush(): void {
+  // true only when the rename landed; callers keep dirty set on false
+  function attemptWrite(): boolean {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf-8');
+      fs.renameSync(tmp, file);
+      return true;
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch { /* nothing to clean */ }
+      opts.onError?.(e as Error);
+      return false;
+    }
+  }
+
+  function scheduleFlush(delay = 200, isRetry = false): void {
+    if (readOnly) return;
     dirty = true;
     if (flushTimer) return;
     flushTimer = setTimeout(() => {
       flushTimer = null;
-      if (dirty) {
-        safeWrite(file, state);
+      if (!dirty) return;
+      if (attemptWrite()) {
         dirty = false;
+        retryDelay = 200;
+        return;
       }
-    }, 200);
+      retryDelay = Math.min(MAX_RETRY_DELAY, retryDelay * 2);
+      scheduleFlush(retryDelay, true);
+    }, delay);
+    // retries must not pin the event loop when the target stays locked
+    if (isRetry) flushTimer.unref?.();
   }
 
   return {
@@ -77,13 +129,25 @@ export function makeStore(file: string = DEFAULT_PATH): Store {
       return Array.isArray(state[key]) ? [...(state[key] as T[])] : [];
     },
     flush(): void {
-      if (dirty) {
-        safeWrite(file, state);
+      if (readOnly || !dirty) return;
+      if (attemptWrite()) {
         dirty = false;
+        retryDelay = 200;
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+      } else {
+        retryDelay = Math.min(MAX_RETRY_DELAY, retryDelay * 2);
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        scheduleFlush(retryDelay, true);
       }
     },
-    stats(): { keys: number; dirty: boolean; file: string } {
-      return { keys: Object.keys(state).length, dirty, file };
+    stats(): { keys: number; dirty: boolean; file: string; readOnly?: boolean; quarantined?: string | null } {
+      return { keys: Object.keys(state).length, dirty, file, readOnly, quarantined };
     }
   };
 }

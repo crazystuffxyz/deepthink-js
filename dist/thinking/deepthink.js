@@ -1,7 +1,8 @@
 // thinking/deepthink.ts
-// @ts-nocheck — large pre-existing surface, runtime-tested, full type coverage deferred.
 import { EventEmitter } from 'node:events';
 import PQueue from 'p-queue';
+import { z } from 'zod';
+import { tryParseJsonSafe } from '../parse/json.js';
 import { buildProviderClient } from '../providers/index.js';
 import { createDefaultSystemPrompt, messagesToText, normalizeInputToMessages, parseDataType, stripThinkBlocks, extractJSON } from './dataTypes.js';
 import { cloneMessage } from './dataTypes.js';
@@ -186,11 +187,12 @@ function tracePrompt(messages) {
     const txt = JSON.stringify(redacted);
     return txt.length > 8000 ? txt.slice(0, 8000) + '…[truncated]' : txt;
 }
+// keyword hints for the computational guard (covers digit-free math prompts)
+const COMPUTE_HINTS = /calculate|compute|solve|evaluate|sum|difference|product|quotient|multiply|divide|add |subtract|count|convert|parse|fibonacci|prime|factorial|greatest|least common|probability|integral|derivative|generate a (list|table|sequence)|sort |sorting|matrix|equation|number of ways|ways to|how many|pairs? \(|enumerate|partition|\bgcd\b|\blcm\b|\bmod(ulo)?\b|\bremainder\b|\bminimum\b|\bmaximum\b|\barea\b|\bvolume\b|\bangle\b|eigenvalue|polynomial|expected value/i;
 /** cheap guard: does this input look computational at all? skips the
  *  detectComputeNeeds LLM call for pure-prose requests. */
 function looksComputational(inputText) {
-    return (/\d/.test(inputText) ||
-        /calculate|compute|solve|evaluate|sum|difference|product|quotient|multiply|divide|add |subtract|count|convert|parse|fibonacci|prime|factorial|greatest|least common|probability|integral|derivative|generate a (list|table|sequence)|sort |sorting|matrix|equation|number of ways|ways to|how many|pairs? \(|enumerate|partition/i.test(inputText));
+    return /\d/.test(inputText) || COMPUTE_HINTS.test(inputText);
 }
 /** cheap guard: does this input look like a proof problem? — triggers
  *  proof-specific workflow (case coverage, lemma validation, counterexample search) */
@@ -198,6 +200,77 @@ function isProofProblem(inputText) {
     // proof language without computational markers = proof problem
     return (/prove that|show that|determine all|find all|for every|for all|must be/i.test(inputText) &&
         !/compute|evaluate|calculate|what is|find the value/i.test(inputText));
+}
+const CHECKER_VERDICT_SCHEMA = z.object({
+    verdict: z.unknown().optional(),
+    reason: z.unknown().optional()
+});
+/** checker roster: the general personas use the checks budget; triggered
+ *  specialists (step-level, proof) always run instead of being sliced away */
+function buildCheckerRoster(args) {
+    const { inputText, checksCount, depth, gtVal, blind, auditModel } = args;
+    const base = [{
+            label: 'Standard',
+            system: gtVal
+                ? `You are a Ground Truth Verifier. The sandbox-verified answer is [${gtVal}]. Your sole mission is to detect any deviation from this value. If the response contradicts this value or omits it where required, you MUST return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                : blind
+                    ? `You are an Independent Verifier. You see ONLY the claimed answer, never the reasoning. Solve the problem yourself from scratch and judge whether the claim is correct. If it is wrong, or you cannot confirm it, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                    : `You are a Quality Assurance Specialist. Audit the response for correctness, completeness, and adherence to the user's constraints. If any critical detail is missing or incorrect, you MUST return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+        }, {
+            label: 'Adversarial',
+            system: gtVal
+                ? `You are a Red-Team Auditor. The verified answer is [${gtVal}]. Your goal is to dismantle the response. Look for "hallucinated precision" (adding detail that isn't true), logical leaps, or subtle deviations from the ground truth. If you find ANY flaw, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                : blind
+                    ? `You are an Adversarial Verifier. You see ONLY the claimed answer. Solve the problem independently, then attack the claim from every angle. Only return YES if the claim is unquestionably correct. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                    : `You are a Red-Team Auditor. Assume the response contains a subtle error, a logical gap, or a hallucination. Be ruthless. Only return YES if the response is absolutely flawless. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+        }, {
+            label: 'Numerical',
+            model: auditModel,
+            system: gtVal
+                ? `You are a Numerical Forensic Analyst. Does the response explicitly and correctly state the verified value [${gtVal}]? Any rounding error, sign flip, or missing digit is a failure. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                : blind
+                    ? `You are a Numerical Verifier. Recompute the claimed answer yourself. Any rounding error, sign flip, or missing digit means the claim is wrong — return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                    : `You are a Numerical Forensic Analyst. Audit every number and calculation in the response. Check for internal consistency, order-of-magnitude errors, and precision loss. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+        }, {
+            label: 'Backward',
+            system: gtVal
+                ? `You are a Backward Verifier. The verified answer is [${gtVal}]. Reconstruct the original problem from the response, then diff it against the actual input. Flag any constraint the response misread, missed, or added, and any edge case ignored. If the response's reasoning contradicts the verified value, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                : blind
+                    ? `You are a Backward Verifier. You see ONLY the claimed answer. Reconstruct the problem that would produce this answer, then compare against the actual input. If the claimed answer implies a different problem than the one asked, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+                    : `You are a Backward Verifier. Reconstruct the original problem from the response, then diff it against the actual input. Flag every constraint the response misread, missed, or added, and every edge case ignored. If the response solved a different problem than the one asked, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
+        }];
+    const specialists = [];
+    // step-level (process) verification for hard problems — PRM800K: process
+    // supervision beats outcome supervision (78.2 vs 72.4). needs the FULL
+    // solution, not the blind claimed answer, so it gets its own display.
+    if (depth >= 3) {
+        specialists.push({
+            label: 'StepLevel',
+            full: true,
+            system: 'You are a Step-Level Verifier. Below is a solution broken into numbered steps. For EACH step, judge whether it is correct (sound math, no logical leaps, no misread constraints). A single wrong step invalidates the whole solution. Output ONLY valid JSON: {"step_scores":[0.0,1.0,...],"verdict":"YES/NO","reason":"..."}'
+        });
+    }
+    // proof-specific personas — triggered when the input looks like a proof
+    // problem (USAMO/Putnam style: "prove that", "find all", "determine all")
+    if (isProofProblem(inputText)) {
+        specialists.push({
+            label: 'CaseCoverage',
+            full: true,
+            system: 'You are a Case Exhaustion Checker for proof problems. Verify that ALL cases are enumerated and covered. Look for: (1) missing boundary cases (n=0, n=1, edge values), (2) unproven "without loss of generality" claims, (3) cases assumed but not checked. If ANY case is missing or unproven, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}'
+        });
+        specialists.push({
+            label: 'LemmaValidator',
+            full: true,
+            system: 'You are a Lemma Validator for proof problems. Check that EVERY intermediate claim is justified (not assumed). Look for: (1) "clearly" / "obviously" without proof, (2) circular reasoning, (3) claims that need a lemma but don\'t have one. If ANY lemma is unjustified, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}'
+        });
+        specialists.push({
+            label: 'CounterexampleSearch',
+            full: true,
+            system: 'You are a Counterexample Hunter for proof problems. Your ONLY job is to find a counterexample that breaks the claimed result. Try: (1) edge cases (n=0, n=1, large n), (2) special structures (primes, perfect squares), (3) boundary values. If you find ANY counterexample, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}'
+        });
+    }
+    const budget = Math.max(0, Math.min(checksCount, base.length));
+    return [...base.slice(0, budget), ...specialists];
 }
 /** cheap difficulty router: long + proof/quantifier language + math
  *  vocabulary + depth → hard. drives probe escalation + budget forcing. */
@@ -229,18 +302,52 @@ function compressProbeDump(s) {
         return b.slice(0, 300) + '\n[...]\n' + b.slice(-300);
     }).join('\n');
 }
-/** pull the answer value out of a formatted response: the "ANSWER: X" line,
- *  or [X] on the last line, else the whole trimmed text. */
+/** strip markdown emphasis/quotes the model wraps around an answer value */
+function cleanAnswerValue(s) {
+    return String(s).trim().replace(/^[*_`"'\s]+|[*_`"'\s]+$/g, '').trim();
+}
+/** the explicitly marked answer, or null: the LAST "ANSWER: X" line, else
+ *  a [X] at the end of a line. The Verified Answer stamp is an ANSWER line
+ *  too, so it wins as the last one. */
+function explicitAnswer(text) {
+    if (!text)
+        return null;
+    let last = null;
+    const re = /ANSWER\s*:\s*/gi;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+        const rest = text.slice(m.index + m[0].length);
+        const end = rest.search(/ANSWER\s*:|[\r\n]/i);
+        const v = cleanAnswerValue(end === -1 ? rest : rest.slice(0, end));
+        if (v)
+            last = v;
+    }
+    if (last)
+        return last;
+    const b = text.match(/\[([^\]]+)\]\s*$/m);
+    return b ? cleanAnswerValue(b[1]) : null;
+}
+/** pull the answer value out of a formatted response: the LAST "ANSWER: X"
+ *  line, or [X] on the last line, else the whole trimmed text. */
 function extractAnswerValue(text) {
     if (!text)
         return '';
-    const m = text.match(/ANSWER\s*:\s*([^\n]+)/i);
-    if (m)
-        return m[1].trim();
-    const b = text.match(/\[([^\]]+)\]\s*$/m);
-    if (b)
-        return b[1].trim();
-    return text.trim();
+    return explicitAnswer(text) ?? text.trim();
+}
+/** comparable answer for the self-consistency sample: explicit answer first,
+ *  else the typed parse for numeric requests; null when nothing is extractable */
+function consistencyAnswer(text, type) {
+    const a = explicitAnswer(text);
+    if (a)
+        return a.length <= 60 ? a : null;
+    if (type === 'integer' || type === 'double') {
+        if (/\d/.test(text))
+            return String(parseDataType(text, type));
+    }
+    return null;
+}
+/** revise/sample budget: a short answer fits 400 tokens, a proof does not */
+function draftBudget(text) {
+    return text.length > 600 ? 2000 : 400;
 }
 /** loose equality for answer comparison: case, whitespace, trailing period */
 function normAnswer(s) {
@@ -276,26 +383,33 @@ function parseRetryAfter(err) {
 /** detect a response that got cut off mid-thought. small models emit EOS
  *  mid-formula on hard proofs; shipping the fragment as the final answer is
  *  worse than retrying. signals: unclosed math delimiters, dangling LaTeX
- *  braces/backslashes, or a long response that never reaches a conclusion
- *  and ends mid-sentence. */
+ *  braces/backslashes, or a long response ending mid-word. */
 function looksTruncated(text) {
     const t = String(text || '').trim();
     if (t.length < 60)
         return false;
     const dollars = (t.match(/\$/g) || []).length;
-    if (dollars % 2 === 1)
-        return true; // unclosed math
+    if (dollars % 2 === 1) {
+        // bare currency ($217.55) is not math; only a math-looking opener is unclosed
+        const at = t.lastIndexOf('$');
+        const opener = t.slice(at, at + 80);
+        if (/^\$\s*[a-zA-Z\\]/.test(opener) || /\^|_\{|\\[a-zA-Z]+\{/.test(opener))
+            return true;
+    }
     if (/\$\$\s*$/.test(t))
         return true; // unclosed display math
-    if (/\\[a-zA-Z]+\{\s*$/.test(t))
-        return true; // dangling \frac{ etc
+    if (/\\[a-zA-Z]+\{[^{}]*$/.test(t))
+        return true; // unclosed \frac{... argument
     if (/\\begin\{[a-z]*\*?\s*$/.test(t))
         return true; // unclosed environment
+    if ((t.match(/\{/g) || []).length > (t.match(/\}/g) || []).length)
+        return true; // unclosed brace group
     if (/[{(\\[]\s*$/.test(t))
         return true; // ends mid-expression
-    if (t.length > 400 && /[a-z0-9]$/.test(t) && !/(therefore|hence|conclusion|we conclude|thus|qed|□|proved|shown|answer)/i.test(t)) {
-        return true; // long, no conclusion, mid-sentence
-    }
+    // long text ending on a bare lowercase word = no terminal punctuation; a
+    // trailing value ("= 42", "ANSWER: 42") is a finished answer
+    if (t.length > 400 && /[a-z]$/.test(t))
+        return true;
     return false;
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -315,6 +429,14 @@ export class Deepthink extends EventEmitter {
     _lastTrace;
     _activeCalls;
     _batch;
+    static BrainMemory = Brain;
+    static MetacognitiveMonitor = Metacognitive;
+    static AsyncMutex = Async;
+    static compareResults = compareResults;
+    static PYTHON_BIN = PYTHON_BIN;
+    static SANDBOX_GT_SENTINEL = sandbox;
+    static SAMPLING = SAMPLING;
+    static QWEN_DEFAULTS = qwen;
     constructor(model, apiKeys = [], clientOptions = {}, concurrency = Infinity, auditModel = null, extra = {}) {
         super();
         this.model = model || process.env.OLLAMA_MODEL || 'llama3.1';
@@ -325,13 +447,18 @@ export class Deepthink extends EventEmitter {
         this.traceMode = extra.traceMode ?? 'flat';
         this._lastTrace = null;
         this._activeCalls = 0;
-        this._batch = { calls: 0, errors: 0, rateLimited: 0, timeouts: 0, latencies: [] };
-        // adaptive concurrency: on unless the caller pinned a finite level
+        this._batch = this._newBatch();
+        // PQueue rejects 0/negative/NaN concurrency; those mean "unlimited"
+        const requested = Number(concurrency);
+        const usable = requested === Infinity || (Number.isFinite(requested) && requested >= 1);
+        const conc = usable ? (requested === Infinity ? Infinity : Math.floor(requested)) : Infinity;
+        if (!usable)
+            this._log('warn', 'concurrency', `invalid concurrency ${String(concurrency)} — treating as unlimited`);
         const adaptive = extra.adaptiveConcurrency ?? true;
-        if (adaptive && (concurrency === Infinity || concurrency > 0)) {
+        if (adaptive) {
             this.concurrencyScaler = new AdaptiveConcurrency({
                 model: this.model,
-                start: concurrency === Infinity ? 2 : concurrency,
+                start: conc === Infinity ? 2 : conc,
                 max: extra.maxConcurrency ?? 32,
                 onEvent: (m) => this._log('info', 'concurrency', m)
             });
@@ -339,7 +466,7 @@ export class Deepthink extends EventEmitter {
         }
         else {
             this.concurrencyScaler = null;
-            this.limiter = new PQueue({ concurrency: concurrency === Infinity ? Infinity : concurrency });
+            this.limiter = new PQueue({ concurrency: conc === Infinity ? Infinity : conc });
         }
         this._keyFailures = new Map();
         this._keyMutex = new Async();
@@ -348,9 +475,9 @@ export class Deepthink extends EventEmitter {
         globalEmitter.on('log', this._globalLogBridge);
     }
     /**
-       * Cleans up global event listeners to prevent memory leaks.
-       * Call this when you are finished with a Deepthink instance in long-running applications.
-       */
+     * Cleans up global event listeners to prevent memory leaks.
+     * Call this when you are finished with a Deepthink instance in long-running applications.
+     */
     destroy() {
         globalEmitter.off('log', this._globalLogBridge);
         this.concurrencyScaler?.save();
@@ -364,33 +491,50 @@ export class Deepthink extends EventEmitter {
             this.limiter.concurrency = this.concurrencyScaler.current;
         }
     }
-    /** accumulate per-call stats (attempts that hit the wire) */
-    _recordBatchCall(ok, rateLimited, timedOut, latencyMs) {
-        this._batch.calls++;
-        if (!ok)
-            this._batch.errors++;
-        if (rateLimited)
-            this._batch.rateLimited++;
-        if (timedOut)
-            this._batch.timeouts++;
-        if (latencyMs > 0)
-            this._batch.latencies.push(latencyMs);
+    _newBatch() {
+        return { calls: 0, errors: 0, rateLimited: 0, timeouts: 0, latencies: [] };
     }
-    /** when all in-flight work drains, hand the batch to the scaler so it
-     *  can double/hold/halve. */
-    _maybeFlushBatch() {
-        if (this._activeCalls > 0)
-            return;
-        const b = this._batch;
+    /** queue a task on the limiter; p-queue types add `void` for paused queues */
+    _enqueue(fn) {
+        return this.limiter.add(fn);
+    }
+    /** sibling modules type callChat with unknown[] messages; adapt once */
+    _looseCallChat() {
+        return this.callChat.bind(this);
+    }
+    /** accumulate per-call stats (attempts that hit the wire) */
+    _recordBatchCall(ok, rateLimited, timedOut, latencyMs, batch = this._batch) {
+        batch.calls++;
+        if (!ok)
+            batch.errors++;
+        if (rateLimited)
+            batch.rateLimited++;
+        if (timedOut)
+            batch.timeouts++;
+        if (latencyMs > 0)
+            batch.latencies.push(latencyMs);
+    }
+    /** hand one finished batch to the scaler so it can double/hold/halve. */
+    _flushBatch(b) {
         if (b.calls === 0)
             return;
-        this._batch = { calls: 0, errors: 0, rateLimited: 0, timeouts: 0, latencies: [] };
         const sorted = [...b.latencies].sort((x, y) => x - y);
         const avg = b.latencies.length ? b.latencies.reduce((a, x) => a + x, 0) / b.latencies.length : 0;
         const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : 0;
         this.concurrencyScaler?.onBatch({ calls: b.calls, errors: b.errors, rateLimited: b.rateLimited, timeouts: b.timeouts, avgLatencyMs: avg, p95LatencyMs: p95 });
         this._syncConcurrency();
         this._log('info', 'concurrency', `batch: ${b.calls} calls, avg ${avg.toFixed(0)}ms, p95 ${p95.toFixed(0)}ms, ${b.errors} errors, ${b.rateLimited} rate-limited → concurrency ${this.concurrencyScaler?.current ?? this.limiter.concurrency}`);
+    }
+    /** when all in-flight direct calls drain, hand the instance batch to the scaler.
+     *  generate() flows flush their own per-call batch instead (see generate). */
+    _maybeFlushBatch() {
+        if (this._activeCalls > 0)
+            return;
+        const b = this._batch;
+        if (b.calls === 0)
+            return;
+        this._batch = this._newBatch();
+        this._flushBatch(b);
     }
     async getNextApiKey() {
         return this._keyMutex.run(async () => {
@@ -440,54 +584,55 @@ export class Deepthink extends EventEmitter {
     }
     normalizeMessages(input, opts = {}) {
         const messages = normalizeInputToMessages(input);
-        if (!opts.autoSystemPrompt)
+        // autoSystemPrompt defaults on: a supplied systemPrompt is injected unless
+        // the caller opts out; with none, the type/depth default is used
+        if (opts.autoSystemPrompt === false)
             return messages;
         const sys = typeof opts.systemPrompt === 'string' ? opts.systemPrompt.trim() : '';
         return insertSystemPrompt(messages, sys || createDefaultSystemPrompt(opts.type || 'string', opts.depth ?? 0));
     }
-    async callChat(messages, stream = false, onChunk = null, opts = {}) {
-        if (opts.autoChoose) {
-            // hyperparameter tuner: bounded — falls back to defaults instead of
-            // looping forever if the model refuses to emit JSON.
-            let validSettings = null;
-            for (let tries = 0; tries < 3 && !validSettings; tries++) {
-                try {
-                    const metaOpts = { ...opts, autoChoose: false, think: false, format: 'json', _phase: 'meta', _depth: 1 };
-                    const sysPrompt = 'You are a hyperparameter tuner for LLM inference. ' +
-                        'Select the optimal sampling parameters for the task type described.\n\n' +
-                        'PARAMETER GUIDE:\n' +
-                        '  - Code generation: temperature=0.1, top_p=0.8, top_k=20\n' +
-                        '  - JSON/structured output: temperature=0.0, top_p=1.0, top_k=1\n' +
-                        '  - Creative/generative writing: temperature=0.7-0.9, top_p=0.8-0.95, top_k=20-50\n' +
-                        '  - Reasoning/analysis: temperature=0.5-0.6, top_p=0.8, top_k=20\n' +
-                        '  - Factual Q&A/verification: temperature=0.0-0.2, top_p=0.8, top_k=10\n\n' +
-                        'Output ONLY valid JSON: {"temperature":0.7,"top_p":0.9,"top_k":40}';
-                    const msgContext = JSON.stringify(messages);
-                    const metaR = await this.callChat([{ role: 'system', content: sysPrompt }, { role: 'user', content: `Select optimal sampling parameters for this task:\n${msgContext}` }], false, null, metaOpts);
-                    const match = (metaR.content || '').match(/\{[\s\S]*\}/);
-                    if (!match)
-                        throw new Error('No JSON detected');
-                    const parsed = JSON.parse(match[0]);
-                    if ('temperature' in parsed && 'top_p' in parsed && 'top_k' in parsed) {
-                        const temp = Number(parsed.temperature);
-                        const p = Number(parsed.top_p);
-                        const k = Number(parsed.top_k);
-                        if (!isNaN(temp) && !isNaN(p) && !isNaN(k)) {
-                            validSettings = { temperature: temp, top_p: p, top_k: k };
-                        }
+    /** hyperparameter tuner: bounded and fed a short task summary, never the
+     *  whole prompt; falls back to null (profile defaults) if it won't emit JSON. */
+    async _chooseSampling(input, opts) {
+        const sysPrompt = 'You are a hyperparameter tuner for LLM inference. ' +
+            'Select the optimal sampling parameters for the task type described.\n\n' +
+            'PARAMETER GUIDE:\n' +
+            '  - Code generation: temperature=0.1, top_p=0.8, top_k=20\n' +
+            '  - JSON/structured output: temperature=0.0, top_p=1.0, top_k=1\n' +
+            '  - Creative/generative writing: temperature=0.7-0.9, top_p=0.8-0.95, top_k=20-50\n' +
+            '  - Reasoning/analysis: temperature=0.5-0.6, top_p=0.8, top_k=20\n' +
+            '  - Factual Q&A/verification: temperature=0.0-0.2, top_p=0.8, top_k=10\n\n' +
+            'Output ONLY valid JSON: {"temperature":0.7,"top_p":0.9,"top_k":40}';
+        const summary = messagesToText(input).replace(/\s+/g, ' ').trim().slice(0, 400);
+        let validSettings = null;
+        for (let tries = 0; tries < 3 && !validSettings; tries++) {
+            try {
+                const metaOpts = { ...opts, autoChoose: false, think: false, format: 'json', _phase: 'meta', _depth: 1 };
+                const metaR = await this.callChat([{ role: 'system', content: sysPrompt }, { role: 'user', content: `Select optimal sampling parameters for this task:\n${summary}` }], false, null, metaOpts);
+                const match = (metaR.content || '').match(/\{[\s\S]*\}/);
+                if (!match)
+                    throw new Error('No JSON detected');
+                const parsed = JSON.parse(match[0]);
+                if ('temperature' in parsed && 'top_p' in parsed && 'top_k' in parsed) {
+                    const temp = Number(parsed.temperature);
+                    const p = Number(parsed.top_p);
+                    const k = Number(parsed.top_k);
+                    if (!isNaN(temp) && !isNaN(p) && !isNaN(k)) {
+                        validSettings = { temperature: temp, top_p: p, top_k: k };
                     }
                 }
-                catch {
-                    // retry, then fall through to defaults
-                }
             }
-            if (validSettings) {
-                opts = { ...opts, autoChoose: false };
-                opts.options = { ...(opts.options || {}), ...validSettings };
+            catch {
+                // retry, then fall through to defaults
             }
-            else {
-                opts = { ...opts, autoChoose: false };
-            }
+        }
+        return validSettings;
+    }
+    async callChat(messages, stream = false, onChunk = null, opts = {}) {
+        if (opts.autoChoose) {
+            // direct callers still get tuned; generate() resolves autoChoose once
+            const picked = await this._chooseSampling(messages, opts);
+            opts = { ...opts, autoChoose: false, ...(picked ? { options: { ...(opts.options || {}), ...picked } } : {}) };
         }
         if (opts._globalBudget) {
             opts._globalBudget.llmCalls = (opts._globalBudget.llmCalls || 0) + 1;
@@ -495,6 +640,15 @@ export class Deepthink extends EventEmitter {
                 throw new Error('Global LLM call budget exhausted');
             }
         }
+        // top-level sampling keys act like options; nested options still win
+        const topLevelSampling = {};
+        for (const k of ['temperature', 'top_p', 'top_k', 'num_predict']) {
+            const v = opts[k];
+            if (v !== undefined)
+                topLevelSampling[k] = v;
+        }
+        // generate() scopes batch stats per flow; direct calls share the instance batch
+        const batch = opts._batchStats ?? this._batch;
         // trace: record every call with full prompt/response + timing
         const trace = opts._trace ?? null;
         const phase = opts._phase || 'unknown';
@@ -517,10 +671,11 @@ export class Deepthink extends EventEmitter {
                 const mergedOptions = {
                     ...qwen,
                     ...samplingProfile,
+                    ...topLevelSampling,
                     ...(opts.options || {})
                 };
                 try {
-                    const result = await this.limiter.add(() => client.chat({
+                    const result = await this._enqueue(() => client.chat({
                         model: opts.model || this.model,
                         messages: consolidateSystemMessages(messages),
                         stream: useStream,
@@ -541,7 +696,7 @@ export class Deepthink extends EventEmitter {
                             responseTokens: result.responseTokens ?? null,
                             status: 'ok'
                         });
-                    this._recordBatchCall(true, false, false, Date.now() - t0);
+                    this._recordBatchCall(true, false, false, Date.now() - t0, batch);
                     return result;
                 }
                 catch (err) {
@@ -551,7 +706,7 @@ export class Deepthink extends EventEmitter {
                     const timedOut = isTimeoutError(err);
                     this.concurrencyScaler?.onError(err);
                     this._syncConcurrency();
-                    this._recordBatchCall(false, rateLimited, timedOut, Date.now() - t0);
+                    this._recordBatchCall(false, rateLimited, timedOut, Date.now() - t0, batch);
                     if (attempt === 0 && !rateLimited && /stream|chunked/i.test(lastErr.message) && useStream) {
                         useStream = false;
                         continue;
@@ -578,7 +733,8 @@ export class Deepthink extends EventEmitter {
         }
         finally {
             this._activeCalls--;
-            this._maybeFlushBatch();
+            if (!opts._batchStats)
+                this._maybeFlushBatch();
         }
     }
     async detectComputeNeeds(input, opts = {}) {
@@ -671,106 +827,54 @@ export class Deepthink extends EventEmitter {
         }
         return first;
     }
-    async runChecks(input, response, checksCount, opts = {}, groundTruth = null, sandboxPrefix = []) {
-        const inputText = messagesToText(input);
+    /** the persona roster for one check pass (shared by runChecks and the loop's counts) */
+    _checkerRoster(inputText, checksCount, opts, groundTruth) {
         const gtVal = groundTruth?.sandboxValidated ? String(groundTruth.value).trim() : null;
+        return buildCheckerRoster({
+            inputText,
+            checksCount,
+            depth: opts.depth ?? 0,
+            gtVal,
+            blind: opts.checkStyle !== 'full',
+            auditModel: this.auditModel
+        });
+    }
+    async runChecks(input, response, checksCount, opts = {}, groundTruth = null, sandboxPrefix = [], roster) {
+        const inputText = messagesToText(input);
         // checkStyle: 'full' = checker audits the whole draft; 'blind' (DEFAULT)
         // = checker sees ONLY the claimed answer and must re-derive it
         // (verifier-blind — fresh-context verifier subagents outperform
         // self-critique per Anthropic's documented recipe).
         const blind = opts.checkStyle !== 'full';
-        const claimed = blind ? (() => {
-            const m = response.match(/ANSWER\s*:\s*([^\n]+)/i);
-            if (m)
-                return m[1].trim();
-            const b = response.match(/\[([^\]]+)\]\s*$/m);
-            if (b)
-                return b[1].trim();
-            return response.trim().slice(-160);
-        })() : null;
-        const personas = [{
-                label: 'Standard',
-                system: gtVal
-                    ? `You are a Ground Truth Verifier. The sandbox-verified answer is [${gtVal}]. Your sole mission is to detect any deviation from this value. If the response contradicts this value or omits it where required, you MUST return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                    : blind
-                        ? `You are an Independent Verifier. You see ONLY the claimed answer, never the reasoning. Solve the problem yourself from scratch and judge whether the claim is correct. If it is wrong, or you cannot confirm it, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                        : `You are a Quality Assurance Specialist. Audit the response for correctness, completeness, and adherence to the user's constraints. If any critical detail is missing or incorrect, you MUST return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-            }, {
-                label: 'Adversarial',
-                system: gtVal
-                    ? `You are a Red-Team Auditor. The verified answer is [${gtVal}]. Your goal is to dismantle the response. Look for "hallucinated precision" (adding detail that isn't true), logical leaps, or subtle deviations from the ground truth. If you find ANY flaw, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                    : blind
-                        ? `You are an Adversarial Verifier. You see ONLY the claimed answer. Solve the problem independently, then attack the claim from every angle. Only return YES if the claim is unquestionably correct. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                        : `You are a Red-Team Auditor. Assume the response contains a subtle error, a logical gap, or a hallucination. Be ruthless. Only return YES if the response is absolutely flawless. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-            }, {
-                label: 'Numerical',
-                model: this.auditModel,
-                system: gtVal
-                    ? `You are a Numerical Forensic Analyst. Does the response explicitly and correctly state the verified value [${gtVal}]? Any rounding error, sign flip, or missing digit is a failure. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                    : blind
-                        ? `You are a Numerical Verifier. Recompute the claimed answer yourself. Any rounding error, sign flip, or missing digit means the claim is wrong — return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                        : `You are a Numerical Forensic Analyst. Audit every number and calculation in the response. Check for internal consistency, order-of-magnitude errors, and precision loss. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-            }, {
-                label: 'Backward',
-                system: gtVal
-                    ? `You are a Backward Verifier. The verified answer is [${gtVal}]. Reconstruct the original problem from the response, then diff it against the actual input. Flag any constraint the response misread, missed, or added, and any edge case ignored. If the response's reasoning contradicts the verified value, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                    : blind
-                        ? `You are a Backward Verifier. You see ONLY the claimed answer. Reconstruct the problem that would produce this answer, then compare against the actual input. If the claimed answer implies a different problem than the one asked, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-                        : `You are a Backward Verifier. Reconstruct the original problem from the response, then diff it against the actual input. Flag every constraint the response misread, missed, or added, and every edge case ignored. If the response solved a different problem than the one asked, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}`
-            }];
-        // step-level (process) verification for hard problems — PRM800K: process
-        // supervision beats outcome supervision (78.2 vs 72.4). needs the FULL
-        // solution, not the blind claimed answer, so it gets its own display.
-        if ((opts.depth ?? 0) >= 3) {
-            personas.push({
-                label: 'StepLevel',
-                full: true,
-                system: 'You are a Step-Level Verifier. Below is a solution broken into numbered steps. For EACH step, judge whether it is correct (sound math, no logical leaps, no misread constraints). A single wrong step invalidates the whole solution. Output ONLY valid JSON: {"step_scores":[0.0,1.0,...],"verdict":"YES/NO","reason":"..."}'
-            });
-        }
-        // proof-specific personas — triggered when the input looks like a proof
-        // problem (USAMO/Putnam style: "prove that", "find all", "determine all")
-        if (isProofProblem(inputText)) {
-            personas.push({
-                label: 'CaseCoverage',
-                full: true,
-                system: 'You are a Case Exhaustion Checker for proof problems. Verify that ALL cases are enumerated and covered. Look for: (1) missing boundary cases (n=0, n=1, edge values), (2) unproven "without loss of generality" claims, (3) cases assumed but not checked. If ANY case is missing or unproven, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}'
-            });
-            personas.push({
-                label: 'LemmaValidator',
-                full: true,
-                system: 'You are a Lemma Validator for proof problems. Check that EVERY intermediate claim is justified (not assumed). Look for: (1) "clearly" / "obviously" without proof, (2) circular reasoning, (3) claims that need a lemma but don\'t have one. If ANY lemma is unjustified, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}'
-            });
-            personas.push({
-                label: 'CounterexampleSearch',
-                full: true,
-                system: 'You are a Counterexample Hunter for proof problems. Your ONLY job is to find a counterexample that breaks the claimed result. Try: (1) edge cases (n=0, n=1, large n), (2) special structures (primes, perfect squares), (3) boundary values. If you find ANY counterexample, return NO. Output ONLY valid JSON: {"verdict":"YES/NO","reason":"..."}'
-            });
-        }
-        const personasFinal = personas.slice(0, Math.min(checksCount, 6)); // increased from 4 to 6 to fit proof personas
+        const claimed = blind ? (explicitAnswer(response) ?? response.trim().slice(-160)) : null;
+        const personasFinal = roster ?? this._checkerRoster(inputText, checksCount, opts, groundTruth);
         const shown = claimed ? `<claimed answer>\n${claimed}\n</claimed answer>` : response;
+        // blind verifiers must never see sandbox output (validated values already
+        // reach them via the ground-truth persona prompt; candidates would anchor)
+        const prefix = blind ? [] : sandboxPrefix;
         // full-response checkers just audit (150 is plenty); claimed-only checkers
         // must re-derive the answer, and a 150-token cap was truncating them
         // mid-derivation → guaranteed spurious NO verdicts → revision churn
-        const results = await Promise.allSettled(personasFinal.map(p => this.callChat([...sandboxPrefix, { role: 'system', content: p.system }, { role: 'user', content: `<input>\n${inputText}\n</input>\n\n<response>\n${p.full ? response : shown}\n</response>\n\nVerdict:` }], false, null, { ...opts, think: false, model: p.model || this.auditModel, samplingProfile: 'verify', _phase: 'checks', _depth: 3, options: { ...(opts.options || {}), num_predict: p.full ? 150 : 1000 } })));
+        const results = await Promise.allSettled(personasFinal.map(p => this.callChat([...prefix, { role: 'system', content: p.system }, { role: 'user', content: `<input>\n${inputText}\n</input>\n\n<response>\n${p.full ? response : shown}\n</response>\n\nVerdict:` }], false, null, { ...opts, think: false, model: p.model || this.auditModel, samplingProfile: 'verify', _phase: 'checks', _depth: 3, options: { ...(opts.options || {}), num_predict: p.full ? 150 : 1000 } })));
         return results.map((r, i) => {
             const p = personasFinal[i];
             if (r.status === 'rejected') {
                 return { correct: false, feedback: `Checker (${p.label}): ${r.reason?.message}` };
             }
             const text = (r.value.content || '').trim();
+            // fenced or prose-wrapped JSON is still JSON; plain text only as fallback
+            const parsed = tryParseJsonSafe(text, CHECKER_VERDICT_SCHEMA);
             let verdict;
             let reason;
-            try {
-                const j = JSON.parse(text);
-                verdict = j.verdict;
-                reason = j.reason;
+            if (parsed && parsed.verdict != null) {
+                verdict = parsed.verdict;
+                reason = parsed.reason == null ? undefined : String(parsed.reason);
             }
-            catch {
+            else {
                 verdict = /^YES/i.test(text) ? 'YES' : 'NO';
                 reason = text.replace(/^NO[:\s]*/i, '');
             }
-            const ok = /^YES$/i.test(String(verdict || ''));
+            const ok = verdict === true || /^YES$/i.test(String(verdict || ''));
             return { correct: ok, feedback: ok ? null : reason || `Checker (${p.label}) flagged response.` };
         });
     }
@@ -806,17 +910,29 @@ export class Deepthink extends EventEmitter {
         const checks = opts.checks ?? 0;
         const onChunk = opts.onChunk ?? null;
         const mergedOpts = { ...opts, type, depth };
+        // per-generate batch stats so concurrent generate() calls never share a flush
+        const batch = this._newBatch();
+        mergedOpts._batchStats = batch;
         const brain = mergedOpts.humanBrain ? (mergedOpts._brain instanceof Brain ? mergedOpts._brain : new Brain()) : null;
         // trace: one store per generation, threaded through every call
         const trace = (mergedOpts._trace instanceof TraceStore ? mergedOpts._trace : null) ?? new TraceStore(this.traceMode === 'off' ? 'off' : 'flat', 500);
         mergedOpts._trace = trace;
-        this._lastTrace = trace;
         trace.markStart();
         const traceScope = trace.pushScope('generate');
         try {
+            // autoChoose: tune sampling once per generate, not once per inner callChat
+            if (mergedOpts.autoChoose) {
+                const picked = await this._chooseSampling(input, mergedOpts);
+                mergedOpts.autoChoose = false;
+                if (picked)
+                    mergedOpts.options = { ...(mergedOpts.options || {}), ...picked };
+            }
             return await this._generateInner(input, type, depth, checks, onChunk, mergedOpts, brain, trace);
         }
         finally {
+            // _lastTrace is the latest COMPLETED flow; concurrent calls each emit their own
+            this._lastTrace = trace;
+            this._flushBatch(batch);
             trace.popScope();
             if (trace.size > 0) {
                 this.emit('trace', trace);
@@ -826,11 +942,12 @@ export class Deepthink extends EventEmitter {
     }
     async _generateInner(input, type, depth, checks, onChunk, mergedOpts, brain, trace) {
         if (Array.isArray(mergedOpts.mixtureModels) && mergedOpts.mixtureModels.length >= 2) {
+            const loose = this._looseCallChat();
             const bound = mergedOpts.mixtureModels.map(m => ({
                 name: typeof m === 'string' ? m : m.name,
-                callChat: typeof m === 'string' ? this.callChat.bind(this) : (m.callChat || this.callChat.bind(this))
+                callChat: typeof m === 'string' ? loose : (m.callChat || loose)
             }));
-            const judge = mergedOpts.mixtureJudge || this.callChat.bind(this);
+            const judge = mergedOpts.mixtureJudge || loose;
             const r = await runMoA(bound, judge, input, { ...mergedOpts, _phase: 'mixture' });
             return parseDataType(r.answer, type !== 'string' ? type : 'string');
         }
@@ -860,33 +977,37 @@ export class Deepthink extends EventEmitter {
             return parseDataType(r.answer, type !== 'string' ? type : 'string');
         }
         if (mergedOpts.planExecute) {
-            const r = await runPlanAndExecute(this.callChat.bind(this), input, mergedOpts);
+            const r = await runPlanAndExecute(this._looseCallChat(), input, mergedOpts);
             return parseDataType(r.answer, type !== 'string' ? type : 'string');
         }
         if (mergedOpts.debate) {
-            const r = await runDebate(this.callChat.bind(this), input, mergedOpts);
+            const r = await runDebate(this._looseCallChat(), input, mergedOpts);
             return parseDataType(r.answer, type !== 'string' ? type : 'string');
         }
         if (mergedOpts.selfConsistency && (mergedOpts.selfConsistencySamples || 5) >= 2) {
-            const r = await selfConsistency(this.callChat.bind(this), input, mergedOpts);
+            // selfConsistency sizes its sample from opts.samples; selfConsistencySamples is the documented knob
+            const scOpts = { ...mergedOpts, samples: mergedOpts.selfConsistencySamples ?? mergedOpts.samples };
+            const r = await selfConsistency(this._looseCallChat(), input, scOpts);
             return parseDataType(r.answer, type !== 'string' ? type : 'string');
         }
         let reflexionCtx = null;
+        let reflexionHint = '';
         if (mergedOpts.reflexion) {
-            reflexionCtx = attachReflexion(this.callChat.bind(this), input, mergedOpts);
+            reflexionCtx = attachReflexion(this._looseCallChat(), input, mergedOpts);
+            reflexionHint = await reflexionCtx.getHint();
         }
         const calibrator = mergedOpts.calibrate ? makeCalibrator(mergedOpts._calibration || {}) : null;
         if (mergedOpts.analytical && !mergedOpts._skipAnalytical) {
             const ctx = {
-                callChat: this.callChat.bind(this),
+                callChat: this._looseCallChat(),
                 generate: this.generate.bind(this),
-                limiter: { run: (fn) => this.limiter.add(fn) }
+                limiter: { run: (fn) => this._enqueue(fn) }
             };
             return analyzeAndSolve(ctx, input, type, depth, checks, onChunk, mergedOpts, 0);
         }
         if (mergedOpts.cognitiveFlow && !mergedOpts._skipCognitiveFlow) {
             const inputText = messagesToText(input);
-            const flowResult = await runCognitiveFlow(this.callChat.bind(this), inputText, mergedOpts);
+            const flowResult = await runCognitiveFlow(this._looseCallChat(), inputText, { ...mergedOpts, onChunk: mergedOpts.onChunk ?? undefined });
             // answerFormat: 'bracket' — the final answer must land as [value]
             // on the last line, so extractors (benchmark verify, tools) can
             // find it unambiguously instead of guessing at prose.
@@ -961,7 +1082,7 @@ export class Deepthink extends EventEmitter {
         // winner's reasoning. confidently-wrong probes share one error, and the
         // old code let a wrong consensus both anchor the final call AND skip the
         // consistency sample — double blind spot.
-        let probeConsensusTrusted = true;
+        let probeConsensusTrusted = false;
         let codeRes = null;
         if (depth > 0) {
             // the trained prompt ALSO rides into the probes themselves: they are
@@ -991,8 +1112,9 @@ export class Deepthink extends EventEmitter {
                 // red-flagged so the final call re-derives instead of rubber-stamping.
                 // sound winner → trust it, and keep skipping the redundant consistency
                 // call. only the consensus path grades — the synthesis path already
-                // re-examined every probe.
-                probeConsensusTrusted = !!probeConsensus;
+                // re-examined every probe. fail closed: a grader error/unparseable
+                // reply leaves the consensus untrusted so the consistency sample runs.
+                probeConsensusTrusted = false;
                 if (probeConsensus && thinkResults.consensusText) {
                     try {
                         const verdict = await this.callChat([
@@ -1002,14 +1124,16 @@ export class Deepthink extends EventEmitter {
                         const vj = extractJSON(verdict.content || '');
                         const total = Number(vj?.total ?? NaN);
                         const flaw = String(vj?.flaw || '').trim();
-                        const sound = isFinite(total) && total >= 0.6 && String(vj?.verdict).toUpperCase() !== 'FLAWED';
+                        const verdictTag = String(vj?.verdict ?? '').trim().toUpperCase();
+                        const sound = verdictTag === 'SOUND' && isFinite(total) && total >= 0.6;
                         probeConsensusTrusted = sound;
                         this._log('info', 'probe_verdict', `consensus [${probeConsensus}] → ${sound ? `SOUND (${total.toFixed(2)})` : `FLAWED (${total.toFixed(2)})${flaw ? ' — ' + flaw : ''}`}`);
                         if (brain)
                             brain.add('probe_verdict', `${sound ? 'SOUND' : 'FLAWED'} ${total.toFixed(2)}`, 8);
                     }
                     catch (e) {
-                        // grader error = no evidence of a flaw → keep trusting the consensus
+                        // grader error proves nothing about the consensus → stay untrusted
+                        probeConsensusTrusted = false;
                         this._log('warn', 'probe_verdict', `grader failed: ${e.message}`);
                     }
                 }
@@ -1029,14 +1153,9 @@ export class Deepthink extends EventEmitter {
                 const needs = await this.detectComputeNeeds(input, mergedOpts);
                 const codeOpts = { ...mergedOpts, _phase: 'codegen' };
                 const callCode = (task) => generateAndRunCode(this.callChat.bind(this), task, inputText, codeOpts);
-                if (reflexionCtx) {
-                    const hint = await reflexionCtx.getHint();
-                    if (hint)
-                        mergedOpts.systemPrompt = (mergedOpts.systemPrompt || '') + '\n\n' + hint;
-                }
                 if (needs.mode === 'parallel') {
                     try {
-                        const results = await Promise.all(needs.tasks.map(t => this.limiter.add(() => callCode(t))));
+                        const results = await Promise.all(needs.tasks.map(t => this._enqueue(() => callCode(t))));
                         const combined = results.map((r, i) => `Task ${i + 1}: ${needs.tasks[i]}\nResult: ${r.result}`).join('\n\n');
                         // a parallel batch is validated only if EVERY subtask was
                         // independently cross-validated; one weak link poisons the lot.
@@ -1155,6 +1274,9 @@ export class Deepthink extends EventEmitter {
         // BEFORE it (consolidateSystemMessages merges system msgs in array
         // order), so the merged system message ends up:
         //   [pin] [evolved] [thinkCtx] [persona...]
+        // reflexion past lessons are a system message (never a systemPrompt mutation)
+        if (reflexionHint)
+            finalMessages = insertSystemPrompt(finalMessages, reflexionHint);
         if (evolvedGuide)
             finalMessages = insertSystemPrompt(finalMessages, evolvedGuide);
         let codeExec = null;
@@ -1222,6 +1344,9 @@ export class Deepthink extends EventEmitter {
         if (checks > 0) {
             const maxIter = mergedOpts.maxCheckIterations ?? 10;
             const gt = codeExec ? { value: codeExec.result, sandboxValidated: !!codeExec.sandboxValidated } : null;
+            // the roster is fixed for this run: its length is the real checker count
+            const checkRoster = this._checkerRoster(inputText, checks, mergedOpts, gt);
+            const checkerCount = checkRoster.length;
             const monitor = new Metacognitive({
                 windowSize: mergedOpts.monitorWindowSize ?? 5,
                 emit: (e, p) => this.emit(e, p)
@@ -1235,7 +1360,7 @@ export class Deepthink extends EventEmitter {
             // revision produces the same value, the answer has stabilized.
             let prevAnswer = normAnswer(extractAnswerValue(rawText));
             for (let iter = 0; iter < maxIter; iter++) {
-                const checkResults = await this.runChecks(input, rawText, checks, mergedOpts, gt, sandboxPrefix);
+                const checkResults = await this.runChecks(input, rawText, checks, mergedOpts, gt, sandboxPrefix, checkRoster);
                 const passed = checkResults.filter(r => r.correct).length;
                 monitor.updateBest(rawText, passed);
                 const failed = checkResults.filter(r => !r.correct);
@@ -1258,7 +1383,7 @@ export class Deepthink extends EventEmitter {
                     stallIter = 0;
                 }
                 else if (++stallIter >= 3) {
-                    this.emit('log', { level: 'warn', msg: `[CHECK LOOP] no improvement in ${stallIter} revisions (best ${bestPassed}/${checks}) — stopping.`, source: 'checks', ts: Date.now() });
+                    this.emit('log', { level: 'warn', msg: `[CHECK LOOP] no improvement in ${stallIter} revisions (best ${bestPassed}/${checkerCount}) — stopping.`, source: 'checks', ts: Date.now() });
                     rawText = monitor.interrupt(rawText);
                     break;
                 }
@@ -1271,13 +1396,12 @@ export class Deepthink extends EventEmitter {
                     break;
                 }
                 const gtReminder = gt?.sandboxValidated ? `GROUND TRUTH: The answer is [${gt.value}]. Do not recalculate.` : '';
-                const feedback = `${failed.length}/${checks} checker(s) found issues:\n` + [...new Set(failed.map(f => f.feedback).filter(Boolean))].map((f, i) => `• ${i + 1}: ${f}`).join('\n') + gtReminder + '\n\nRevise your response to address all issues.';
+                const feedback = `${failed.length}/${checkerCount} checker(s) found issues:\n` + [...new Set(failed.map(f => f.feedback).filter(Boolean))].map((f, i) => `• ${i + 1}: ${f}`).join('\n') + gtReminder + '\n\nRevise your response to address all issues.';
                 const lastIsFeedback = convo.at(-1)?.role === 'user' && convo.at(-1).content.includes('checker(s) found issues');
                 convo = lastIsFeedback ? [...convo.slice(0, -1), { role: 'user', content: feedback }] : [...convo, { role: 'user', content: feedback }];
                 const isLast = iter === maxIter - 1;
-                // proofs need room: 400 tokens fits a short answer, not a Putnam
-                // proof. scale the revise budget to the draft it must fix.
-                const reviseBudget = rawText.length > 600 ? 2000 : 400;
+                // proofs need room: 400 tokens fits a short answer, not a Putnam proof
+                const reviseBudget = draftBudget(rawText);
                 result = await this.callChat([...sandboxPrefix, ...consolidateSystemMessages([...preFinal.filter(m => m.role === 'system'), ...convo])], isStream && isLast, isStream && isLast ? onChunk : null, { ...mergedOpts, samplingProfile: finalSamplingProfile, _phase: 'revise', _depth: 3, options: { ...(mergedOpts.options || {}), num_predict: reviseBudget } });
                 rawText = stripThinkBlocks(result.content || '');
                 // truncation recovery inside the loop: a revise that cuts off
@@ -1300,7 +1424,8 @@ export class Deepthink extends EventEmitter {
                 const curAnswer = normAnswer(extractAnswerValue(rawText));
                 if (curAnswer && curAnswer === prevAnswer) {
                     this.emit('log', { level: 'warn', msg: `[CHECK LOOP] answer stabilized at [${curAnswer}] — commitment boundary reached, stopping.`, source: 'checks', ts: Date.now() });
-                    rawText = monitor.interrupt(rawText);
+                    // keep the revision that stabilized; interrupt() would return an older _best
+                    monitor.updateBest(rawText, passed);
                     break;
                 }
                 prevAnswer = curAnswer;
@@ -1318,43 +1443,48 @@ export class Deepthink extends EventEmitter {
             // skip the sample.
             if (mergedOpts.finalConsistency !== false && !codeExec?.sandboxValidated && !probeConsensusTrusted) {
                 const fmtDir = buildFormatDirective(mergedOpts, type);
-                const mine = extractAnswerValue(rawText);
-                if (fmtDir && mine && mine.length <= 60) {
-                    try {
-                        const indep = await this.callChat([{ role: 'system', content: `Solve the problem independently from scratch. Do not assume any prior work exists. ${fmtDir}` }, { role: 'user', content: inputText }], false, null, { ...mergedOpts, think: true, samplingProfile: 'verify', _phase: 'consistency', _depth: 2, options: { ...(mergedOpts.options || {}), num_predict: 300 } });
-                        const theirs = extractAnswerValue(stripThinkBlocks(indep.content || ''));
-                        if (theirs && normAnswer(theirs) !== normAnswer(mine)) {
-                            this.emit('log', { level: 'warn', msg: `[SELF-CONSISTENCY] independent re-derivation [${theirs}] ≠ pipeline [${mine}] — reconciling`, source: 'checks', ts: Date.now() });
-                            const reconcileMsg = `An independent re-derivation of the problem produced the answer [${theirs}], but your answer is [${mine}]. At most one is right. Re-derive carefully, find the error, and give the final answer.`;
-                            convo = [...convo, { role: 'user', content: reconcileMsg }];
-                            result = await this.callChat([...sandboxPrefix, ...consolidateSystemMessages([...preFinal.filter(m => m.role === 'system'), ...convo])], isStream, isStream ? onChunk : null, { ...mergedOpts, samplingProfile: finalSamplingProfile, _phase: 'revise', _depth: 3, options: { ...(mergedOpts.options || {}), num_predict: rawText.length > 600 ? 2000 : 400 } });
+                const mine = consistencyAnswer(rawText, type);
+                try {
+                    const indep = await this.callChat([{ role: 'system', content: `Solve the problem independently from scratch. Do not assume any prior work exists.${fmtDir ? ' ' + fmtDir : ''}` }, { role: 'user', content: inputText }], false, null, { ...mergedOpts, think: true, samplingProfile: 'verify', _phase: 'consistency', _depth: 2, options: { ...(mergedOpts.options || {}), num_predict: draftBudget(rawText) } });
+                    const theirs = consistencyAnswer(stripThinkBlocks(indep.content || ''), type);
+                    if (!mine || !theirs) {
+                        // nothing comparable on one side; a truncated sample can't contradict the draft
+                        this.emit('log', { level: 'info', msg: '[SELF-CONSISTENCY] independent sample carried no comparable answer — skipping reconcile', source: 'checks', ts: Date.now() });
+                    }
+                    else if (normAnswer(theirs) !== normAnswer(mine)) {
+                        this.emit('log', { level: 'warn', msg: `[SELF-CONSISTENCY] independent re-derivation [${theirs}] ≠ pipeline [${mine}] — reconciling`, source: 'checks', ts: Date.now() });
+                        const reconcileMsg = `An independent re-derivation of the problem produced the answer [${theirs}], but your answer is [${mine}]. At most one is right. Re-derive carefully, find the error, and give the final answer.`;
+                        convo = [...convo, { role: 'user', content: reconcileMsg }];
+                        result = await this.callChat([...sandboxPrefix, ...consolidateSystemMessages([...preFinal.filter(m => m.role === 'system'), ...convo])], isStream, isStream ? onChunk : null, { ...mergedOpts, samplingProfile: finalSamplingProfile, _phase: 'revise', _depth: 3, options: { ...(mergedOpts.options || {}), num_predict: draftBudget(rawText) } });
+                        rawText = stripThinkBlocks(result.content || '');
+                        if (looksTruncated(rawText)) {
+                            const finishMsg = { role: 'user', content: `Your previous response was cut off mid-sentence:\n\n"""${rawText.slice(-800)}"""\n\nState the final conclusion in one sentence, then complete the proof concisely. If the full proof is too long, give the conclusion and the key argument.` };
+                            result = await this.callChat([...sandboxPrefix, ...consolidateSystemMessages([...preFinal.filter(m => m.role === 'system'), ...convo, finishMsg])], isStream, isStream ? onChunk : null, { ...mergedOpts, samplingProfile: finalSamplingProfile, _phase: 'revise', _depth: 3, options: { ...(mergedOpts.options || {}), num_predict: 2500 } });
                             rawText = stripThinkBlocks(result.content || '');
-                            if (looksTruncated(rawText)) {
-                                const finishMsg = { role: 'user', content: `Your previous response was cut off mid-sentence:\n\n"""${rawText.slice(-800)}"""\n\nState the final conclusion in one sentence, then complete the proof concisely. If the full proof is too long, give the conclusion and the key argument.` };
-                                result = await this.callChat([...sandboxPrefix, ...consolidateSystemMessages([...preFinal.filter(m => m.role === 'system'), ...convo, finishMsg])], isStream, isStream ? onChunk : null, { ...mergedOpts, samplingProfile: finalSamplingProfile, _phase: 'revise', _depth: 3, options: { ...(mergedOpts.options || {}), num_predict: 2500 } });
-                                rawText = stripThinkBlocks(result.content || '');
-                            }
-                            const recheck = await this.runChecks(input, rawText, checks, mergedOpts, gt, sandboxPrefix);
-                            const passed2 = recheck.filter(r => r.correct).length;
-                            this.emit('log', { level: 'info', msg: `[SELF-CONSISTENCY] reconciled answer passed ${passed2}/${checks} checks`, source: 'checks', ts: Date.now() });
                         }
-                        else {
-                            this.emit('log', { level: 'info', msg: `[SELF-CONSISTENCY] independent re-derivation confirmed [${theirs}]`, source: 'checks', ts: Date.now() });
-                        }
+                        const recheck = await this.runChecks(input, rawText, checks, mergedOpts, gt, sandboxPrefix, checkRoster);
+                        const passed2 = recheck.filter(r => r.correct).length;
+                        this.emit('log', { level: 'info', msg: `[SELF-CONSISTENCY] reconciled answer passed ${passed2}/${checkerCount} checks`, source: 'checks', ts: Date.now() });
                     }
-                    catch (e) {
-                        this.emit('log', { level: 'warn', msg: `[SELF-CONSISTENCY] sample failed: ${e.message}`, source: 'checks', ts: Date.now() });
+                    else {
+                        this.emit('log', { level: 'info', msg: `[SELF-CONSISTENCY] independent re-derivation confirmed [${theirs}]`, source: 'checks', ts: Date.now() });
                     }
+                }
+                catch (e) {
+                    this.emit('log', { level: 'warn', msg: `[SELF-CONSISTENCY] sample failed: ${e.message}`, source: 'checks', ts: Date.now() });
                 }
             }
         }
         if (brain)
             brain.add('final_response', rawText, 9);
         if (Array.isArray(mergedOpts._compressMessages)) {
-            mergedOpts._compressMessages = await compress(this.callChat.bind(this), mergedOpts._compressMessages, mergedOpts);
+            const compressed = await compress(this.callChat.bind(this), mergedOpts._compressMessages, mergedOpts);
+            // mutate the caller's array in place; generate returns no result object
+            mergedOpts._compressMessages.splice(0, mergedOpts._compressMessages.length, ...compressed);
         }
         else if (Array.isArray(mergedOpts._truncatableMessages) && mergedOpts._truncatableMessages.length > 12) {
-            mergedOpts._truncatableMessages = truncateMiddle(mergedOpts._truncatableMessages, 4, 8);
+            const truncated = truncateMiddle(mergedOpts._truncatableMessages, 4, 8);
+            mergedOpts._truncatableMessages.splice(0, mergedOpts._truncatableMessages.length, ...truncated);
         }
         if (calibrator) {
             const truth = mergedOpts._groundTruth;
@@ -1370,18 +1500,11 @@ export class Deepthink extends EventEmitter {
             catch { /* swallow */ }
         }
         let finalOutput = parseDataType(rawText, type !== 'string' ? type : 'string');
-        if (mergedOpts.ollamaOutput) {
-            finalOutput = result.thinking ? ` thinking\n${result.thinking}\n response\n\n${rawText}` : rawText;
+        if (mergedOpts.ollamaOutput && typeof finalOutput === 'string') {
+            // real think tags for text output; typed requests keep the parsed value
+            finalOutput = result.thinking ? `<think>\n${result.thinking}\n</think>\n\n${finalOutput}` : finalOutput;
         }
         return finalOutput;
     }
 }
-Deepthink.BrainMemory = Brain;
-Deepthink.MetacognitiveMonitor = Metacognitive;
-Deepthink.AsyncMutex = Async;
-Deepthink.compareResults = compareResults;
-Deepthink.PYTHON_BIN = PYTHON_BIN;
-Deepthink.SANDBOX_GT_SENTINEL = sandbox;
-Deepthink.SAMPLING = SAMPLING;
-Deepthink.QWEN_DEFAULTS = qwen;
 export default Deepthink;

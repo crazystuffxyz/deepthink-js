@@ -42,19 +42,46 @@ function* walk(dir, { ignores = DEFAULT_IGNORES, maxDepth = 12, _depth = 0 } = {
   }
 }
 
+// large files (bundles, logs, binaries) are skipped instead of read whole
+const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+
+function readTextFile(file, maxBytes = MAX_TEXT_FILE_BYTES) {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const buf = fs.readFileSync(file);
+    if (buf.includes(0)) return null; // binary
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function countLines(text) {
+  if (!text) return 0;
+  let n = 1;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  return n;
+}
+
 // ripgrep-style search. up to `limit` hits with line numbers + trimmed text.
-function searchCodebase({ root, query, regex = false, caseSensitive = false, filePattern, limit = 200 }) {
+function searchCodebase({
+  root,
+  query,
+  regex = false,
+  caseSensitive = false,
+  filePattern,
+  limit = 200,
+  maxFileBytes = MAX_TEXT_FILE_BYTES,
+}) {
   const re = regex ? new RegExp(query, caseSensitive ? 'g' : 'gi') : null;
   const reFile = filePattern ? new RegExp(filePattern) : null;
+  const needle = regex ? '' : caseSensitive ? query : String(query).toLowerCase();
   const out = [];
   for (const file of walk(root)) {
     if (reFile && !reFile.test(file)) continue;
-    let text;
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
+    const text = readTextFile(file, maxFileBytes);
+    if (text === null) continue;
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -62,8 +89,8 @@ function searchCodebase({ root, query, regex = false, caseSensitive = false, fil
       if (re) {
         re.lastIndex = 0;
         hit = re.test(line);
-      } else if (caseSensitive) hit = line.includes(query);
-      else hit = line.toLowerCase().includes(query.toLowerCase());
+      } else if (caseSensitive) hit = line.includes(needle);
+      else hit = line.toLowerCase().includes(needle);
       if (hit) {
         out.push({
           file: path.relative(root, file).replace(/\\/g, '/'),
@@ -77,14 +104,42 @@ function searchCodebase({ root, query, regex = false, caseSensitive = false, fil
   return out;
 }
 
+// single-pass glob -> regex: escape metachars, '**/' = any depth, '*' = one segment
+function globToRegExp(pattern) {
+  const p = String(pattern || '').replace(/\\/g, '/');
+  let out = '^';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*') {
+      if (p[i + 1] === '*') {
+        if (p[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if ('\\^$.|?+()[]{}'.includes(c)) {
+      out += '\\' + c;
+    } else {
+      out += c;
+    }
+  }
+  return new RegExp(out + '$');
+}
+
 // find files by name pattern. glob-ish, `*` and `**`.
 function findFiles({ root, namePattern, limit = 200 }) {
-  const re = new RegExp('^' + namePattern.replace(/\./g, '\\.').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*') + '$');
+  const re = globToRegExp(namePattern);
   const out = [];
   for (const file of walk(root)) {
     const base = path.basename(file);
-    if (re.test(base) || re.test(file.replace(/\\/g, '/'))) {
-      out.push({ path: path.relative(root, file).replace(/\\/g, '/') });
+    const rel = path.relative(root, file).replace(/\\/g, '/');
+    if (re.test(base) || re.test(rel)) {
+      out.push({ path: rel });
       if (out.length >= limit) return out;
     }
   }
@@ -99,12 +154,8 @@ function buildImportMap({ root, exts = new Set(['.js', '.cjs', '.mjs', '.ts', '.
   for (const file of walk(root)) {
     const ext = path.extname(file);
     if (!exts.has(ext)) continue;
-    let text;
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
+    const text = readTextFile(file);
+    if (text === null) continue;
     const rel = path.relative(root, file).replace(/\\/g, '/');
     const imports = new Set();
     for (const m of text.matchAll(requireRe)) imports.add(m[1]);
@@ -188,12 +239,8 @@ function projectOverview({ root, limit = 20 }) {
     const dir = path.relative(root, path.dirname(file)).replace(/\\/g, '/') || '.';
     byDir[dir] = (byDir[dir] || 0) + 1;
     total++;
-    try {
-      const text = fs.readFileSync(file, 'utf8');
-      loc += text.split(/\r?\n/).length;
-    } catch {
-      // binary, skip
-    }
+    const text = readTextFile(file);
+    if (text !== null) loc += countLines(text);
   }
   const topExt = Object.entries(byExt)
     .sort((a, b) => b[1] - a[1])

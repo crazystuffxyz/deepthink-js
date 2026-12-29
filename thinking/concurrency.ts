@@ -56,18 +56,83 @@ export function isTimeoutError(err: unknown): boolean {
 }
 
 export function loadConcurrencyCache(): ConcurrencyCache {
+  let raw: unknown;
   try {
-    return JSON.parse(fs.readFileSync(CACHE_PATH, 'utf-8')) as ConcurrencyCache;
+    raw = JSON.parse(fs.readFileSync(CACHE_PATH, 'utf-8'));
   } catch {
     return {};
   }
+  // a valid-JSON literal (null, [], "x") is not a cache map
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: ConcurrencyCache = {};
+  for (const [model, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const e = entry as { level?: unknown; when?: unknown };
+    const level = Number(e.level);
+    if (!Number.isFinite(level) || level < 1) continue;
+    const when = Number(e.when);
+    out[model] = { level: Math.floor(level), when: Number.isFinite(when) ? when : 0 };
+  }
+  return out;
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// rename over an open file needs retries on windows
+function renameOver(from: string, to: string): boolean {
+  for (let i = 0; i < 6; i++) {
+    try {
+      fs.renameSync(from, to);
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') return false;
+      sleepSync(15 * (i + 1));
+    }
+  }
+  return false;
 }
 
 export function saveConcurrencyCache(cache: ConcurrencyCache): void {
+  const data = JSON.stringify(cache, null, 2);
+  const tmp = `${CACHE_PATH}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
   try {
-    fs.writeFileSync(CACHE_PATH, JSON.stringify(cache, null, 2), 'utf-8');
+    fs.writeFileSync(tmp, data, 'utf-8');
+    if (renameOver(tmp, CACHE_PATH)) return;
+  } catch { /* fall through to the direct write */ }
+  try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+  try {
+    fs.writeFileSync(CACHE_PATH, data, 'utf-8');
   } catch {
     // cache is best-effort; never crash the pipeline over it
+  }
+}
+
+// read-modify-write across processes: hold a lock file around load+save
+function withCacheLock<T>(fn: () => T): T {
+  const lockPath = `${CACHE_PATH}.lock`;
+  let fd: number | null = null;
+  for (let i = 0; i < 25 && fd === null; i++) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') break;
+      let stale = false;
+      try { stale = Date.now() - fs.statSync(lockPath).mtimeMs > 5000; } catch { stale = false; }
+      if (stale) { try { fs.unlinkSync(lockPath); } catch { /* raced */ } continue; }
+      sleepSync(10 + i * 5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -109,11 +174,16 @@ export class AdaptiveConcurrency {
     onEvent?: (msg: string) => void;
   }) {
     this.model = opts.model;
-    const cached = loadConcurrencyCache()[opts.model];
     const start = opts.start ?? 2;
-    this.current = Math.max(start, cached?.level ?? 0) || start;
     this.min = opts.min ?? 1;
     this.max = opts.max ?? 32;
+    let cachedLevel = 0;
+    try {
+      const cached = loadConcurrencyCache()[opts.model];
+      if (cached && typeof cached.level === 'number' && Number.isFinite(cached.level)) cachedLevel = Math.floor(cached.level);
+    } catch { cachedLevel = 0; }
+    const seeded = Math.max(start, cachedLevel) || start;
+    this.current = Math.min(Math.max(seeded, this.min), this.max);
     this.probeCalls = opts.probeCalls ?? 12;
     this.state = 'discovering';
     this.backoffBaseMs = opts.backoffBaseMs ?? 800;
@@ -130,6 +200,7 @@ export class AdaptiveConcurrency {
     if (Date.now() >= this.backoffUntil) {
       this.state = this.stateBeforeBackoff;
       this.cleanCount = 0;
+      this.consecutivePressure = 0;
       this.onEvent(`[CONC] backoff over — resuming ${this.state} at ${this.current} concurrent`);
       return true;
     }
@@ -248,6 +319,7 @@ export class AdaptiveConcurrency {
       }
     }
 
+    if (stats.errors === 0 && stats.timeouts === 0) this.consecutivePressure = 0;
     this.latencies.push(stats.avgLatencyMs);
     if (this.latencies.length > 5) this.latencies.shift();
 
@@ -289,8 +361,10 @@ export class AdaptiveConcurrency {
   /** persist the discovered level so the next process starts warm */
   save(): void {
     if (this.current <= 1) return;
-    const cache = loadConcurrencyCache();
-    cache[this.model] = { level: this.current, when: Date.now() };
-    saveConcurrencyCache(cache);
+    withCacheLock(() => {
+      const cache = loadConcurrencyCache();
+      cache[this.model] = { level: this.current, when: Date.now() };
+      saveConcurrencyCache(cache);
+    });
   }
 }

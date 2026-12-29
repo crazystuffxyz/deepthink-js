@@ -1,16 +1,31 @@
 // src/mcp-server/index.js
 // assembles the full deepthink MCP server: one shared context, a registry of
 // every tool, and the SDK wiring (stdio + streamable HTTP on the proxy).
+import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createContext } from './ctx.js';
 import { installDispatch, tools } from './tools.js';
-import { SCHEMAS, toZod } from './schemas.js';
+import { getInputSchema, normalizeToolArgs } from './schemas.js';
 
 const NAME = 'deepthink';
-const VERSION = '2.0.0';
+const FALLBACK_VERSION = '2.2.0';
+
+// read the nearest package.json so the handshake version can't drift from it
+function packageVersion() {
+  try {
+    const pkgPath = fileURLToPath(new URL('../../package.json', import.meta.url));
+    const v = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+    return typeof v === 'string' && v ? v : FALLBACK_VERSION;
+  } catch {
+    return FALLBACK_VERSION;
+  }
+}
+
+const VERSION = packageVersion();
 
 function titleCase(name) {
   return name
@@ -21,21 +36,90 @@ function titleCase(name) {
     .join(' ');
 }
 
+// cut long string leaves so the json body fits a budget; returns the copy + flag
+function truncateStrings(value, budget) {
+  let left = budget;
+  let cut = false;
+  const walk = (v, depth) => {
+    if (typeof v === 'string') {
+      if (v.length <= left) {
+        left -= v.length;
+        return v;
+      }
+      cut = true;
+      const keep = Math.max(0, left);
+      left = 0;
+      return keep > 0 ? v.slice(0, keep) + '...[truncated]' : '[truncated]';
+    }
+    if (v === null || typeof v !== 'object') return v;
+    if (depth > 8) {
+      cut = true;
+      return '[truncated]';
+    }
+    if (v instanceof Date) return v.toISOString();
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = walk(v[k], depth + 1);
+    return out;
+  };
+  return { value: walk(value, 0), cut };
+}
+
+// a sliced json string is invalid json; trim leaves or wrap a partial prefix
+function jsonWithin(value, limit) {
+  let full;
+  try {
+    full = JSON.stringify(value);
+  } catch {
+    return JSON.stringify({ truncated: true, error: 'result is not JSON-serializable' });
+  }
+  if (full === undefined) return 'null';
+  if (full.length <= limit) return full;
+  const { value: shrunk } = truncateStrings(value, Math.max(128, Math.floor(limit * 0.5)));
+  let text = null;
+  try {
+    const body =
+      shrunk && typeof shrunk === 'object' && !Array.isArray(shrunk)
+        ? { ...shrunk, truncated: true }
+        : { truncated: true, value: shrunk };
+    text = JSON.stringify(body);
+  } catch {
+    text = null;
+  }
+  if (text && text.length <= limit) return text;
+  let keep = Math.max(0, limit - 100);
+  let fallback = '';
+  for (let tries = 0; tries < 24; tries++) {
+    fallback = JSON.stringify({ truncated: true, partial: full.slice(0, keep) });
+    if (fallback.length <= limit) return fallback;
+    if (keep === 0) break;
+    keep = Math.floor(keep * 0.8);
+  }
+  return fallback;
+}
+
 // tools return plain values; shape them into an MCP tool result. an explicit
 // ok:false becomes an error result so clients surface it as a failure.
 function shape(value) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  if (value && typeof value === 'object' && value.ok === false) {
-    return { isError: true, content: [{ type: 'text', text: text.slice(0, 4000) }] };
+  const isErr = !!value && typeof value === 'object' && value.ok === false;
+  const limit = isErr ? 4000 : 20000;
+  let text;
+  if (typeof value === 'string') {
+    text = value.length > limit ? value.slice(0, limit) + '...[truncated]' : value;
+  } else {
+    text = jsonWithin(value, limit);
   }
-  return { content: [{ type: 'text', text: text.slice(0, 20000) }] };
+  const content = [{ type: 'text', text }];
+  return isErr ? { isError: true, content } : { content };
 }
 
-function run(fn, args, ctx) {
-  return Promise.resolve(fn(args || {}, ctx)).then(shape).catch((err) => ({
-    isError: true,
-    content: [{ type: 'text', text: `error: ${err.message}` }],
-  }));
+function run(name, fn, args, ctx) {
+  return Promise.resolve(fn(normalizeToolArgs(name, args), ctx))
+    .then(shape)
+    .catch((err) => ({
+      isError: true,
+      content: [{ type: 'text', text: `error: ${err.message}` }],
+    }));
 }
 
 export function createMcpServer(opts = {}) {
@@ -45,15 +129,15 @@ export function createMcpServer(opts = {}) {
   const server = new McpServer({ name: NAME, version: VERSION }, { capabilities: { tools: {} } });
 
   for (const [name, fn] of Object.entries(tools)) {
-    const spec = SCHEMAS[name];
+    const inputSchema = getInputSchema(name) ?? {};
     server.registerTool(
       name,
       {
         title: titleCase(name),
         description: `deepthink tool: ${name}`,
-        inputSchema: spec ? toZod(spec) : {},
+        inputSchema,
       },
-      (args) => run(fn, args, ctx)
+      (args) => run(name, fn, args, ctx)
     );
   }
 
@@ -106,3 +190,5 @@ export function attachMcpRoutes(app) {
   });
   return sessions;
 }
+
+export { VERSION, shape };

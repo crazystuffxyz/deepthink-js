@@ -34,6 +34,8 @@ type EvolveOpts = {
     runId?: string;
     tournamentK?: number;
     seedPrompt?: string;
+    verbose?: boolean;
+    log?: boolean;
     [k: string]: unknown;
 };
 declare function seedPopulation(n: number, rand?: () => number): Candidate[];

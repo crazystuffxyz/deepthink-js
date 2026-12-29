@@ -33,6 +33,8 @@ const HEARTBEAT_MS = 15000;
 const SSE = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' };
 const MARKER = /\n*=== \[FINAL SYNTHESIS\] ===\n*/g;
 const NDJSON = (o) => JSON.stringify(o) + '\n';
+// ollama native streaming expects created_at + done on every chunk
+const ndjsonChunk = (o) => ({ created_at: new Date().toISOString(), done: false, ...o });
 
 function normalizeHost(h) {
   let s = String(h || '').trim() || 'http://localhost:11434';
@@ -44,7 +46,7 @@ function normalizeHost(h) {
 const timeoutFetch = (ms) => {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
-  return { signal: ctrl.signal, done: () => clearTimeout(t) };
+  return { signal: ctrl.signal, done: () => clearTimeout(t), abort: () => ctrl.abort() };
 };
 
 let capStream = null;
@@ -53,12 +55,58 @@ if (process.env.DEEPTHINK_CAPTURE) {
   capStream = fs.createWriteStream(p, { flags: 'a' });
   console.error(`[effortProxy] capturing request bodies to ${p}`);
 }
-// always-on ring (last 50) so GET /_capture can show where effort lives
-// even without DEEPTHINK_CAPTURE
+// ring (last 50) so GET /_capture can show where effort lives without
+// DEEPTHINK_CAPTURE; DEEPTHINK_CAPTURE_RING=0 turns it off
 const CAP_RING_MAX = 50;
 const capRing = [];
+const CAP_RAW = process.env.DEEPTHINK_CAPTURE_RAW === '1';
+const CAP_RING_OFF = process.env.DEEPTHINK_CAPTURE_RING === '0';
+const CAP_BODY_MAX = Number(process.env.DEEPTHINK_CAPTURE_MAX_BYTES || 16_384);
+const CAP_STR_MAX = 2_048;
+const SECRET_KEY_RE = /^(authorization|proxy-authorization|auth|api[-_]?key|x-api-key|x-goog-api-key|anthropic-api-key|cookie|set-cookie|password|passwd|secret|client_secret|access_token|refresh_token|id_token|session_token)$/i;
+const SECRET_FIELD_RE = /(^|_)(password|passwd|secret|api_?key|access_token|refresh_token|id_token|private_key|authorization|cookie)($|_)/i;
+const SECRET_HEADER_RE = /^(authorization|proxy-authorization|api-key|x-api-key|x-goog-api-key|anthropic-api-key|cookie|set-cookie)$/i;
+const B64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
+
+// strip blobs, giant strings and secret fields before anything is stored
+function scrubValue(v, depth = 0) {
+  if (v === null || v === undefined) return v;
+  if (Buffer.isBuffer(v)) return `[buffer ${v.length} bytes]`;
+  if (typeof v === 'string') {
+    if (v.length > 64 && (v.startsWith('data:') || v.includes(';base64,'))) return `[blob ${v.length} chars]`;
+    if (v.length > 1024 && B64_RE.test(v)) return `[blob ${v.length} chars]`;
+    return v.length > CAP_STR_MAX ? `${v.slice(0, CAP_STR_MAX)}...[truncated ${v.length} chars]` : v;
+  }
+  if (typeof v !== 'object') return v;
+  if (depth > 8) return '[deep]';
+  if (Array.isArray(v)) return v.map((x) => scrubValue(x, depth + 1));
+  const out = {};
+  for (const [k, val] of Object.entries(v)) {
+    out[k] = SECRET_KEY_RE.test(k) || SECRET_FIELD_RE.test(k) ? '[redacted]' : scrubValue(val, depth + 1);
+  }
+  return out;
+}
+
+function safeBody(body) {
+  if (CAP_RAW) return body;
+  let json;
+  try { json = JSON.stringify(scrubValue(body)); } catch { return '[unserializable]'; }
+  if (json === undefined) return '[unserializable]';
+  if (json.length > CAP_BODY_MAX) {
+    return { _truncated: true, bytes: json.length, preview: json.slice(0, CAP_STR_MAX) };
+  }
+  return JSON.parse(json);
+}
+
+function safeHeaders(headers) {
+  if (CAP_RAW) return headers;
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) out[k] = SECRET_HEADER_RE.test(k) ? '[redacted]' : v;
+  return out;
+}
+
 function capture(req, body) {
-  const entry = { ts: new Date().toISOString(), method: req.method, url: req.url, body };
+  const entry = { ts: new Date().toISOString(), method: req.method, url: req.url, body: safeBody(body) };
   const seen = [];
   const deep = body?.deepthink?.effort; if (typeof deep === 'string') seen.push(['deepthink.effort', deep]);
   const hh = req.headers?.['x-deepthink-effort']; if (typeof hh === 'string') seen.push(['x-deepthink-effort', hh]);
@@ -72,9 +120,11 @@ function capture(req, body) {
   const tb = g?.thinkingConfig?.thinkingBudget; if (tb) seen.push(['thinkingConfig.thinkingBudget', tb]);
   entry.effortFields = seen;
   entry.effort = extractEffort(body, req.headers);
-  capRing.push(entry);
-  if (capRing.length > CAP_RING_MAX) capRing.shift();
-  if (capStream) capStream.write(JSON.stringify({ ...entry, headers: req.headers }) + '\n');
+  if (!CAP_RING_OFF) {
+    capRing.push(entry);
+    if (capRing.length > CAP_RING_MAX) capRing.shift();
+  }
+  if (capStream) capStream.write(JSON.stringify({ ...entry, headers: safeHeaders(req.headers) }) + '\n');
 }
 
 const app = Fastify({ logger: false });
@@ -114,27 +164,42 @@ function budgetToTier(b) {
   return 'max';
 }
 
+const DISABLED_EFFORT = new Set(['none', 'off', 'false', 'disabled', 'no']);
+
+// only a named tier runs the engine; disable/unknown words fall back to passthrough
+function tierName(raw) {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!s || DISABLED_EFFORT.has(s)) return null;
+  return Object.hasOwn(TIERS, s) ? s : null;
+}
+
 // scan every place a client might park an effort parameter
 function extractEffort(body, headers) {
   if (!body || typeof body !== 'object') return null;
   const deep = body.deepthink?.effort;
-  if (typeof deep === 'string') return deep.toLowerCase();
+  if (typeof deep === 'string') return tierName(deep);
   const h = headers?.['x-deepthink-effort'];
-  if (typeof h === 'string') return h.toLowerCase();
-  if (typeof body.reasoning_effort === 'string') return body.reasoning_effort.toLowerCase(); // OpenAI / xAI
+  if (typeof h === 'string') return tierName(h);
+  if (typeof body.reasoning_effort === 'string') return tierName(body.reasoning_effort); // OpenAI / xAI
   const re = body.reasoning?.effort;
-  if (typeof re === 'string') return re.toLowerCase(); // Responses API (codex)
-  if (typeof body.think === 'string') return body.think.toLowerCase(); // ollama think levels
-  if (body.thinking && typeof body.thinking === 'object'
-    && (body.thinking.type === 'enabled' || body.thinking.budget_tokens)) {
-    // Anthropic budget → deepthink tier; max (≥48k) is its own seat
-    return budgetToTier(Number(body.thinking.budget_tokens || 0)) || 'medium';
+  if (typeof re === 'string') return tierName(re); // Responses API (codex)
+  if (typeof body.think === 'string') return tierName(body.think); // ollama think levels
+  if (body.thinking && typeof body.thinking === 'object') {
+    const type = typeof body.thinking.type === 'string' ? body.thinking.type.toLowerCase() : '';
+    if (DISABLED_EFFORT.has(type)) return null;
+    const hasBudget = body.thinking.budget_tokens !== undefined && body.thinking.budget_tokens !== null;
+    if (hasBudget) {
+      const b = Number(body.thinking.budget_tokens);
+      if (!(b > 0)) return null; // an explicit zero budget is thinking off
+      return tierName(budgetToTier(b)); // Anthropic budget → deepthink tier; max (≥48k) is its own seat
+    }
+    if (type === 'enabled') return 'medium';
   }
-  if (typeof body.output_config?.effort === 'string') return body.output_config.effort.toLowerCase(); // newer OpenAI-style
-  if (typeof body.effort === 'string') return body.effort.toLowerCase(); // generic
+  if (typeof body.output_config?.effort === 'string') return tierName(body.output_config.effort); // newer OpenAI-style
+  if (typeof body.effort === 'string') return tierName(body.effort); // generic
   const g = body.generationConfig || body.generation_config || {};
   const tb = g.thinkingConfig?.thinkingBudget ?? g.thinking_config?.thinking_budget ?? body.thinkingConfig?.thinkingBudget;
-  if (Number(tb) > 0) return budgetToTier(Number(tb)) || 'medium'; // Gemini
+  if (Number(tb) > 0) return tierName(budgetToTier(Number(tb))); // Gemini
   return null;
 }
 
@@ -146,7 +211,7 @@ function textOf(content) {
   return String(content ?? '');
 }
 
-function normalizeRequest(body) {
+function normalizeRequest(body, pathModel) {
   if (Array.isArray(body.messages)) { // ollama chat, openai, anthropic
     const system = typeof body.system === 'string'
       ? body.system
@@ -174,7 +239,8 @@ function normalizeRequest(body) {
       const role = c.role === 'model' ? 'assistant' : (c.role || 'user');
       return `<${role}>\n${(c.parts || []).map((p) => p.text || '').join('')}\n</${role}>`;
     }).join('\n\n');
-    return { prompt, system: sys, model: String(body.model || '').replace(/^models\//, '').replace(/:.*$/, ''), stream: false };
+    // gemini puts the model in the URL path, not the body
+    return { prompt, system: sys, model: String(body.model || pathModel || '').replace(/^models\//, '').replace(/:.*$/, ''), stream: false };
   }
   if (typeof body.prompt === 'string') { // ollama generate
     return { prompt: body.prompt, system: body.system || '', model: body.model, stream: body.stream === true };
@@ -196,34 +262,88 @@ function thinkingCollector(genOpts) {
 }
 const usageOf2 = (u) => u;
 
+function answerText(answer) {
+  return typeof answer === 'object' && answer !== null ? JSON.stringify(answer) : String(answer);
+}
+
+// reject the await when the client disconnects instead of waiting out the engine
+function raceAbort(p, signal) {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(new Error('client disconnected'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error('client disconnected'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
 // ---------- passthrough ----------
 
 async function passthrough(req, reply) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const sendBody = method !== 'GET' && method !== 'HEAD';
   let body;
-  if (Buffer.isBuffer(req.body)) body = req.body;
-  else if (req.body !== undefined && req.body !== null) body = JSON.stringify(req.body);
+  if (sendBody) {
+    if (Buffer.isBuffer(req.body)) body = req.body;
+    else if (req.body !== undefined && req.body !== null) body = JSON.stringify(req.body);
+  }
   const headers = { ...req.headers };
   delete headers.host; delete headers.connection; delete headers['content-length']; delete headers['accept-encoding'];
+  delete headers['transfer-encoding'];
   const t = timeoutFetch(HP);
   let upstream;
+  let started = false;
+  let clientGone = false;
+  const onClose = () => { if (!reply.raw.writableEnded) { clientGone = true; t.abort(); } };
+  reply.raw.once('close', onClose);
+  const init = { method, headers, signal: t.signal };
+  if (sendBody && body !== undefined) { init.body = body; init.duplex = 'half'; }
   try {
-    upstream = await fetch(OLLAMA_HOST + req.url, { method: req.method, headers, body, signal: t.signal, duplex: 'half' });
+    upstream = await fetch(OLLAMA_HOST + req.url, init);
+    const out = {};
+    upstream.headers.forEach((v, k) => {
+      if (!['content-encoding', 'transfer-encoding', 'connection', 'content-length'].includes(k)) out[k] = v;
+    });
+    // headers ride on the first byte so a body that never starts can still 502
+    const start = () => {
+      if (started) return;
+      started = true;
+      reply.hijack();
+      reply.raw.writeHead(upstream.status, out);
+    };
+    if (upstream.body) {
+      for await (const chunk of upstream.body) {
+        if (reply.raw.destroyed) break;
+        start();
+        reply.raw.write(chunk);
+      }
+    }
+    if (!started) {
+      if (reply.raw.destroyed || clientGone) {
+        try { reply.hijack(); } catch {}
+        return reply;
+      }
+      start();
+    }
+    if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+    return reply;
   } catch (e) {
+    if (!started) {
+      if (clientGone || reply.raw.destroyed) {
+        try { reply.hijack(); } catch {}
+        return reply;
+      }
+      return reply.code(502).send({ error: `upstream ${OLLAMA_HOST} failed: ${e.message}` });
+    }
+    if (!reply.raw.writableEnded) { try { reply.raw.destroy(); } catch {} }
+    return reply;
+  } finally {
+    reply.raw.off('close', onClose);
     t.done();
-    return reply.code(502).send({ error: `upstream ${OLLAMA_HOST} failed: ${e.message}` });
   }
-  t.done();
-  const out = {};
-  upstream.headers.forEach((v, k) => {
-    if (!['content-encoding', 'transfer-encoding', 'connection', 'content-length'].includes(k)) out[k] = v;
-  });
-  reply.hijack();
-  reply.raw.writeHead(upstream.status, out);
-  if (upstream.body) {
-    for await (const chunk of upstream.body) { if (reply.raw.destroyed) break; reply.raw.write(chunk); }
-  }
-  if (!reply.raw.writableEnded) reply.raw.end();
-  return reply;
 }
 
 // ---------- engine reply ----------
@@ -255,10 +375,11 @@ function defaultModel() {
     || 'gemma4:31b-cloud';
 }
 
-async function engineReply(req, reply, framing, body, effort) {
-  const norm = normalizeRequest(body);
+async function engineReply(req, reply, framing, body, effort, pathModel) {
+  const norm = normalizeRequest(body, pathModel);
   if (!norm) return passthrough(req, reply);
-  const tier = TIERS[effort] || TIERS.medium;
+  const tier = TIERS[effort];
+  if (!tier) return passthrough(req, reply);
   const chosen = norm.model || defaultModel();
   if (!chosen) {
     return reply.code(502).send({ error: { message: 'no model in payload and no default (set DEEPTHINK_MODEL/OLLAMA_MODEL or start the ollama daemon)' } });
@@ -269,6 +390,8 @@ async function engineReply(req, reply, framing, body, effort) {
   const genOpts = {
     depth: tier.depth, checks: tier.checks, mcts: tier.mcts,
     systemPrompt: norm.system || undefined,
+    // generate only injects systemPrompt when this is on
+    autoSystemPrompt: true,
     _trace: trace,
     // default ON: the pipeline's own reasoning rides the thinking channel
     // (opt out with deepthink.pipelineThinking=false); ollamaOutput emits the
@@ -294,13 +417,22 @@ async function engineReply(req, reply, framing, body, effort) {
     // illegal JSON line for strict clients
     if (!ndjsonFraming) startHeartbeat(reply.raw);
   }
+  // one signal per request, tripped when the socket dies before the reply ends
+  const ac = new AbortController();
+  const kill = () => { if (!ac.signal.aborted) ac.abort(); };
+  reply.raw.once('close', () => { if (!reply.raw.writableEnded) kill(); });
+  req.raw.once('aborted', kill);
+  req.raw.once('error', kill);
+  // raceAbort releases the inflight slot right away; engine gets the signal for when it honors one
+  const generate = (prompt, o) => raceAbort(engine.generate(prompt, { ...o, signal: ac.signal }), ac.signal);
+  const line = (o) => { if (!reply.raw.destroyed) reply.raw.write(NDJSON(o)); };
   try {
     if (framing === 'anthropic') {
       const id = `msg_${randomUUID()}`;
       const emit = (obj) => { if (!reply.raw.destroyed) reply.raw.write(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`); };
       if (!wantStream) {
         const { box, opts } = thinkingCollector(genOpts);
-        const r = await engine.generate(norm.prompt, opts);
+        const r = await generate(norm.prompt, opts);
         const u = usageOf(trace);
         const content = [{ type: 'text', text: String(r).replace(MARKER, '') }];
         if (box.t) content.unshift({ type: 'thinking', thinking: box.t });
@@ -316,7 +448,8 @@ async function engineReply(req, reply, framing, body, effort) {
       let idx = -1, opened = false, inThinking = false;
       const openBlock = (type) => { idx++; opened = true; inThinking = type === 'thinking'; emit({ type: 'content_block_start', index: idx, content_block: type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } }); };
       const closeBlock = () => { if (opened) { opened = false; emit({ type: 'content_block_stop', index: idx }); } };
-      await engine.generate(norm.prompt, {
+      let contentSeen = false;
+      const answer = await generate(norm.prompt, {
         ...genOpts,
         onChunk: (chunk, meta) => {
           const text = String(chunk || '').replace(MARKER, '');
@@ -326,17 +459,27 @@ async function engineReply(req, reply, framing, body, effort) {
             if (!opened || !inThinking) { closeBlock(); openBlock('thinking'); }
             emit({ type: 'content_block_delta', index: idx, delta: { type: 'thinking_delta', thinking: text } });
           } else {
+            contentSeen = true;
             if (opened && !inThinking) { /* same text block, keep streaming */ }
             else { closeBlock(); openBlock('text'); }
             emit({ type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text } });
           }
         },
       });
+      if (ac.signal.aborted) return reply;
+      // non-stream fallback hands the answer back as a value, never as a chunk
+      if (!contentSeen) {
+        const text = answerText(answer).replace(MARKER, '');
+        if (text) {
+          if (!(opened && !inThinking)) { closeBlock(); openBlock('text'); }
+          emit({ type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text } });
+        }
+      }
       closeBlock();
       const u = usageOf(trace);
       emit({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: u.completion_tokens } });
       emit({ type: 'message_stop' });
-      reply.raw.end(); // without this the client's body read never completes
+      if (!reply.raw.destroyed) reply.raw.end(); // without this the client's body read never completes
       return reply;
     }
     if (framing === 'openai') {
@@ -345,20 +488,32 @@ async function engineReply(req, reply, framing, body, effort) {
       if (wantStream) {
         const chunk = (delta, finish = null) => { if (!reply.raw.destroyed) reply.raw.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`); };
         chunk({ role: 'assistant', content: '' });
-        await engine.generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
+        let contentSeen = false;
+        const answer = await generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
           const text = String(c2 || '').replace(MARKER, '');
           if (!text || reply.raw.destroyed) return;
           // native ollama /v1/chat/completions parks thinking in delta.reasoning;
           // reasoning_content stays too — it's the deepseek-family convention
           if (meta.kind === 'thinking') chunk({ content: '', reasoning: text, reasoning_content: text });
-          else chunk({ content: text });
+          else { contentSeen = true; chunk({ content: text }); }
         } });
+        if (ac.signal.aborted) return reply;
+        // non-stream fallback hands the answer back as a value, never as a chunk
+        if (!contentSeen) {
+          const text = answerText(answer).replace(MARKER, '');
+          if (text) chunk({ content: text });
+        }
         chunk({}, 'stop');
-        reply.raw.end(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: usageOf(trace) })}\n\ndata: [DONE]\n\n`);
+        // empty-choices usage chunk only when the client asked for it
+        const includeUsage = body.stream_options && body.stream_options.include_usage === true;
+        const tail = (includeUsage
+          ? `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: usageOf(trace) })}\n\n`
+          : '') + 'data: [DONE]\n\n';
+        if (!reply.raw.destroyed) reply.raw.end(tail);
         return reply;
       }
       const { box, opts } = thinkingCollector(genOpts);
-      const r = await engine.generate(norm.prompt, opts);
+      const r = await generate(norm.prompt, opts);
       const message = { role: 'assistant', content: String(r).replace(MARKER, '') };
       if (box.t) message.reasoning_content = box.t;
       return reply.send({
@@ -376,33 +531,47 @@ async function engineReply(req, reply, framing, body, effort) {
         emit({ type: 'response.created', sequence_number: seq++, response: { ...base, status: 'in_progress', output: [] } });
         emit({ type: 'response.in_progress', sequence_number: seq++, response: { ...base, status: 'in_progress', output: [] } });
         let reasoningAdded = false, messageAdded = false, reasoningTxt = '', text = '';
+        let nextIndex = 0; // item slot follows what actually got emitted, not a fixed 0/1
+        let reasoningIndex = -1, messageIndex = -1;
         const rItem = () => ({ type: 'reasoning', id: `rs_${rid.slice(5)}`, summary: [] });
         const mItem = () => ({ type: 'message', id: `msg_${rid.slice(5)}`, status: 'in_progress', role: 'assistant', content: [] });
-        await engine.generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
+        const addReasoning = () => { reasoningAdded = true; reasoningIndex = nextIndex++; emit({ type: 'response.output_item.added', sequence_number: seq++, output_index: reasoningIndex, item: rItem() }); };
+        const addMessage = () => { messageAdded = true; messageIndex = nextIndex++; emit({ type: 'response.output_item.added', sequence_number: seq++, output_index: messageIndex, item: mItem() }); };
+        const answer = await generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
           const text2 = String(c2 || '').replace(MARKER, '');
           if (!text2 || reply.raw.destroyed) return;
           if (meta.kind === 'thinking') {
-            if (!reasoningAdded) { reasoningAdded = true; emit({ type: 'response.output_item.added', sequence_number: seq++, output_index: 0, item: rItem() }); }
+            if (!reasoningAdded) addReasoning();
             reasoningTxt += text2;
-            emit({ type: 'response.reasoning_summary_text.delta', sequence_number: seq++, item_id: `rs_${rid.slice(5)}`, output_index: 0, delta: text2 });
+            emit({ type: 'response.reasoning_summary_text.delta', sequence_number: seq++, item_id: `rs_${rid.slice(5)}`, output_index: reasoningIndex, delta: text2 });
           } else {
-            if (!messageAdded) { messageAdded = true; emit({ type: 'response.output_item.added', sequence_number: seq++, output_index: 1, item: mItem() }); }
+            if (!messageAdded) addMessage();
             text += text2;
-            emit({ type: 'response.output_text.delta', sequence_number: seq++, item_id: `msg_${rid.slice(5)}`, output_index: 1, content_index: 0, delta: text2 });
+            emit({ type: 'response.output_text.delta', sequence_number: seq++, item_id: `msg_${rid.slice(5)}`, output_index: messageIndex, content_index: 0, delta: text2 });
           }
         } });
+        if (ac.signal.aborted) return reply;
+        // non-stream fallback hands the answer back as a value, never as a chunk
+        if (!messageAdded) {
+          const fallback = answerText(answer).replace(MARKER, '');
+          if (fallback) {
+            addMessage();
+            text = fallback;
+            emit({ type: 'response.output_text.delta', sequence_number: seq++, item_id: `msg_${rid.slice(5)}`, output_index: messageIndex, content_index: 0, delta: fallback });
+          }
+        }
         const u = usageOf(trace);
         const output = [];
-        if (reasoningAdded) output.push({ type: 'reasoning', id: `rs_${rid.slice(5)}`, summary: [{ type: 'summary_text', text: reasoningTxt }] });
-        if (messageAdded) output.push({ type: 'message', id: `msg_${rid.slice(5)}`, status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] });
+        if (reasoningAdded) output[reasoningIndex] = { type: 'reasoning', id: `rs_${rid.slice(5)}`, summary: [{ type: 'summary_text', text: reasoningTxt }] };
+        if (messageAdded) output[messageIndex] = { type: 'message', id: `msg_${rid.slice(5)}`, status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] };
         emit({ type: 'response.completed', sequence_number: seq++,
-          response: { id: rid, object: 'response', created_at: Math.floor(t0 / 1000), status: 'completed', model, output,
+          response: { id: rid, object: 'response', created_at: Math.floor(t0 / 1000), status: 'completed', model, output: output.filter(Boolean),
             usage: { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens, total_tokens: u.prompt_tokens + u.completion_tokens } } });
-        reply.raw.end();
+        if (!reply.raw.destroyed) reply.raw.end();
         return reply;
       }
       const { box, opts } = thinkingCollector(genOpts);
-      const r = await engine.generate(norm.prompt, opts);
+      const r = await generate(norm.prompt, opts);
       const u = usageOf(trace);
       const output = [];
       if (box.t) output.push({ type: 'reasoning', id: `rs_${rid.slice(5)}`, summary: [{ type: 'summary_text', text: box.t }] });
@@ -415,7 +584,7 @@ async function engineReply(req, reply, framing, body, effort) {
       });
     }
     if (framing === 'completions') { // legacy OpenAI text completions
-      const r = await engine.generate(norm.prompt, genOpts);
+      const r = await generate(norm.prompt, genOpts);
       const u = usageOf(trace);
       return reply.send({
         id: `cmpl-${randomUUID()}`, object: 'text_completion', created: Math.floor(t0 / 1000), model,
@@ -425,7 +594,8 @@ async function engineReply(req, reply, framing, body, effort) {
     }
     if (framing === 'gemini') {
       const { box, opts } = thinkingCollector(genOpts);
-      const r = await engine.generate(norm.prompt, opts);
+      const r = await generate(norm.prompt, opts);
+      if (ac.signal.aborted) { try { reply.hijack(); } catch {} return reply; }
       // native gemini marks thought summaries with a `thought: true` part
       const parts = [];
       if (String(box.t || '').trim()) parts.push({ text: box.t, thought: true });
@@ -451,14 +621,22 @@ async function engineReply(req, reply, framing, body, effort) {
     if (framing === 'generate') {
       if (wantStream) {
         const out = { response: '', thinking: '' };
-        await engine.generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
+        let contentSeen = false;
+        const answer = await generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
           const text = String(c2 || '').replace(MARKER, '');
           if (!text || reply.raw.destroyed) return;
-          if (meta.kind === 'thinking') { out.thinking += text; reply.raw.write(NDJSON({ model, created_at: new Date().toISOString(), response: '', thinking: text, done: false })); }
-          else { out.response += text; reply.raw.write(NDJSON({ model, response: text })); }
+          if (meta.kind === 'thinking') { out.thinking += text; line(ndjsonChunk({ model, response: '', thinking: text })); }
+          else { contentSeen = true; out.response += text; line(ndjsonChunk({ model, response: text })); }
         } });
+        if (ac.signal.aborted) return reply;
+        // non-stream fallback hands the answer back as a value, never as a chunk
+        if (!contentSeen) {
+          const text = answerText(answer).replace(MARKER, '');
+          if (text) { out.response += text; line(ndjsonChunk({ model, response: text })); }
+        }
         const u = usageOf(trace);
-        reply.raw.end(NDJSON({
+        if (!reply.raw.destroyed) reply.raw.end(NDJSON({
+          created_at: new Date().toISOString(),
           model,
           response: out.response,
           ...(out.thinking ? { thinking: out.thinking } : {}),
@@ -469,7 +647,7 @@ async function engineReply(req, reply, framing, body, effort) {
         return reply;
       }
       const { box, opts } = thinkingCollector(genOpts);
-      const r = await engine.generate(norm.prompt, opts);
+      const r = await generate(norm.prompt, opts);
       const u = usageOf(trace);
       return reply.send({
         model,
@@ -482,14 +660,22 @@ async function engineReply(req, reply, framing, body, effort) {
     }
     if (wantStream) {
       const content = { text: '', thinking: '' };
-      await engine.generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
+      let contentSeen = false;
+      const answer = await generate(norm.prompt, { ...genOpts, onChunk: (c2, meta) => {
         const text = String(c2 || '').replace(MARKER, '');
         if (!text || reply.raw.destroyed) return;
-        if (meta.kind === 'thinking') { content.thinking += text; reply.raw.write(NDJSON({ model, created_at: new Date().toISOString(), message: { role: 'assistant', content: '', thinking: text } })); }
-        else { content.text += text; reply.raw.write(NDJSON({ model, message: { role: 'assistant', content: text } })); }
+        if (meta.kind === 'thinking') { content.thinking += text; line(ndjsonChunk({ model, message: { role: 'assistant', content: '', thinking: text } })); }
+        else { contentSeen = true; content.text += text; line(ndjsonChunk({ model, message: { role: 'assistant', content: text } })); }
       } });
+      if (ac.signal.aborted) return reply;
+      // non-stream fallback hands the answer back as a value, never as a chunk
+      if (!contentSeen) {
+        const text = answerText(answer).replace(MARKER, '');
+        if (text) { content.text += text; line(ndjsonChunk({ model, message: { role: 'assistant', content: text } })); }
+      }
       const u = usageOf(trace);
-      reply.raw.end(NDJSON({
+      if (!reply.raw.destroyed) reply.raw.end(NDJSON({
+        created_at: new Date().toISOString(),
         model,
         message: { role: 'assistant', content: content.text, ...(content.thinking ? { thinking: content.thinking } : {}) },
         done: true, done_reason: 'stop',
@@ -499,7 +685,7 @@ async function engineReply(req, reply, framing, body, effort) {
       return reply;
     }
     const { box, opts } = thinkingCollector(genOpts);
-    const r = await engine.generate(norm.prompt, opts);
+    const r = await generate(norm.prompt, opts);
     const content = String(r).replace(MARKER, '');
     return reply.send({
       model,
@@ -507,6 +693,14 @@ async function engineReply(req, reply, framing, body, effort) {
       done: true, done_reason: 'stop',
     });
   } catch (e) {
+    if (ac.signal.aborted) {
+      if (reply.raw.headersSent) {
+        if (!reply.raw.writableEnded && !reply.raw.destroyed) { try { reply.raw.end(); } catch {} }
+      } else {
+        try { reply.hijack(); } catch {}
+      }
+      return reply;
+    }
     if (!reply.raw.headersSent) return reply.code(500).send({ error: { message: e.message } });
     if (!reply.raw.writableEnded) reply.raw.end();
     return reply;
@@ -520,7 +714,7 @@ async function engineReply(req, reply, framing, body, effort) {
 app.get('/health', async () => ({ ok: true, inflight, upstream: OLLAMA_HOST, capture: !!capStream }));
 
 // the four effort-checking gates; body already parsed by fastify for JSON
-async function gate(req, reply, framing) {
+async function gate(req, reply, framing, pathModel) {
   const body = req.body;
   if (req.method !== 'POST' || body === undefined || Buffer.isBuffer(body)) return passthrough(req, reply);
   capture(req, body); // ring + optional disk capture: see where effort hides
@@ -530,7 +724,7 @@ async function gate(req, reply, framing) {
   if (inflight >= MAX_INFLIGHT) { reply.code(429).send({ error: 'too many concurrent deepthink calls' }); return reply; }
   inflight++;
   try {
-    return await engineReply(req, reply, framing, body, effort);
+    return await engineReply(req, reply, framing, body, effort, pathModel);
   } finally {
     inflight--;
   }
@@ -548,7 +742,9 @@ app.post('/v1beta/models/:seg', async (req, reply) => {
   const ci = seg.lastIndexOf(':');
   const action = ci >= 0 ? seg.slice(ci + 1) : '';
   if (!action.includes('generate')) return passthrough(req, reply);
-  return gate(req, reply, 'gemini');
+  // model lives in the URL path for gemini, never in the body
+  const model = (ci >= 0 ? seg.slice(0, ci) : seg).replace(/^models\//, '');
+  return gate(req, reply, 'gemini', model);
 });
 app.get('/v1/models', async () => {
   const list = await fetch(OLLAMA_HOST + '/api/tags').catch(() => null);
@@ -568,11 +764,17 @@ for (const r of [
 }
 
 // capture inspector: shows exactly where each client parks its effort
-app.get('/_capture', async () => ({
-  count: capRing.length,
-  note: 'ring holds the last 50 request bodies; effortFields lists where the effort parameter was found and what it parsed to',
-  entries: capRing,
-}));
+app.get('/_capture', async (req, reply) => {
+  const key = process.env.DEEPTHINK_CAPTURE_KEY;
+  if (key && req.headers['x-capture-key'] !== key) {
+    return reply.code(401).send({ error: 'capture key required' });
+  }
+  return {
+    count: capRing.length,
+    note: 'ring holds the last 50 request bodies (secrets redacted, blobs dropped, bodies capped); effortFields lists where the effort parameter was found and what it parsed to',
+    entries: capRing,
+  };
+});
 
 // everything else rides untouched to the daemon
 app.all('/*', async (req, reply) => passthrough(req, reply));

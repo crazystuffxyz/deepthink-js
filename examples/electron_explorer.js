@@ -16,10 +16,10 @@ try {
     }
   }
 } catch {}
-import Deepthink from '../thinking/deepthink.js';
-let pdfParse = null;
+import Deepthink from '../dist/thinking/deepthink.js';
+let PDFParse = null;
 try {
-  pdfParse = (await import('pdf-parse')).default;
+  ({ PDFParse } = await import('pdf-parse'));
 } catch {
   console.warn('pdf-parse not found. Run: npm install pdf-parse');
   console.warn('   PDFs will be skipped until then.\n');
@@ -98,14 +98,20 @@ async function fetchBuffer(url) {
   });
 }
 async function pdfToHTML(url) {
-  if (!pdfParse) return null;
+  if (!PDFParse) return null;
   try {
     console.log(`Fetching PDF: ${url.slice(0, 80)}…`);
     const buf = await fetchBuffer(url);
-    const data = await pdfParse(buf, {
-      max: 0
-    });
-    const escaped = data.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const parser = new PDFParse({ data: buf });
+    let data;
+    try {
+      data = await parser.getText();
+    } finally {
+      await parser.destroy().catch(() => {});
+    }
+    const text = String(data.text || '');
+    const pages = data.total ?? (data.pages ? data.pages.length : 0);
+    const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const html = `
 <!DOCTYPE html>
 <html>
@@ -142,14 +148,14 @@ async function pdfToHTML(url) {
 
   <div class="meta">
     ${url}<br>
-    Pages: ${data.numpages} · Characters: ${data.text.length.toLocaleString()}
+    Pages: ${pages} · Characters: ${text.length.toLocaleString()}
   </div>
 
   <pre>${escaped}</pre>
 </body>
 </html>
 `;
-    console.log(`PDF extracted: ${data.numpages} pages, ${data.text.length.toLocaleString()} chars`);
+    console.log(`PDF extracted: ${pages} pages, ${text.length.toLocaleString()} chars`);
     return html;
   } catch (e) {
     console.warn(`PDF extraction failed: ${e.message}`);
@@ -279,7 +285,7 @@ async function inspectDOM(win) {
   const r = await jsRun(win, `
     (() => {
       const vw=window.innerWidth, vh=window.innerHeight;
-      const vis=el=>{const r=el.getBoundingClientRect();return r.width>4&&r.height>4&&r.top0&&r.left0};
+      const vis=el=>{const r=el.getBoundingClientRect();return r.width>4&&r.height>4&&r.bottom>0&&r.right>0&&r.top<vh&&r.left<vw};
       const mid=el=>{const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),w:Math.round(r.width),h:Math.round(r.height)}};
       const txt=el=>(el.textContent||el.value||el.placeholder||el.getAttribute('aria-label')||'').trim().replace(/\\s+/g,' ');
       return {
@@ -425,7 +431,7 @@ async function compressGoal(dt, memory) {
     const focus = (r.content || '').trim();
     if (focus) {
       memory.currentFocus = focus;
-      console.log(`[35mFocus compressed:[0m${focus.slice(0, 100)}…`);
+      console.log(`\x1b[35mFocus compressed:\x1b[0m${focus.slice(0, 100)}…`);
     }
   } catch {}
 }
@@ -560,8 +566,8 @@ class Control {
       }
       const d = await decideAction(this.dt, dom, this.memory, visionNote, GOAL, this.label);
       console.log(`${d.reasoning}`);
-      console.log(`[33m${d.action}\x1b[0m${d.x != null ? ` @(${d.x},${d.y})` : ''}${d.text ? ` → "${d.text}"` : ''}${d.key ? ` key=${d.key}` : ''}`);
-      if (d.note) console.log(`[32m${d.note}\x1b[0m`);
+      console.log(`\x1b[33m${d.action}\x1b[0m${d.x != null ? ` @(${d.x},${d.y})` : ''}${d.text ? ` → "${d.text}"` : ''}${d.key ? ` key=${d.key}` : ''}`);
+      if (d.note) console.log(`\x1b[32m${d.note}\x1b[0m`);
       log(`[${this.label}] ${d.action} | ${d.reasoning} | url=${dom.url}`);
       focusRenderer(this.win);
       let outcome = 'ok';
@@ -788,7 +794,7 @@ async function init() {
   console.log(`Free Explorer v2 — Human Mode`);
   console.log(`Window:${window}| Audio: muted`);
   console.log(`Tab budget:${max} concurrent tabs`);
-  console.log(`PDF support:${pdfParse ? 'enabled (pdf-parse)' : 'disabled — run: npm install pdf-parse'}`);
+  console.log(`PDF support:${PDFParse ? 'enabled (pdf-parse)' : 'disabled — run: npm install pdf-parse'}`);
   console.log(`Press Ctrl+C to stop and get a reflective journal summary.`);
   const mainLoop = wm.openTab(start, dt);
   if (mainLoop) mainLoop.label = 'main';

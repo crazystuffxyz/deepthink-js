@@ -20,6 +20,37 @@ const MODEL_HEADERS = {
     '3.0 Flash Advanced': '[1,null,null,null,"56fdd199312815e2",null,null,0,[4],null,null,2]',
     '3.0 Flash Thinking Advanced': '[1,null,null,null,"e051ce1aa80aa576",null,null,0,[4],null,null,2]'
 };
+// every model sent to Gemini Web must resolve to a MODEL_HEADERS row — an
+// unknown name used to serialize the header value as the literal "undefined"
+export const DEFAULT_MODEL = '3.0 Flash';
+function normalizeModelKey(name) {
+    return name.trim().toLowerCase().replace(/^gemini-/, '').replace(/[-_]+/g, ' ');
+}
+export function resolveModel(requested) {
+    if (!requested)
+        return DEFAULT_MODEL;
+    if (MODEL_HEADERS[requested])
+        return requested;
+    const wanted = normalizeModelKey(requested);
+    const match = Object.keys(MODEL_HEADERS).find((key) => normalizeModelKey(key) === wanted);
+    if (match)
+        return match;
+    throw new Error(`Unknown Gemini Web model "${requested}". Supported models: ${Object.keys(MODEL_HEADERS).join(', ')}`);
+}
+function modelHeader(model) {
+    const header = MODEL_HEADERS[model];
+    if (!header) {
+        throw new Error(`No Gemini Web model header for "${model}". Supported models: ${Object.keys(MODEL_HEADERS).join(', ')}`);
+    }
+    return header;
+}
+// filenames can carry quotes/CRLF — keep the multipart part header on one line
+export function sanitizeMultipartFilename(name) {
+    return String(name || '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/["\\]/g, '_')
+        .trim() || 'upload.bin';
+}
 const REQUIRED_COOKIES = ['__Secure-1PSID', '__Secure-1PSIDTS'];
 function buildCookieHeader(cookieMap) {
     return Object.entries(cookieMap)
@@ -150,7 +181,7 @@ async function uploadFile(filePath, cookieHeader, signal) {
     const data = readFileSync(filePath);
     const fileName = basename(filePath);
     const boundary = '----FormBoundary' + Math.random().toString(36).slice(2);
-    const header = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${fileName}"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+    const header = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${sanitizeMultipartFilename(fileName)}"\r\nContent-Type: application/octet-stream\r\n\r\n`;
     const footer = `\r\n--${boundary}--\r\n`;
     const body = Buffer.concat([Buffer.from(header, 'utf-8'), data, Buffer.from(footer, 'utf-8')]);
     const res = await fetch(GEMINI_UPLOAD_URL, {
@@ -235,7 +266,7 @@ async function runGeminiWebOnce(prompt, cookieMap, model, files, timeoutMs, sign
             'x-same-domain': '1',
             'user-agent': USER_AGENT,
             cookie: cookieHeader,
-            [MODEL_HEADER_NAME]: MODEL_HEADERS[model]
+            [MODEL_HEADER_NAME]: modelHeader(model)
         },
         body: params.toString(),
         signal: effectiveSignal
@@ -279,15 +310,15 @@ export async function getActiveGoogleEmail(cookieMap) {
     }
 }
 export async function queryWithCookies(prompt, cookieMap, options = {}) {
-    const model = options.model && MODEL_HEADERS[options.model] ? options.model : 'gemini-3.1-flash-lite';
+    const model = resolveModel(options.model);
     const timeoutMs = options.timeoutMs ?? 120000;
     let fullPrompt = prompt;
     if (options.youtubeUrl) {
         fullPrompt = `${fullPrompt}\n\nYouTube video: ${options.youtubeUrl}`;
     }
     const result = await runGeminiWebOnce(fullPrompt, cookieMap, model, options.files, timeoutMs, options.signal);
-    if (isModelUnavailable(result.errorCode) && model !== 'gemini-3.1-flash-lite') {
-        const fallback = await runGeminiWebOnce(fullPrompt, cookieMap, 'gemini-3.1-flash-lite', options.files, timeoutMs, options.signal);
+    if (isModelUnavailable(result.errorCode) && model !== DEFAULT_MODEL) {
+        const fallback = await runGeminiWebOnce(fullPrompt, cookieMap, DEFAULT_MODEL, options.files, timeoutMs, options.signal);
         if (fallback.errorMessage)
             throw new Error(fallback.errorMessage);
         if (!fallback.text)

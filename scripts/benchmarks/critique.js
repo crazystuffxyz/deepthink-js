@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Ollama } from 'ollama';
+import { extractJson } from './json.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(__dirname, '..', '..', 'benchmarks', 'results', 'coding');
@@ -32,23 +33,6 @@ ${html.slice(0, 60_000)}
 \`\`\`
 
 Score the file. JSON only.`;
-
-function extractJson(text) {
-  if (!text) return null;
-  const t = String(text);
-  // try fenced
-  const fb = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fb ? fb[1] : t;
-  // try to find a JSON object
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end === -1) return null;
-  try {
-    return JSON.parse(candidate.slice(start, end + 1));
-  } catch {
-    return null;
-  }
-}
 
 async function main() {
   const ollama = new Ollama({ host: process.env.OLLAMA_HOST || 'http://localhost:11434' });

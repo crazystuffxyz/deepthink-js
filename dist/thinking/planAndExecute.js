@@ -2,19 +2,26 @@
 import { stripThinkBlocks, messagesToText } from './dataTypes.js';
 import { tryParseJsonSafe } from '../parse/json.js';
 import { PlanSchema } from '../parse/llmSchemas.js';
+function planCap(opts) {
+    const n = Number(opts.maxSteps);
+    return Number.isFinite(n) && n >= 1 ? Math.min(Math.floor(n), 32) : 8;
+}
 export async function makePlan(callChat, input, opts = {}) {
+    const maxSteps = planCap(opts);
     const r = await callChat([
         {
             role: 'system',
             content: 'You are a strategic planner. Decompose the user request into a small, ordered list of atomic steps.\n' +
                 'Each step is something one LLM call can answer independently.\n' +
-                'Output ONLY valid JSON: {"plan":["step 1","step 2",...],"reasoning":"one short sentence"}'
+                'Output ONLY valid JSON: {"steps":[{"step":1,"action":"step 1"},{"step":2,"action":"step 2"}],"reasoning":"one short sentence"}'
         },
         { role: 'user', content: messagesToText(input) }
     ], false, null, { ...opts, think: true, autoSystemPrompt: false, samplingProfile: 'planning' });
     const parsed = tryParseJsonSafe(r.content || '', PlanSchema);
     if (parsed && Array.isArray(parsed.steps) && parsed.steps.length) {
-        return parsed.steps.map(s => s.action);
+        const steps = parsed.steps.map(s => String(s.action ?? '').trim()).filter(Boolean).slice(0, maxSteps);
+        if (steps.length)
+            return steps;
     }
     return [`Address: ${messagesToText(input).slice(0, 400)}`];
 }
@@ -43,7 +50,8 @@ export async function reflect(callChat, step, output, inputText, opts) {
 }
 export async function runPlanAndExecute(callChat, input, opts = {}) {
     const inputText = messagesToText(input);
-    const plan = await makePlan(callChat, input, opts);
+    const maxSteps = planCap(opts);
+    const plan = (await makePlan(callChat, input, opts)).slice(0, maxSteps);
     const results = [];
     let prior = '';
     for (let i = 0; i < plan.length; i++) {

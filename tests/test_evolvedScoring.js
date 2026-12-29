@@ -91,13 +91,13 @@ await test('think-bonus rewards <thinking> block on math item', async () => {
 await test('math with time+distance reference scores both', async () => {
   const item = BENCH.find(b => b.id === 'b01-train-meet');
   if (!item.reference.time || item.reference.distanceFromX == null) throw new Error('test setup wrong');
-  const good = await scoreOne(fakeCallChat, 'The trains meet at 16:12, 132 km from X.', item, {});
+  const good = await scoreOne(fakeCallChat, 'The trains meet at 16:43, 162.86 km from X.', item, {});
   if (good.components.timeOk !== 1) throw new Error(`timeOk: ${good.components.timeOk}`);
   if (good.components.distOk !== 1) throw new Error(`distOk: ${good.components.distOk}`);
   if (good.score < 0.9) throw new Error(`combo: ${good.score}`);
   const bad = await scoreOne(fakeCallChat, 'The trains meet at 17:30, 200 km from X.', item, {});
   if (bad.score > 0.2) throw new Error(`bad combo too high: ${bad.score}`);
-  const partial = await scoreOne(fakeCallChat, 'The trains meet at 16:12.', item, {});
+  const partial = await scoreOne(fakeCallChat, 'The trains meet at 16:43.', item, {});
   if (partial.components.timeOk !== 1) throw new Error('partial timeOk');
   if (partial.score > 0.6) throw new Error(`partial too high: ${partial.score}`);
 });
@@ -130,7 +130,7 @@ await test('OOD math item (fair-share) now scores multi-number ref', async () =>
   const { OOD_BENCH } = await import('../dist/thinking/benchmarkSet.js');
   const item = OOD_BENCH.find(b => b.id === 'ood-01-fair-share');
   if (!item.reference.A) throw new Error('test setup: ref not flat');
-  const r = await scoreOne(fakeCallChat, 'A: 11.5625, B: 16.5625, C: 16.875', item, {});
+  const r = await scoreOne(fakeCallChat, 'A: 15, B: 15, C: 15', item, {});
   if (r.score < 0.9) throw new Error(`score: ${r.score}`);
 });
 await test('scoreOne: choice item, ANSWER: line wins', async () => {

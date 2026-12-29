@@ -4,7 +4,7 @@
 //
 //   - AIME 2024-I + 2024-II + 2023-I (integer answers, sympy-checked)
 //   - USAMO 2024 (3 numeric + 3 proof)
-//   - IMO 2024 (all proof; keyword-gate verifier)
+//   - IMO 2024 (all proof; ungraded — no objective key, reported separately)
 //   - Integration Bee (1 definite + 1 indefinite, sympy)
 //   - Coding (single HTML, plain ollama vs deepthink d=3 c=2)
 //
@@ -34,7 +34,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import PQueue from 'p-queue';
 import Deepthink, { TraceStore, runPythonSandbox } from '../../dist/index.js';
-import { verify } from './verify.js';
+import { verify, isUngradedRow } from './verify.js';
+import { csvEscape, parseCsvLine } from './csv.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..', 'benchmarks');
@@ -91,34 +92,6 @@ function loadBench(name) {
     .split('\n')
     .filter(Boolean)
     .map((l) => JSON.parse(l));
-}
-
-// quote-aware csv line split — model answers are prose and contain commas,
-// so naive split() misaligns columns (broke resumed-row aggregates).
-function parseCsvLine(line) {
-  const out = [];
-  let cur = '';
-  let inQ = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inQ) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; }
-        else inQ = false;
-      } else cur += ch;
-    } else if (ch === '"') inQ = true;
-    else if (ch === ',') { out.push(cur); cur = ''; }
-    else cur += ch;
-  }
-  out.push(cur);
-  return out;
-}
-
-function csvEscape(s) {
-  if (s === null || s === undefined) return '';
-  const t = String(s).replace(/\r?\n/g, ' ').slice(0, 4000);
-  if (t.includes(',') || t.includes('"') || t.includes('\n')) return '"' + t.replace(/"/g, '""') + '"';
-  return t;
 }
 
 function buildPrompt(row, exact) {
@@ -332,11 +305,15 @@ function renderTable(perBench, coding, critique) {
   lines.push('| Benchmark | n | Plain | Deepthink | Δ | dt calls (tok) | dt errors | self-corrected |');
   lines.push('|---|---:|---:|---:|---:|---:|---:|---:|');
   for (const b of perBench) {
-    const p = pct(b.pOk, b.total);
-    const d = pct(b.dOk, b.total);
-    const delta = b.dOk - b.pOk;
+    // proof rows without an answer key are ungraded — keep them out of the
+    // accuracy denominator instead of scoring keyword hits as solved
+    const graded = Math.max(0, b.total - (b.ungraded || 0));
+    const p = graded ? pct(b.pOk, graded) : 'n/a';
+    const d = graded ? pct(b.dOk, graded) : 'n/a';
+    const delta = graded ? b.dOk - b.pOk : 0;
     const sign = delta > 0 ? '+' : '';
-    lines.push(`| ${b.label} | ${b.total} | ${p} | ${d} | ${sign}${delta} | ${b.dtCalls} (${k(b.dtTok)}) | ${b.dtErrors} | ${b.corrected}/${b.total} |`);
+    const note = b.ungraded ? ` (${b.ungraded} ungraded proof)` : '';
+    lines.push(`| ${b.label}${note} | ${b.total} | ${p} | ${d} | ${sign}${delta} | ${b.dtCalls} (${k(b.dtTok)}) | ${b.dtErrors} | ${b.corrected}/${graded || 1} |`);
   }
   if (coding) {
     const p = critique?.scores?.plain?.parsed;
@@ -472,14 +449,19 @@ async function main() {
   // CSV — resume-safe: read existing rows, append new ones, never overwrite.
   const csvPath = path.join(RES, 'all.csv');
   const done = new Set();
+  const prevRows = new Map();
   let csvNeedsHeader = true;
   if (fs.existsSync(csvPath)) {
     const lines = fs.readFileSync(csvPath, 'utf-8').split('\n').filter(Boolean);
     if (lines.length > 0 && lines[0].startsWith('bench,id,')) {
       csvNeedsHeader = false;
       for (const line of lines.slice(1)) {
-        const cols = line.split(',');
-        if (cols.length >= 2) done.add(`${cols[0]}|${cols[1]}`);
+        const cols = parseCsvLine(line);
+        if (cols.length >= 2) {
+          const key = `${cols[0]}|${cols[1]}`;
+          done.add(key);
+          prevRows.set(key, cols);
+        }
       }
     }
     console.log(`[resume] loaded ${done.size} completed rows from existing all.csv`);
@@ -526,9 +508,8 @@ async function main() {
       for (const row of slice) {
         const key = `${plan.bench}|${row.id}`;
         if (!done.has(key)) continue;
-        const prev = fs.readFileSync(csvPath, 'utf-8').split('\n').find((l) => l.startsWith(`${plan.bench},${row.id},`));
-        if (!prev) continue;
-        const c = parseCsvLine(prev);
+        const c = prevRows.get(key);
+        if (!c) continue;
         if (c[4] === '1') pOk++;
         if (c[6] === '1') dOk++;
         if (c[7] === '1') pExec++;
@@ -592,6 +573,7 @@ async function main() {
       bench: plan.bench,
       label: plan.label,
       total: slice.length,
+      ungraded: slice.filter(isUngradedRow).length,
       pOk,
       dOk,
       pExecOk: pExec,

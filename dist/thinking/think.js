@@ -25,13 +25,15 @@
 // the consensus vote. the wave is parallel, so the cap only bounds the
 // slowest probe, not the sum.
 const PROBE_OPTS = { think: true, autoSystemPrompt: false, options: { num_predict: 1000 } };
+// the coordinator reads every probe document, so its cap sits above one probe's
+const SYNTH_NUM_PREDICT = 2000;
 const THINK_SYS = 'You are performing INTERNAL REASONING ONLY. Be short and concise.';
 // the answer contract: "at most 10 lines" + "mandatory" is the phrasing
 // that actually makes gemma finish with the ANSWER line (tested). the
 // CONFIDENCE line feeds the weighted vote — a confident probe outweighs
 // a hand-wavy one, so a 2/3 vote of unsure probes can't beat 1 sure probe.
 const ANSWER_LINE = 'Keep the reasoning tight (at most 10 lines). Then end with "ANSWER: <value>" and "CONFIDENCE: <0 to 1>" — both lines are mandatory and must be the last two lines.';
-const CONF_RE = /CONFIDENCE\s*:\s*(\d+(?:\.\d+)?|\.\d+)/i;
+const CONF_RE = /CONFIDENCE\s*:\s*(\d+(?:\.\d+)?|\.\d+)\s*(%)?/i;
 const SCRATCHPAD_BODY = 'Use a structured scratchpad: KNOWN FACTS, GOAL, CONSTRAINTS, STEPS. Keep at most 5 live quantities; ' +
     'compress fully-verified sub-results into named chunks and refer to them by name. Verify the result against every constraint.';
 const COMPUTE_BODY = 'If computational (probability, counting, arithmetic, any numeric quantity): COMPUTE explicitly — ' +
@@ -102,24 +104,40 @@ const SYNTH_SYS = 'You are the internal reasoning coordinator. Below are indepen
     'value. State which pass you are trusting and why.\n\n' +
     'Be concise — no preamble, no repetition of what the passes already agree on. ' +
     ANSWER_LINE;
-/** pull the ANSWER: line out of a probe response */
+/** pull the LAST ANSWER: line out of a probe response */
 function extractAnswer(text) {
     if (!text)
         return null;
-    const m = text.match(/ANSWER\s*:\s*([^\n]+)/i);
-    return m ? m[1].trim() : null;
+    let last = null;
+    const re = /ANSWER\s*:\s*/gi;
+    for (let m = re.exec(text); m; m = re.exec(text)) {
+        const rest = text.slice(m.index + m[0].length);
+        const end = rest.search(/ANSWER\s*:|[\r\n]/i);
+        const v = (end === -1 ? rest : rest.slice(0, end)).trim();
+        if (v)
+            last = v;
+    }
+    if (last)
+        return last;
+    // bracket-only replies: the final non-empty line ending in [value]
+    const lines = text.trim().split('\n').map(l => l.trim()).filter(Boolean);
+    const b = lines.length ? lines[lines.length - 1].match(/\[([^\]]+)\]\s*$/) : null;
+    return b ? b[1].trim() : null;
 }
-/** pull the CONFIDENCE: 0-1 line; missing → neutral 0.5 */
+/** pull the CONFIDENCE line (0-1 weight or a percentage); missing → neutral 0.5 */
 function extractConfidence(text) {
     if (!text)
         return 0.5;
     const m = text.match(CONF_RE);
     if (!m)
         return 0.5;
-    const v = parseFloat(m[1]);
-    if (isFinite(v))
-        return Math.min(Math.max(v, 0), 1);
-    return 0.5;
+    let v = parseFloat(m[1]);
+    if (!isFinite(v))
+        return 0.5;
+    // "85%" or "85" is a percentage, not a weight
+    if (m[2] || v > 1)
+        v /= 100;
+    return Math.min(Math.max(v, 0), 1);
 }
 /** loose equality for answer grouping: case, whitespace, trailing period */
 function normAnswer(s) {
@@ -132,8 +150,7 @@ async function probe(callChat, systemContent, userContent, opts) {
     ], false, null, {
         ...opts,
         ...PROBE_OPTS,
-        // PROBE_OPTS sets the DEFAULT cap (500); a caller (the synthesis
-        // pass) may override with its own num_predict. merge caller-last.
+        // PROBE_OPTS sets the default cap; the synthesis pass overrides num_predict
         options: { ...PROBE_OPTS.options, ...(opts.options || {}) }
     });
     // gemma's thinking mode routes the whole response into `thinking` and
@@ -178,32 +195,23 @@ export async function runThink(callChat, inputText, depth, opts) {
         return out;
     };
     let wave = await runWave(roster);
-    // depth-1 escalation: the easy probes disagree → add the depth-2 extras
-    // (backward, invariant) and re-select. cheap second wave, same cache.
-    if (level === 1) {
-        const extras = BASE[2].filter((p) => !roster.some((q) => q.tag === p.tag));
-        if (extras.length) {
-            const more = await runWave(extras);
-            wave = [...wave, ...more];
+    const tally = (texts) => {
+        const votes = texts.map((w) => ({ tag: w.tag, answer: extractAnswer(w.text), conf: extractConfidence(w.text) }));
+        const groups = new Map();
+        let validWeight = 0; // probes with no ANSWER line carry no weight
+        for (const a of votes) {
+            if (!a.answer)
+                continue;
+            validWeight += a.conf;
+            const k = normAnswer(a.answer);
+            const g = groups.get(k) || { w: 0, n: 0 };
+            g.w += a.conf;
+            g.n++;
+            groups.set(k, g);
         }
-    }
-    const answers = wave.map((w) => ({ tag: w.tag, answer: extractAnswer(w.text), conf: extractConfidence(w.text) }));
-    // confidence-weighted vote: each probe's confidence is its ballot weight.
-    // consensus fires when the top answer's weight ≥ 2 (≈ two sure probes, or
-    // three 0.7s) — a lone confident probe does NOT outvote a pair.
-    const groups = new Map();
-    for (const a of answers) {
-        if (!a.answer)
-            continue;
-        const k = normAnswer(a.answer);
-        const g = groups.get(k) || { w: 0, n: 0 };
-        g.w += a.conf;
-        g.n++;
-        groups.set(k, g);
-    }
-    let consensus = null;
-    let agreement = 0;
-    if (groups.size) {
+        return { votes, groups, validWeight };
+    };
+    const pickWinner = (groups, validWeight) => {
         let best = '';
         let bestW = 0;
         for (const [k, g] of groups)
@@ -211,18 +219,33 @@ export async function runThink(callChat, inputText, depth, opts) {
                 bestW = g.w;
                 best = k;
             }
-        if (bestW >= 2) {
-            consensus = best;
-            agreement = bestW / answers.length;
+        if (bestW < 2)
+            return { consensus: null, agreement: 0 };
+        return { consensus: best, agreement: validWeight > 0 ? bestW / validWeight : 0 };
+    };
+    let { votes: answers, groups, validWeight } = tally(wave);
+    let vote = pickWinner(groups, validWeight);
+    // depth-1 escalation: only when wave 1 produced no consensus. the easy
+    // probes disagree → add the depth-2 extras (backward, invariant) and
+    // re-select. cheap second wave, same cache.
+    if (level === 1 && !vote.consensus) {
+        const extras = BASE[2].filter((p) => !roster.some((q) => q.tag === p.tag));
+        if (extras.length) {
+            const more = await runWave(extras);
+            wave = [...wave, ...more];
+            ({ votes: answers, groups, validWeight } = tally(wave));
+            vote = pickWinner(groups, validWeight);
         }
     }
+    let consensus = vote.consensus;
+    let agreement = vote.agreement;
     const chunks = wave.map((w) => `${w.tag.toUpperCase()}:\n${w.text}`);
     if (!chunks.length)
         return results; // every probe died — degrade to no think ctx
     // wave 2: synthesis ONLY when probes disagree (hard case). lower temp for
-    // fidelity; bigger cap since it carries the whole doc.
+    // fidelity; the cap covers every probe document, so it sits above one probe's.
     if (!consensus) {
-        const synth = await probe(callChat, SYNTH_SYS, `Problem:\n${inputText}\n\nIndependent passes:\n\n${chunks.join('\n\n')}\n\nCONSOLIDATED:`, { ...opts, options: { ...(opts.options || {}), temperature: 0.3, num_predict: 600 } });
+        const synth = await probe(callChat, SYNTH_SYS, `Problem:\n${inputText}\n\nIndependent passes:\n\n${chunks.join('\n\n')}\n\nCONSOLIDATED:`, { ...opts, options: { ...(opts.options || {}), temperature: 0.3, num_predict: SYNTH_NUM_PREDICT } });
         if (synth) {
             chunks.push(`CONSOLIDATED:\n${synth}`);
             const sAns = extractAnswer(synth);
@@ -230,21 +253,16 @@ export async function runThink(callChat, inputText, depth, opts) {
                 // synthesis is the coordinator — it votes with full weight (it saw
                 // every pass, so its judgement outweighs any single probe).
                 answers.push({ tag: 'synthesis', answer: sAns, conf: 1 });
+                validWeight += 1;
                 const k = normAnswer(sAns);
                 const g = groups.get(k) || { w: 0, n: 0 };
                 g.w += 1;
                 g.n++;
                 groups.set(k, g);
-                let best = '';
-                let bestW = 0;
-                for (const [kk, gg] of groups)
-                    if (gg.w > bestW) {
-                        bestW = gg.w;
-                        best = kk;
-                    }
-                if (bestW >= 2) {
-                    consensus = best;
-                    agreement = bestW / answers.length;
+                const v2 = pickWinner(groups, validWeight);
+                if (v2.consensus) {
+                    consensus = v2.consensus;
+                    agreement = v2.agreement;
                 }
             }
         }

@@ -7,6 +7,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { evalSymbolicMatch } from '../dist/thinking/safeMath.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(__dirname, '..', 'benchmarks', 'results', 'putnam-diag');
@@ -69,57 +70,6 @@ function fracToParens(s) {
   return out;
 }
 
-// symbolic answers: the model writes (1 - e^{-2})/2, never 0.4323. evaluate
-// balanced-paren expressions (plus trailing operator chains) numerically and
-// compare against the reference. safe scope: Math only, no globals.
-function evalSymbolic(t, ref, tol) {
-  // evaluation-specific normalization: \frac{a}{b} → (a)/(b) — parens matter
-  // for arithmetic ((1 - e^{-2})/2 ≠ 1 - e^{-2}/2). phrase matching uses the
-  // paren-free form; evaluation needs the parens.
-  let s = fracToParens(String(t || ''));
-  s = normalizeMath(s);
-  const groups = [];
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] !== '(') continue;
-    let d = 0;
-    for (let j = i; j < s.length; j++) {
-      if (s[j] === '(') d++;
-      else if (s[j] === ')') { d--; if (d === 0) { groups.push({ start: i, end: j }); break; } }
-    }
-  }
-  const cands = [];
-  for (const g of groups) {
-    // maximal span: extend left/right through math tokens (parens included)
-    // so implicit multiplication (1/2(1 - e^-2)), trailing chains
-    // ((1 - e^-2)/2) and paren denominators ((1 - e^-2)/(2)) all evaluate.
-    let a = g.start, b = g.end;
-    while (a > 0 && /[0-9πe.\-*/^()]/.test(s[a - 1])) a--;
-    while (b < s.length - 1 && /[0-9πe.\-*/^()]/.test(s[b + 1])) b++;
-    cands.push(s.slice(a, b + 1));
-  }
-  // bare answers with no parens at all (-1/2, 1/π → no group): try the
-  // whole normalized text when it's short enough to be a standalone answer.
-  if (s.length <= 80 && /\d/.test(s)) cands.push(s);
-  for (const span of cands) {
-    if (!/\d/.test(span)) continue;
-    const js = span
-      .replace(/\)\s*\(/g, ')*(')
-      .replace(/\)\s*(\d|π)/g, ')*$1')
-      .replace(/(\d|π)\s*\(/g, '$1*(')
-      .replace(/e\^-?\d+/g, (mm) => 'Math.exp(' + mm.slice(2) + ')')
-      .replace(/sqrt\(/g, 'Math.sqrt(')
-      .replace(/π/g, 'Math.PI')
-      .replace(/\^/g, '**');
-    try {
-      const v = Function('Math', 'return (' + js + ')')(Math);
-      if (typeof v === 'number' && isFinite(v)) {
-        if (ref === 0 ? Math.abs(v) <= tol : Math.abs(v - ref) / Math.abs(ref) <= tol) return true;
-      }
-    } catch { /* not an expression */ }
-  }
-  return false;
-}
-
 function scoreOne(item, text) {
   // space-insensitive: "n^2 + n" must match ref "n^2+n"
   const t = normalizeMath(norm(text)).toLowerCase().replace(/\s+/g, '');
@@ -135,7 +85,7 @@ function scoreOne(item, text) {
   const nums = (t.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
   const tol = 0.01;
   let ok = nums.some((v) => (ref === 0 ? Math.abs(v) <= tol : Math.abs(v - ref) / Math.abs(ref) <= tol)) ? 1 : 0;
-  if (!ok && evalSymbolic(text, ref, tol)) ok = 1;
+  if (!ok && evalSymbolicMatch(text, ref, tol)) ok = 1;
   return { ok, ref, nums };
 }
 

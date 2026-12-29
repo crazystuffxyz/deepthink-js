@@ -1,21 +1,154 @@
 // src/mcp-server/runner.js
 // fs/shell/desktop/web primitives the agent can call.
 // every file-mutating op records into ctx.tx so rollback can undo it.
-import { exec } from 'node:child_process';
+import { exec, execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import https from 'node:https';
 import http from 'node:http';
+import dns from 'node:dns';
+import net from 'node:net';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+// 5MB ceiling for any single fetched response
+const MAX_FETCH_BYTES = 5 * 1024 * 1024;
 
 // track temp files written by node/python run so they're not left in tx
 function dropTx(ctx, filePath) {
   ctx.tx.ops = ctx.tx.ops.filter((t) => !(t.kind === 'write' && t.path === filePath));
+}
+
+// dirs a recursive mkdir would create (shallow -> deep); empty when it exists
+function missingDirs(dir) {
+  const out = [];
+  let cur = path.resolve(dir);
+  for (;;) {
+    if (fs.existsSync(cur)) break;
+    out.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return out.reverse();
+}
+
+function toInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+// split a command line into argv, honoring single/double quotes
+function splitArgs(str) {
+  const out = [];
+  let cur = '';
+  let quote = '';
+  let has = false;
+  for (let i = 0; i < String(str).length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      else if (ch === '\\' && quote === '"' && (str[i + 1] === '"' || str[i + 1] === '\\')) cur += str[++i];
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+    } else if (/\s/.test(ch)) {
+      if (has) {
+        out.push(cur);
+        cur = '';
+        has = false;
+      }
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+// argv exec: data args never hit a shell, so quotes/metachars stay literal
+async function execFileTool(file, argv, { cwd, timeout = 30000 } = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(file, argv || [], {
+      cwd: cwd || os.homedir(),
+      timeout,
+      maxBuffer: 20 * 1024 * 1024,
+      env: { ...process.env },
+      windowsHide: true,
+    });
+    return { ok: true, stdout: String(stdout).trim(), stderr: String(stderr).trim() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      stdout: err.stdout ? String(err.stdout) : '',
+      stderr: err.stderr ? String(err.stderr) : '',
+    };
+  }
+}
+
+// feed stdin to a helper binary (clipboard writers)
+function pipeTool(file, argv, input, { cwd, timeout = 30000 } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(file, argv || [], {
+        cwd: cwd || os.homedir(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (e) {
+      return resolve({ ok: false, error: e.message, stdout: '', stderr: '' });
+    }
+    let out = '';
+    let err = '';
+    let settled = false;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      finish({ ok: false, error: `Timeout after ${timeout}ms`, stdout: out, stderr: err });
+    }, timeout);
+    child.stdout.on('data', (c) => {
+      out += c;
+    });
+    child.stderr.on('data', (c) => {
+      err += c;
+    });
+    child.on('error', (e) => finish({ ok: false, error: e.message, stdout: out, stderr: err }));
+    child.on('close', (code) => {
+      const r = { ok: code === 0, stdout: out.trim(), stderr: err.trim() };
+      if (code !== 0) r.error = `exit code ${code}`;
+      finish(r);
+    });
+    try {
+      child.stdin.end(input);
+    } catch {
+      // child died early; close handler reports it
+    }
+  });
+}
+
+// PowerShell single-quoted literal: nothing inside is expanded or parsed
+function psQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
+function runPs(script, { cwd, timeout = 30000 } = {}) {
+  const b64 = Buffer.from(script, 'utf16le').toString('base64');
+  return execFileTool('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', b64], { cwd, timeout });
 }
 
 // shell primitives
@@ -47,27 +180,22 @@ async function deepthink_powershell(args, ctx) {
   if (!command || typeof command !== 'string') {
     return { ok: false, error: 'powershell: "command" is required' };
   }
-  const isWin = process.platform === 'win32';
-  if (isWin) {
-    // -EncodedCommand = base64 UTF-16LE, immune to quote/escape hell —
-    // command survives verbatim, no shell re-parsing.
-    const b64 = Buffer.from(command, 'utf16le').toString('base64');
-    return deepthink_shell({ command: `powershell -NoProfile -NonInteractive -EncodedCommand ${b64}`, cwd, timeout }, ctx);
-  }
-  return deepthink_shell({ command: `bash -c "${command.replace(/"/g, '\\"')}"`, cwd, timeout }, ctx);
+  if (process.platform === 'win32') return runPs(command, { cwd, timeout });
+  return execFileTool('bash', ['-c', command], { cwd, timeout });
 }
 
 // js_execute runs user code in a pooled worker subprocess so it
 // can't poison server state. workers stay warm between calls.
 async function deepthink_js_execute(args, ctx) {
-  const { code, timeout = 15000 } = args;
+  const { code, state, timeout = 15000 } = args;
   if (typeof code !== 'string') {
     return { ok: false, error: 'js_execute: "code" is required' };
   }
   try {
-    const r = await ctx.pool.eval(code, {}, { timeout });
-    if (r.ok) return { ok: true, result: r.result, output: r.output };
-    return { ok: false, error: r.error, stack: r.stack };
+    const inputState = state && typeof state === 'object' ? state : {};
+    const r = await ctx.pool.eval(code, inputState, { timeout });
+    if (r.ok) return { ok: true, result: r.result, output: r.output, state: r.state };
+    return { ok: false, error: r.error, stack: r.stack, state: r.state };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -94,17 +222,21 @@ async function deepthink_write_file(args, ctx) {
   if (!filePath) return { ok: false, error: 'write_file: "path" is required' };
   try {
     const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) {
-      ctx.tx.record({ kind: 'mkdir', path: dir });
+    const created = missingDirs(dir);
+    if (created.length) {
       fs.mkdirSync(dir, { recursive: true });
+      for (const d of created) ctx.tx.record({ kind: 'mkdir', path: d });
     }
-    let prev;
+    let prev = null;
+    let hadPrev = false;
     try {
-      prev = fs.readFileSync(filePath, 'utf8');
+      prev = fs.readFileSync(filePath);
+      hadPrev = true;
     } catch {
       prev = null;
+      hadPrev = false;
     }
-    ctx.tx.record({ kind: 'write', path: filePath, prev });
+    ctx.tx.record({ kind: 'write', path: filePath, prev, hadPrev });
     if (append) {
       fs.appendFileSync(filePath, content, encoding);
     } else {
@@ -151,9 +283,13 @@ async function deepthink_create_dir(args, ctx) {
   const { path: dirPath } = args;
   if (!dirPath) return { ok: false, error: 'create_dir: "path" is required' };
   try {
-    ctx.tx.record({ kind: 'mkdir', path: dirPath });
+    // record only the dirs this call actually creates; rollback can't touch
+    // anything that was already on disk
+    const created = missingDirs(dirPath);
+    if (!created.length) return { ok: true, path: dirPath, created: false };
     fs.mkdirSync(dirPath, { recursive: true });
-    return { ok: true, path: dirPath };
+    for (const d of created) ctx.tx.record({ kind: 'mkdir', path: d });
+    return { ok: true, path: dirPath, created: true };
   } catch (e) {
     return { ok: false, error: e.message };
   }
@@ -163,13 +299,16 @@ async function deepthink_delete_file(args, ctx) {
   const { path: filePath } = args;
   if (!filePath) return { ok: false, error: 'delete_file: "path" is required' };
   try {
-    let prev;
+    let prev = null;
+    let hadPrev = false;
     try {
-      prev = fs.readFileSync(filePath, 'utf8');
+      prev = fs.readFileSync(filePath);
+      hadPrev = true;
     } catch {
       prev = null;
+      hadPrev = false;
     }
-    ctx.tx.record({ kind: 'delete', path: filePath, prev });
+    ctx.tx.record({ kind: 'delete', path: filePath, prev, hadPrev });
     fs.unlinkSync(filePath);
     return { ok: true, path: filePath };
   } catch (e) {
@@ -181,13 +320,16 @@ async function deepthink_copy_file(args, ctx) {
   const { src, dest } = args;
   if (!src || !dest) return { ok: false, error: 'copy_file: "src" and "dest" are required' };
   try {
-    let prev;
+    let prev = null;
+    let hadPrev = false;
     try {
-      prev = fs.readFileSync(dest, 'utf8');
+      prev = fs.readFileSync(dest);
+      hadPrev = true;
     } catch {
       prev = null;
+      hadPrev = false;
     }
-    ctx.tx.record({ kind: 'write', path: dest, prev });
+    ctx.tx.record({ kind: 'write', path: dest, prev, hadPrev });
     fs.copyFileSync(src, dest);
     return { ok: true, src, dest };
   } catch (e) {
@@ -197,7 +339,7 @@ async function deepthink_copy_file(args, ctx) {
 
 async function deepthink_rollback(_args, ctx) {
   const undone = await ctx.tx.rollback();
-  return { ok: true, undone: undone.length };
+  return { ok: true, undone: undone.length, remaining: ctx.tx.ops.length };
 }
 
 // hostname-aware credibility score for web_search ranking.
@@ -249,11 +391,90 @@ function scoreUrl(url) {
   return score;
 }
 
+function isPrivateIp(ip) {
+  const addr = String(ip || '').trim().toLowerCase();
+  if (!addr) return true;
+  const kind = net.isIP(addr);
+  if (kind === 4) {
+    const p = addr.split('.').map(Number);
+    if (p.length !== 4 || p.some((n) => !Number.isFinite(n))) return true;
+    if (p[0] === 10 || p[0] === 127 || p[0] === 0) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    if (p[0] >= 224) return true;
+    return false;
+  }
+  if (kind === 6) {
+    if (addr === '::' || addr === '::1') return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(addr);
+    if (mapped) return isPrivateIp(mapped[1]);
+    if (/^::ffff:[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(addr)) {
+      const parts = addr.split(':').slice(-2).map((h) => parseInt(h, 16));
+      const v4 = [(parts[0] >> 8) & 0xff, parts[0] & 0xff, (parts[1] >> 8) & 0xff, parts[1] & 0xff].join('.');
+      return isPrivateIp(v4);
+    }
+    if (/^f[cd]/.test(addr)) return true;
+    if (/^fe[89ab]/.test(addr)) return true;
+    if (/^ff/.test(addr)) return true;
+    return false;
+  }
+  return true;
+}
+
+// connect-time guard: reject any resolved address in a private range
+function publicLookup(hostname, options, cb) {
+  const opts = typeof options === 'object' && options ? options : {};
+  dns.lookup(hostname, { ...opts, all: true }, (err, list) => {
+    if (err) return cb(err);
+    const good = (list || []).filter((a) => !isPrivateIp(a.address));
+    if (!good.length) return cb(new Error(`blocked private address for host: ${hostname}`));
+    if (opts.all) return cb(null, good);
+    return cb(null, good[0].address, good[0].family);
+  });
+}
+
+async function assertPublicUrl(raw) {
+  let u;
+  try {
+    u = new URL(String(raw));
+  } catch {
+    throw new Error(`Invalid URL: ${raw}`);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`blocked protocol: ${u.protocol}`);
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (!host) throw new Error('missing host');
+  let addrs;
+  if (net.isIP(host)) addrs = [{ address: host, family: net.isIP(host) }];
+  else {
+    try {
+      addrs = await dns.promises.lookup(host, { all: true });
+    } catch (e) {
+      throw new Error(`cannot resolve host ${host}: ${e.message}`);
+    }
+  }
+  if (!addrs || !addrs.length) throw new Error(`cannot resolve host ${host}`);
+  for (const a of addrs) {
+    if (isPrivateIp(a.address)) throw new Error(`blocked private address for host: ${host}`);
+  }
+  return u;
+}
+
 // fetch a url, follow redirects (max 5), decompress gzip/brotli/deflate
-function fetchUrl(url, redirects = 0) {
+async function fetchUrl(url, redirects = 0) {
+  if (redirects > 5) throw new Error('Too many redirects');
+  await assertPublicUrl(url);
   return new Promise((resolve, reject) => {
-    if (redirects > 5) return reject(new Error('Too many redirects'));
-    const mod = url.startsWith('https') ? https : http;
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      fn(v);
+    };
+    const mod = String(url).startsWith('https') ? https : http;
     const req = mod.get(
       url,
       {
@@ -264,38 +485,65 @@ function fetchUrl(url, redirects = 0) {
           Accept: 'text/html,application/xhtml+xml,*/*',
           'Accept-Encoding': 'gzip, deflate, br',
         },
+        lookup: publicLookup,
       },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          const next = new URL(res.headers.location, url).toString();
           res.resume();
-          return fetchUrl(next, redirects + 1).then(resolve, reject);
+          let next;
+          try {
+            next = new URL(res.headers.location, url).toString();
+          } catch (e) {
+            return done(reject, e);
+          }
+          return fetchUrl(next, redirects + 1).then(
+            (v) => done(resolve, v),
+            (e) => done(reject, e),
+          );
         }
         // collect raw bytes, decompress by Content-Encoding — many
         // sites serve gzip/brotli; the old utf8 path garbled them
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('error', reject);
-        res.on('aborted', () => reject(new Error('response aborted')));
+        let size = 0;
+        res.on('data', (c) => {
+          size += c.length;
+          if (size > MAX_FETCH_BYTES) {
+            res.destroy();
+            req.destroy();
+            return done(reject, new Error(`response exceeds ${Math.round(MAX_FETCH_BYTES / 1024 / 1024)}MB limit`));
+          }
+          chunks.push(c);
+        });
+        res.on('error', (e) => done(reject, e));
+        res.on('aborted', () => done(reject, new Error('response aborted')));
         res.on('end', () => {
           const buf = Buffer.concat(chunks);
           const enc = String(res.headers['content-encoding'] || '').toLowerCase();
           let out = buf;
           try {
-            if (enc.includes('gzip')) out = zlib.gunzipSync(buf);
-            else if (enc.includes('br')) out = zlib.brotliDecompressSync(buf);
-            else if (enc.includes('deflate')) out = zlib.inflateSync(buf);
-          } catch {
+            const zopts = { maxOutputLength: MAX_FETCH_BYTES };
+            if (enc.includes('gzip')) out = zlib.gunzipSync(buf, zopts);
+            else if (enc.includes('br')) out = zlib.brotliDecompressSync(buf, zopts);
+            else if (enc.includes('deflate')) out = zlib.inflateSync(buf, zopts);
+          } catch (e) {
+            const code = String((e && e.code) || '');
+            if (code === 'ERR_BUFFER_TOO_LARGE') {
+              return done(reject, new Error(`response exceeds ${Math.round(MAX_FETCH_BYTES / 1024 / 1024)}MB limit`));
+            }
             // fall through with the raw buffer — better than failing
+            out = buf;
           }
-          resolve(out.toString('utf8'));
+          if (out.length > MAX_FETCH_BYTES) {
+            return done(reject, new Error(`response exceeds ${Math.round(MAX_FETCH_BYTES / 1024 / 1024)}MB limit`));
+          }
+          done(resolve, out.toString('utf8'));
         });
       },
     );
-    req.on('error', reject);
+    req.on('error', (e) => done(reject, e));
     req.setTimeout(10000, () => {
       req.destroy();
-      reject(new Error('Timeout'));
+      done(reject, new Error('Timeout'));
     });
   });
 }
@@ -311,7 +559,13 @@ async function searchViaDuckDuckGo(query, maxResults) {
   let m;
   while ((m = urlRegex.exec(html)) && urls.length < maxResults * 2) {
     const raw = m[1].replace(/\/\/duckduckgo\.com\/l\/\?uddg=/, '').replace(/&rut=.*/, '');
-    const url = decodeURIComponent(raw);
+    let url;
+    try {
+      url = decodeURIComponent(raw);
+    } catch {
+      // one bad escape shouldn't kill every other result
+      url = raw;
+    }
     const title = m[2].replace(/<[^>]*>/g, '').trim();
     if (url.startsWith('http')) urls.push({ url, title });
   }
@@ -373,25 +627,30 @@ async function deepthink_web_fetch(args) {
 async function deepthink_open_url(args, ctx) {
   const { url } = args;
   if (!url) return { ok: false, error: 'open_url: "url" is required' };
-  const cmd =
-    process.platform === 'win32'
-      ? `start "" "${url}"`
-      : process.platform === 'darwin'
-        ? `open "${url}"`
-        : `xdg-open "${url}"`;
-  return deepthink_shell({ command: cmd }, ctx);
+  const target = String(url);
+  if (process.platform === 'win32') {
+    return runPs(`Start-Process -FilePath ${psQuote(target)}`);
+  }
+  if (process.platform === 'darwin') return execFileTool('open', [target]);
+  return execFileTool('xdg-open', [target]);
 }
 
 async function deepthink_http_request(args) {
   const { url, method = 'GET', headers = {}, body, timeout = 10000 } = args;
   if (!url) return { ok: false, error: 'http_request: "url" is required' };
+  let u;
+  try {
+    u = await assertPublicUrl(url);
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
   return new Promise((resolve) => {
-    let u;
-    try {
-      u = new URL(url);
-    } catch {
-      return resolve({ ok: false, error: `Invalid URL: ${url}` });
-    }
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      resolve(v);
+    };
     const mod = u.protocol === 'https:' ? https : http;
     const opts = {
       hostname: u.hostname,
@@ -399,24 +658,35 @@ async function deepthink_http_request(args) {
       path: u.pathname + u.search,
       method,
       headers: { 'User-Agent': 'deepthink/3.0', ...headers },
+      lookup: publicLookup,
     };
     const req = mod.request(opts, (res) => {
-      let data = '';
-      res.on('data', (c) => (data += c));
-      res.on('error', (e) => resolve({ ok: false, error: e.message }));
-      res.on('aborted', () => resolve({ ok: false, error: 'response aborted' }));
+      const chunks = [];
+      let size = 0;
+      res.on('data', (c) => {
+        size += c.length;
+        if (size > MAX_FETCH_BYTES) {
+          res.destroy();
+          req.destroy();
+          return finish({ ok: false, error: `response exceeds ${Math.round(MAX_FETCH_BYTES / 1024 / 1024)}MB limit` });
+        }
+        chunks.push(c);
+      });
+      res.on('error', (e) => finish({ ok: false, error: e.message }));
+      res.on('aborted', () => finish({ ok: false, error: 'response aborted' }));
       res.on('end', () => {
+        const data = Buffer.concat(chunks).toString('utf8');
         try {
-          resolve({ ok: true, status: res.statusCode, body: JSON.parse(data) });
+          finish({ ok: true, status: res.statusCode, body: JSON.parse(data) });
         } catch {
-          resolve({ ok: true, status: res.statusCode, body: data });
+          finish({ ok: true, status: res.statusCode, body: data });
         }
       });
     });
-    req.on('error', (e) => resolve({ ok: false, error: e.message }));
+    req.on('error', (e) => finish({ ok: false, error: e.message }));
     req.setTimeout(timeout, () => {
       req.destroy();
-      resolve({ ok: false, error: 'Timeout' });
+      finish({ ok: false, error: 'Timeout' });
     });
     if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
     req.end();
@@ -426,8 +696,25 @@ async function deepthink_http_request(args) {
 async function deepthink_screenshot(args, ctx) {
   const { save = false } = args;
   const file = path.join(os.tmpdir(), `deepthink_screenshot_${Date.now()}.png`);
-  const cmd = process.platform === 'darwin' ? `screencapture -x ${file}` : `scrot ${file}`;
-  const result = await deepthink_shell({ command: cmd }, ctx);
+  let result;
+  if (process.platform === 'win32') {
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      'Add-Type -AssemblyName System.Drawing',
+      '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
+      '$bmp = New-Object System.Drawing.Bitmap -ArgumentList $b.Width, $b.Height',
+      '$g = [System.Drawing.Graphics]::FromImage($bmp)',
+      '$g.CopyFromScreen($b.X, $b.Y, 0, 0, $b.Size)',
+      `$bmp.Save(${psQuote(file)}, [System.Drawing.Imaging.ImageFormat]::Png)`,
+      '$g.Dispose()',
+      '$bmp.Dispose()',
+    ].join('; ');
+    result = await runPs(script);
+  } else if (process.platform === 'darwin') {
+    result = await execFileTool('screencapture', ['-x', file]);
+  } else {
+    result = await execFileTool('scrot', [file]);
+  }
   if (result.ok && save) {
     return { ok: true, message: `Screenshot saved to ${file}`, path: file };
   }
@@ -440,77 +727,89 @@ async function deepthink_screenshot(args, ctx) {
 
 async function deepthink_mouse_move(args, ctx) {
   const { x, y } = args;
-  const cmd =
-    process.platform === 'win32'
-      ? `powershell -c "[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${x}, ${y})"`
-      : `xdotool mousemove ${x} ${y}`;
-  return deepthink_shell({ command: cmd }, ctx);
+  const nx = toInt(x);
+  const ny = toInt(y);
+  if (nx === null || ny === null) return { ok: false, error: 'mouse_move: "x" and "y" must be numbers' };
+  if (process.platform === 'win32') {
+    const script =
+      `Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; ` +
+      `[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point(${nx}, ${ny})`;
+    return runPs(script);
+  }
+  return execFileTool('xdotool', ['mousemove', String(nx), String(ny)]);
 }
 
 async function deepthink_mouse_click(args, ctx) {
   const { x, y, button = 'left', double = false } = args;
+  const nx = toInt(x);
+  const ny = toInt(y);
+  if (nx === null || ny === null) return { ok: false, error: 'mouse_click: "x" and "y" must be numbers' };
   const btn = button === 'right' ? 3 : button === 'middle' ? 2 : 1;
-  const cmd =
-    process.platform === 'win32'
-      ? (() => {
-          // MOUSEEVENTF_ABSOLUTE|MOVE, then down/up for the chosen button
-          const move = 0x8001;
-          const down = 0x8000 | (button === 'right' ? 0x0008 : button === 'middle' ? 0x0020 : 0x0002);
-          const up = 0x8000 | (button === 'right' ? 0x0010 : button === 'middle' ? 0x0040 : 0x0004);
-          const clicks = double ? 2 : 1;
-          const calls = Array.from(
-            { length: clicks },
-            () => `[W.U]::mouse_event(${move},${x},${y},0,0);[W.U]::mouse_event(${down},${x},${y},0,0);[W.U]::mouse_event(${up},${x},${y},0,0)`,
-          ).join(';');
-          return `powershell -c "Add-Type -Name U -Namespace W -MemberDefinition '[DllImport(\\"user32.dll\\")] public static extern void mouse_event(int f,int x,int y,int c,int i);'; ${calls}"`;
-        })()
-      : double
-        ? `xdotool mousemove ${x} ${y} click --repeat 2 ${btn}`
-        : `xdotool mousemove ${x} ${y} click ${btn}`;
-  return deepthink_shell({ command: cmd }, ctx);
+  if (process.platform === 'win32') {
+    // MOUSEEVENTF_ABSOLUTE|MOVE, then down/up for the chosen button
+    const move = 0x8001;
+    const down = 0x8000 | (button === 'right' ? 0x0008 : button === 'middle' ? 0x0020 : 0x0002);
+    const up = 0x8000 | (button === 'right' ? 0x0010 : button === 'middle' ? 0x0040 : 0x0004);
+    const clicks = double ? 2 : 1;
+    const calls = Array.from(
+      { length: clicks },
+      () =>
+        `[W.U]::mouse_event(${move},${nx},${ny},0,0);[W.U]::mouse_event(${down},${nx},${ny},0,0);[W.U]::mouse_event(${up},${nx},${ny},0,0)`,
+    ).join(';');
+    const script = `Add-Type -Name U -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int f,int x,int y,int c,int i);'; ${calls}`;
+    return runPs(script);
+  }
+  const argv = double
+    ? ['mousemove', String(nx), String(ny), 'click', '--repeat', '2', String(btn)]
+    : ['mousemove', String(nx), String(ny), 'click', String(btn)];
+  return execFileTool('xdotool', argv);
 }
 
 async function deepthink_type_text(args, ctx) {
   const { text, delay = 0 } = args;
-  const escaped = String(text).replace(/'/g, "'\\''");
-  const cmd =
-    process.platform === 'win32'
-      ? `powershell -c "$wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys('${text.replace(/'/g, "''")}')"`
-      : `xdotool type --delay ${delay} '${escaped}'`;
-  return deepthink_shell({ command: cmd }, ctx);
+  const str = String(text ?? '');
+  if (process.platform === 'win32') {
+    const script = `$wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys(${psQuote(str)})`;
+    return runPs(script);
+  }
+  const d = Math.max(0, toInt(delay) ?? 0);
+  return execFileTool('xdotool', ['type', '--delay', String(d), '--', str]);
 }
 
 async function deepthink_keyboard(args, ctx) {
   const { key, modifiers = [] } = args;
-  const combo = modifiers.length ? `${modifiers.join('+')}+${key}` : key;
-  const cmd =
-    process.platform === 'win32'
-      ? `powershell -c "$wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys('{${key}}')"`
-      : `xdotool key ${combo}`;
-  return deepthink_shell({ command: cmd }, ctx);
+  if (!key || typeof key !== 'string') return { ok: false, error: 'keyboard: "key" is required' };
+  const mods = Array.isArray(modifiers) ? modifiers : [];
+  const combo = mods.length ? `${mods.join('+')}+${key}` : key;
+  if (process.platform === 'win32') {
+    const script = `$wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys(${psQuote('{' + key + '}')})`;
+    return runPs(script);
+  }
+  if (!/^[a-zA-Z0-9_+\-]+$/.test(combo)) return { ok: false, error: 'keyboard: bad key combo' };
+  return execFileTool('xdotool', ['key', '--', combo]);
 }
 
 async function deepthink_get_clipboard(args, ctx) {
-  const cmd =
+  const result =
     process.platform === 'win32'
-      ? 'powershell -c "Get-Clipboard"'
+      ? await runPs('Get-Clipboard')
       : process.platform === 'darwin'
-        ? 'pbpaste'
-        : 'xclip -selection clipboard -o';
-  const result = await deepthink_shell({ command: cmd }, ctx);
+        ? await execFileTool('pbpaste', [])
+        : await execFileTool('xclip', ['-selection', 'clipboard', '-o']);
   return { ok: result.ok, text: result.stdout || '' };
 }
 
 async function deepthink_set_clipboard(args, ctx) {
   const { text } = args;
-  const escaped = String(text).replace(/'/g, "'\\''");
-  const cmd =
-    process.platform === 'win32'
-      ? `powershell -c "Set-Clipboard '${text.replace(/'/g, "''")}'"`
-      : process.platform === 'darwin'
-        ? `echo '${escaped}' | pbcopy`
-        : `echo '${escaped}' | xclip -selection clipboard`;
-  const result = await deepthink_shell({ command: cmd }, ctx);
+  const str = String(text ?? '');
+  let result;
+  if (process.platform === 'win32') {
+    result = await runPs(`Set-Clipboard -Value ${psQuote(str)}`);
+  } else if (process.platform === 'darwin') {
+    result = await pipeTool('pbcopy', [], str);
+  } else {
+    result = await pipeTool('xclip', ['-selection', 'clipboard'], str);
+  }
   return { ok: result.ok };
 }
 
@@ -533,8 +832,9 @@ async function deepthink_system_info() {
 }
 
 async function deepthink_list_processes(args, ctx) {
-  const cmd = process.platform === 'win32' ? 'tasklist /fo csv /nh' : 'ps aux --no-headers';
-  return deepthink_shell({ command: cmd }, ctx);
+  return process.platform === 'win32'
+    ? execFileTool('tasklist', ['/fo', 'csv', '/nh'])
+    : execFileTool('ps', ['aux', '--no-headers']);
 }
 
 async function deepthink_kill_process(args, ctx) {
@@ -542,15 +842,17 @@ async function deepthink_kill_process(args, ctx) {
   if (pid == null && !name) {
     return { ok: false, error: 'kill_process: "pid" or "name" is required' };
   }
-  const cmd =
-    process.platform === 'win32'
-      ? name
-        ? `taskkill /IM "${name}" /F`
-        : `taskkill /PID ${pid} /F`
-      : name
-        ? `pkill -f "${name}"`
-        : `kill -9 ${pid}`;
-  return deepthink_shell({ command: cmd }, ctx);
+  if (name) {
+    if (typeof name !== 'string') return { ok: false, error: 'kill_process: "name" must be a string' };
+    return process.platform === 'win32'
+      ? execFileTool('taskkill', ['/IM', name, '/F'])
+      : execFileTool('pkill', ['-f', '--', name]);
+  }
+  const n = toInt(pid);
+  if (n === null || n <= 0) return { ok: false, error: 'kill_process: "pid" must be a positive integer' };
+  return process.platform === 'win32'
+    ? execFileTool('taskkill', ['/PID', String(n), '/F'])
+    : execFileTool('kill', ['-9', String(n)]);
 }
 
 async function deepthink_env_var(args) {
@@ -565,13 +867,13 @@ async function deepthink_env_var(args) {
 
 async function deepthink_node_run(args, ctx) {
   const { code, file, timeout = 30000 } = args;
-  if (file) return deepthink_shell({ command: `node "${file}"`, timeout }, ctx);
+  if (file) return execFileTool('node', [path.resolve(os.homedir(), String(file))], { timeout });
   if (typeof code !== 'string') {
     return { ok: false, error: 'node_run: "code" or "file" is required' };
   }
   const tmpFile = path.join(os.tmpdir(), `deepthink_node_${Date.now()}_${Math.random().toString(36).slice(2)}.js`);
   fs.writeFileSync(tmpFile, code);
-  const result = await deepthink_shell({ command: `node "${tmpFile}"`, timeout }, ctx);
+  const result = await execFileTool('node', [tmpFile], { timeout });
   try {
     fs.unlinkSync(tmpFile);
   } catch {
@@ -584,13 +886,13 @@ async function deepthink_node_run(args, ctx) {
 async function deepthink_python_run(args, ctx) {
   const { code, file, timeout = 30000 } = args;
   const runCmd = async (pyCmd) => {
-    if (file) return deepthink_shell({ command: `${pyCmd} "${file}"`, timeout }, ctx);
+    if (file) return execFileTool(pyCmd, [path.resolve(String(file))], { timeout });
     if (typeof code !== 'string') {
       return { ok: false, error: 'python_run: "code" or "file" is required' };
     }
     const tmpFile = path.join(os.tmpdir(), `deepthink_py_${Date.now()}_${Math.random().toString(36).slice(2)}.py`);
     fs.writeFileSync(tmpFile, code);
-    const res = await deepthink_shell({ command: `${pyCmd} "${tmpFile}"`, timeout }, ctx);
+    const res = await execFileTool(pyCmd, [tmpFile], { timeout });
     try {
       fs.unlinkSync(tmpFile);
     } catch {}
@@ -601,7 +903,7 @@ async function deepthink_python_run(args, ctx) {
   let result = await runCmd('python3');
   // only fall back when the interpreter itself failed to launch — a program
   // error (nonzero exit) is a real failure, not a missing python3
-  const err = result.error || '';
+  const err = [result.error, result.stdout, result.stderr].filter(Boolean).join('\n');
   const isNotFound =
     err.includes('Python was not found') ||
     err.includes('not recognized') ||
@@ -614,8 +916,10 @@ async function deepthink_python_run(args, ctx) {
 
 async function deepthink_git(args, ctx) {
   const { command, cwd } = args;
-  if (!command) return { ok: false, error: 'git: "command" is required' };
-  return deepthink_shell({ command: `git ${command}`, cwd: cwd || process.cwd() }, ctx);
+  if (!command || typeof command !== 'string') return { ok: false, error: 'git: "command" is required' };
+  const argv = splitArgs(command);
+  if (!argv.length) return { ok: false, error: 'git: empty command' };
+  return execFileTool('git', argv, { cwd: cwd || process.cwd() });
 }
 
 async function deepthink_ai_analyze(args, ctx) {

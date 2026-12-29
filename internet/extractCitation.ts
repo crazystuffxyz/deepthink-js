@@ -44,17 +44,39 @@ function sanitizeTitle(raw: string): string {
 function formatCitations(data: { author: string; title: string; year: number | string; site: string; url: string; accessed: string }): Record<string, string> {
   const { author, title, year, site, url, accessed } = data;
   const a = author === 'Unknown Author' ? '' : author;
+  const hasAuthor = a.length > 0;
+  // no-author styles lead with the title, never with stray punctuation
   return {
-    APA: `${a} (${year}). *${title}*. ${site}. ${url}`,
-    MLA: `${a}. "${title}." *${site}*, ${year}, ${url}. Accessed ${accessed}.`,
-    Chicago: `${a}. "${title}." *${site}*, ${year}. Accessed ${accessed}. ${url}.`,
-    Harvard: `${a}, ${year}. *${title}*, ${site}. Available at: ${url} (Accessed: ${accessed}).`,
-    Vancouver: `${a}. ${title} [Internet]. ${year} [cited ${accessed}]. Available from: ${url}`,
-    IEEE: `${a}, "${title}," *${site}*, ${year}. [Online]. Available: ${url}. [Accessed: ${accessed}].`,
-    Bluebook: `${a}, *${title}*, ${site} (${year}), available at ${url} (last visited ${accessed}).`,
-    ACS: `${a}. ${title}. ${site} ${year}. ${url} (accessed ${accessed}).`,
-    AMA: `${a}. ${title}. ${site}. Published ${year}. Accessed ${accessed}. ${url}`,
-    Turabian: `${a}. "${title}." *${site}*, ${year}. Accessed ${accessed}. ${url}.`
+    APA: hasAuthor
+      ? `${a} (${year}). *${title}*. ${site}. ${url}`
+      : `${title}. (${year}). ${site}. ${url}`,
+    MLA: hasAuthor
+      ? `${a}. "${title}." *${site}*, ${year}, ${url}. Accessed ${accessed}.`
+      : `${title}. *${site}*, ${year}, ${url}. Accessed ${accessed}.`,
+    Chicago: hasAuthor
+      ? `${a}. "${title}." *${site}*, ${year}. Accessed ${accessed}. ${url}.`
+      : `${title}. *${site}*, ${year}. Accessed ${accessed}. ${url}.`,
+    Harvard: hasAuthor
+      ? `${a}, ${year}. *${title}*, ${site}. Available at: ${url} (Accessed: ${accessed}).`
+      : `${title}, ${year}. ${site}. Available at: ${url} (Accessed: ${accessed}).`,
+    Vancouver: hasAuthor
+      ? `${a}. ${title} [Internet]. ${year} [cited ${accessed}]. Available from: ${url}`
+      : `${title} [Internet]. ${year} [cited ${accessed}]. Available from: ${url}`,
+    IEEE: hasAuthor
+      ? `${a}, "${title}," *${site}*, ${year}. [Online]. Available: ${url}. [Accessed: ${accessed}].`
+      : `${title}, *${site}*, ${year}. [Online]. Available: ${url}. [Accessed: ${accessed}].`,
+    Bluebook: hasAuthor
+      ? `${a}, *${title}*, ${site} (${year}), available at ${url} (last visited ${accessed}).`
+      : `${title}, ${site} (${year}), available at ${url} (last visited ${accessed}).`,
+    ACS: hasAuthor
+      ? `${a}. ${title}. ${site} ${year}. ${url} (accessed ${accessed}).`
+      : `${title}. ${site} ${year}. ${url} (accessed ${accessed}).`,
+    AMA: hasAuthor
+      ? `${a}. ${title}. ${site}. Published ${year}. Accessed ${accessed}. ${url}`
+      : `${title}. ${site}. Published ${year}. Accessed ${accessed}. ${url}`,
+    Turabian: hasAuthor
+      ? `${a}. "${title}." *${site}*, ${year}. Accessed ${accessed}. ${url}.`
+      : `${title}. *${site}*, ${year}. Accessed ${accessed}. ${url}.`
   };
 }
 

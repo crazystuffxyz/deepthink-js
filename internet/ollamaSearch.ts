@@ -11,26 +11,13 @@
 // API key is never a fatal "no API key" dead end.
 import axios from './axios.js';
 import { Ollama } from 'ollama';
+import { makeTimeoutFetch } from '../providers/index.js';
 
 const WEB_SEARCH_URL = 'https://ollama.com/api/web_search';
 
 function host(): string {
   const h = (process.env.OLLAMA_HOST || '').trim() || 'http://127.0.0.1:11434';
   return h.replace(/\/+$/, '');
-}
-
-// same timeout-fetch trick as providers/index.ts — a hung search must die
-function makeTimeoutFetch(timeoutMs: number): typeof fetch {
-  return ((input: any, init: any) => {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    const signal = init?.signal;
-    if (signal) {
-      if (signal.aborted) ctrl.abort();
-      else signal.addEventListener('abort', () => ctrl.abort(), { once: true });
-    }
-    return fetch(input, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
-  }) as typeof fetch;
 }
 
 class Concurrency {
@@ -60,13 +47,20 @@ class Concurrency {
 const _clientQueue = new Concurrency(3);
 
 export type WebSearchResult = { title: string; link: string; snippet: string; cite: string };
-const say = (m: string) => { if (process.stdout?.write) process.stdout.write(m); };
+// stdout is the MCP stdio JSON-RPC channel — diagnostics go to stderr
+const say = (m: string) => { if (process.stderr?.write) process.stderr.write(m); };
 
 // --- device daemon tier -------------------------------------------------
 
 type DaemonState = 'unknown' | 'ok' | 'signed-out' | 'no-endpoint' | 'down';
 let _daemonState: DaemonState = 'unknown';
+let _daemonFailedAt = 0;
 let _notifiedNoKey = false;
+
+// a failed probe only latches for this long, then the daemon gets another chance
+function daemonRetryMs(): number {
+  return Number(process.env.OLLAMA_DAEMON_RETRY_MS) || 60_000;
+}
 
 function daemonVerdict(err: unknown): DaemonState {
   const e = err as { message?: string; code?: string; response?: { status?: number } };
@@ -85,7 +79,7 @@ const daemonHint: Record<string, string> = {
 
 async function probeDaemon(): Promise<boolean> {
   if (_daemonState === 'ok') return true;
-  if (_daemonState !== 'unknown') return false;
+  if (_daemonState !== 'unknown' && Date.now() - _daemonFailedAt < daemonRetryMs()) return false;
   try {
     // /api/me is free and tells us the machine is signed in (plan, name)
     await axios.post(`${host()}/api/me`, {}, { timeout: 4000 });
@@ -93,6 +87,7 @@ async function probeDaemon(): Promise<boolean> {
     return true;
   } catch (err) {
     _daemonState = daemonVerdict(err);
+    _daemonFailedAt = Date.now();
     if (_daemonState === 'signed-out') say(`[ollamaSearch/daemon] ${daemonHint['signed-out']}\n`);
     else say(`[ollamaSearch/daemon] no device search (${_daemonState})\n`);
     return false;
@@ -138,9 +133,11 @@ async function searchViaApiKey(query: string, maxResults: number, apiKey: string
   return results;
 }
 
-// SDK 0.6.x: webSearch() takes { query } only (string form throws), hardcodes
-// ollama.com, and needs the key via client headers — auth it here or skip.
-async function searchViaClient(query: string, apiKey: string): Promise<WebSearchResult[]> {
+// SDK 0.6.x: webSearch() hardcodes ollama.com and needs the key via client
+// headers. It spreads the request object verbatim into the JSON body, so the
+// snake_case wire field (same shape the api-key tier posts) must be passed
+// explicitly; results are sliced too in case the server ignores it.
+async function searchViaClient(query: string, apiKey: string, maxResults: number): Promise<WebSearchResult[]> {
   const t0 = Date.now();
   const client = new Ollama({
     fetch: makeTimeoutFetch(15_000),
@@ -149,8 +146,8 @@ async function searchViaClient(query: string, apiKey: string): Promise<WebSearch
   if (typeof (client as any).webSearch !== 'function') {
     throw new Error('ollama package does not expose webSearch(). Run: npm install ollama@latest');
   }
-  const response = await _clientQueue.run(() => (client as any).webSearch({ query }));
-  const results = normalise((response as any)?.results);
+  const response = await _clientQueue.run(() => (client as any).webSearch({ query, max_results: maxResults }));
+  const results = normalise((response as any)?.results).slice(0, maxResults);
   say(`[ollamaSearch/client] ${results.length} results in ${Date.now() - t0}ms\n`);
   return results;
 }
@@ -182,7 +179,7 @@ export async function getOllamaSearchResults(query: string, maxResults = 5): Pro
   if (daemonLive) tiers.push(['daemon', () => searchViaDaemon(query, max)]);
   if (apiKey) {
     tiers.push(['api-key', () => searchViaApiKey(query, max, apiKey)]);
-    tiers.push(['client', () => searchViaClient(query, apiKey)]);
+    tiers.push(['client', () => searchViaClient(query, apiKey, max)]);
   } else if (!_notifiedNoKey) {
     _notifiedNoKey = true;
     say('[ollamaSearch] no OLLAMA_API_KEY — ollama.com tiers skipped; device daemon + SearXNG still in play\n');
@@ -194,7 +191,10 @@ export async function getOllamaSearchResults(query: string, maxResults = 5): Pro
       if (results.length > 0) return results;
       say(`[ollamaSearch/${name}] 0 results — next tier\n`);
     } catch (err) {
-      if (name === 'daemon') _daemonState = daemonVerdict(err);
+      if (name === 'daemon') {
+        _daemonState = daemonVerdict(err);
+        _daemonFailedAt = Date.now();
+      }
       say(`[ollamaSearch/${name}] ${String((err as Error)?.message ?? err).slice(0, 90)} — next tier\n`);
     }
   }

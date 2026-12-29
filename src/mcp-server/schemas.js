@@ -14,12 +14,19 @@ const optArr = (d) => z.array(z.string()).optional().describe(d);
 const anyVal = (d) => z.any().describe(d);
 
 // deepthink-native LLM + research + humanize
+// engine knobs shared by reason/generate/json; Deepthink reads all four
+const engineKnobs = {
+  enableCode: optBool('Allow sandboxed code execution (default true)'),
+  checkStyle: z.enum(['full', 'blind']).optional().describe('Verification check style: full audits the whole draft, blind is default'),
+  answerFormat: optStr('Answer format hint (e.g. "bracket" forces [value] finals)'),
+  effort: optStr('Reasoning effort hint passed through to the engine'),
+};
 const reason = {
   prompt: str('The problem or question to reason about'),
   type: z.enum(['string', 'integer', 'double', 'boolean', 'json']).optional().describe('Expected output type (default string)'),
   depth: z.number().min(0).max(3).optional().describe('Reasoning depth 0-3 (default 1)'),
-  enableCode: optBool('Allow sandboxed code execution (default true)'),
   model: optStr('Model to use (defaults to the configured model)'),
+  ...engineKnobs,
 };
 const generate = {
   prompt: str('The prompt to generate a response for'),
@@ -28,6 +35,7 @@ const generate = {
   checks: optNum('Number of verification checks (0-3)'),
   mcts: optBool('Run MCTS tree search over the reasoning path'),
   model: optStr('Model to use'),
+  ...engineKnobs,
 };
 const generateJSON = {
   prompt: str('The prompt; the model must return valid JSON'),
@@ -35,13 +43,12 @@ const generateJSON = {
   checks: optNum('Verification checks'),
   mcts: optBool('Use MCTS'),
   model: optStr('Model to use'),
+  ...engineKnobs,
 };
 const deepResearch = {
   topic: str('The research topic or question'),
   model: optStr('Model to use'),
-  depth: optNum('Reasoning depth'),
-  checks: optNum('Verification checks'),
-  maxIterations: optNum('Max research iterations'),
+  maxQueries: optNum('Max search queries (default 12)'),
   maxConcurrency: optNum('Max concurrent fetches'),
   files: optArr('Local files to inject as high-credibility sources'),
   academicFilter: optBool('Prefer academic sources'),
@@ -50,7 +57,10 @@ const deepResearch = {
   maxSummaries: optNum('Max sources after diversity filter'),
   enableCritique: optBool('Run the critique-and-repair loop'),
   mode: optStr('research mode (e.g. stock)'),
-  maxSteps: optNum('Max sub-steps'),
+  ticker: optStr('Stock ticker for mode "stock" (required there)'),
+  companyName: optStr('Company name used alongside ticker'),
+  outputFormat: optStr('Report format: markdown (default) or json'),
+  humanize: optBool('Rewrite the final report in a human voice'),
 };
 const ollamaChat = {
   messages: z.array(z.any()).describe('Chat messages [{role, content}]'),
@@ -67,7 +77,9 @@ const checkScore = {
 };
 const humanizeText = {
   text: str('Text to humanize'),
-  intensity: optNum('How aggressively to remove AI tells (0-1)'),
+  intensity: optNum('Aggressiveness 0-1 (maps to maxIterations + detectorThreshold)'),
+  maxIterations: optNum('Max humanize passes (default 12)'),
+  detectorThreshold: optNum('Stop once the AI score drops to this (default 0)'),
   model: optStr('Model to use'),
 };
 
@@ -79,6 +91,7 @@ const mctsSearch = {
   iterations: optNum('MCTS iterations (default 12)'),
   exploration: optNum('UCB1 exploration constant'),
   maxBranching: optNum('Max child nodes per expansion'),
+  cheap: optBool('Skip the LLM self-rating pass (heuristics only)'),
 };
 const beamSearch = {
   goal: str('The goal the tool sequence should achieve'),
@@ -96,16 +109,22 @@ const agentRun = {
     maxLoopIterations: optNum('Loop cap'),
   }).describe('The agent graph program'),
 };
+// commander reads {role, content} per entry; bare strings are normalized
+// to user turns before the handler sees them
+const historyItem = z
+  .union([z.object({ role: z.string(), content: z.string() }), z.string()])
+  .describe('Conversation history entry: {role, content} or plain string');
+const historyArr = (d) => z.array(historyItem).optional().describe(d);
 const commanderProcess = {
   request: str('The user request to plan and execute'),
   model: optStr('Main model'),
   modelConfig: optObj('Per-role model overrides'),
-  history: optArr('Conversation history'),
+  history: historyArr('Conversation history [{role, content}]'),
 };
 const commanderPlan = {
   request: str('The user request to decompose into steps'),
   model: optStr('Planner model'),
-  history: optArr('Conversation history'),
+  history: historyArr('Conversation history [{role, content}]'),
 };
 
 // runner / filesystem / web / desktop
@@ -288,10 +307,11 @@ const runSkill = {
 
 // memory
 const memorySet = {
-  namespace: str('Namespace (default "default")'),
+  namespace: optStr('Namespace (default "default")'),
   key: str('Key'),
   value: anyVal('Value to store (must be JSON-serializable)'),
   ttlMs: optNum('Optional time-to-live in ms'),
+  dedup: optBool('Return an existing identical entry instead of storing a duplicate'),
 };
 const memoryGet = {
   namespace: optStr('Namespace (default "default")'),
@@ -398,12 +418,52 @@ export const SCHEMAS = {
 };
 
 // strip the marker keys before they hit zod so no spurious "_unused" param
-// shows up in the tool's declared schema
-export function toZod(spec) {
+// shows up in the tool's declared schema. skills take free-form params, so
+// their object stays loose; cross-field rules ride a superRefine.
+const LOOSE_SCHEMAS = new Set(['deepthink_run_skill']);
+const REFINERS = {
+  deep_research: (v) => (v.mode === 'stock' && !v.ticker ? 'mode "stock" requires ticker' : null),
+};
+
+export function toZod(spec, name) {
   const clean = {};
   for (const [k, v] of Object.entries(spec)) {
     if (k === '_unused') continue;
     clean[k] = v;
   }
-  return z.object(clean);
+  let schema = z.object(clean);
+  if (name && LOOSE_SCHEMAS.has(name)) schema = schema.catchall(z.any());
+  const refine = name && REFINERS[name];
+  if (refine) {
+    schema = schema.superRefine((val, ctx) => {
+      const msg = refine(val);
+      if (msg) ctx.addIssue({ code: 'custom', message: msg });
+    });
+  }
+  return schema;
+}
+
+export function getInputSchema(name) {
+  const spec = SCHEMAS[name];
+  return spec ? toZod(spec, name) : undefined;
+}
+
+// per-tool arg fixups the schema contract leaves open: skill params either at
+// top level or nested under _rest, history entries as strings or objects
+export function normalizeToolArgs(name, args) {
+  if (!args || typeof args !== 'object') return {};
+  if (name === 'deepthink_run_skill') {
+    const { _rest, ...rest } = args;
+    if (_rest && typeof _rest === 'object' && !Array.isArray(_rest)) {
+      return { ..._rest, ...rest };
+    }
+    return rest;
+  }
+  if ((name === 'deepthink_process' || name === 'deepthink_plan') && Array.isArray(args.history)) {
+    return {
+      ...args,
+      history: args.history.map((h) => (typeof h === 'string' ? { role: 'user', content: h } : h)),
+    };
+  }
+  return args;
 }

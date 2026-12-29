@@ -1,30 +1,15 @@
 // thinking/trace.ts
-// call-audit trail for every LLM call deepthink-js makes.
-//
-// Each callChat() gets recorded as a TraceEvent with a sequential id,
-// a parent scope id, depth, phase, model, full prompt + response,
-// latency, tokens, status and the concurrency level at call time.
-//
-// The store is the single source of truth; the <thinking> XML blocks
-// are just formatters over it, so nothing in the pipeline ever
-// string-concatenates reasoning text by hand.
-//
-// Modes:
-//   off          — record nothing (zero overhead)
-//   flat         — one big <thinking>...</thinking> block with every
-//                  call's prompt+response inside (the default)
-//   hierarchical — nested <thinking depth="N"> blocks per scope
-//   calls        — one <thinking callId=".."> block per LLM call
-//
-// export { TraceStore, TraceEvent, TraceMode };
+// call-audit trail for every LLM call. each callChat() is a TraceEvent with a
+// sequential id, parent id, depth, phase, model, prompt/response, latency and
+// status. modes: off, flat (default), hierarchical, calls.
 
 export type TraceMode = 'off' | 'flat' | 'hierarchical' | 'calls';
 
 export type TraceStatus = 'ok' | 'error' | 'timeout' | 'aborted';
 
 export interface TraceEvent {
-  callId: number;               // sequential, assigned at begin()
-  parentCallId: number | null;  // scope that spawned this call
+  callId: number;               // sequential (positive), assigned at begin()
+  parentCallId: number | null;  // parent call id, or a negative scope id
   depth: number;                // nesting depth of the scope
   ts: number;                   // epoch ms at begin
   model: string;
@@ -40,15 +25,15 @@ export interface TraceEvent {
 }
 
 interface Scope {
-  id: number;      // parentCallId for events inside this scope
+  id: number;      // negative, so scope ids never collide with callIds
   phase: string;
   depth: number;
 }
 
 /**
- * TraceStore — append-only record of LLM calls. Scopes model the
- * pipeline hierarchy (generate -> think -> final), so parallel calls
- * inside one scope share a parent and keep deterministic ids.
+ * TraceStore: append-only record of LLM calls. Scopes model the pipeline
+ * hierarchy (generate -> think -> final), so parallel calls inside one scope
+ * share a parent and keep deterministic ids.
  */
 export class TraceStore {
   events: TraceEvent[] = [];
@@ -76,7 +61,9 @@ export class TraceStore {
   /** push a pipeline scope; returns a handle for pop() */
   pushScope(phase: string, depthOffset = 0): number {
     const depth = this.depth + 1 + depthOffset;
-    const id = this.nextScopeId++;
+    // negative ids keep scopes out of the callId space (call 1 previously
+    // self-parented to scope 1 and formatHierarchical rendered nothing)
+    const id = -this.nextScopeId++;
     this.scopes.push({ id, phase, depth });
     return id;
   }
@@ -158,30 +145,46 @@ export class TraceStore {
     return `<thinking>\n${parts.join('\n\n---\n\n')}\n</thinking>`;
   }
 
-  /** nested depth-labelled blocks per scope */
+  /** nested depth-labelled blocks; children are calls whose parentCallId is
+   *  another call's callId (scope ids are negative and never match) */
   formatHierarchical(): string {
     if (!this.events.length) return '';
-    // group events by parentCallId
-    const byParent = new Map<number | null, TraceEvent[]>();
+    const byCall = new Map<number, TraceEvent>();
+    for (const e of this.events) byCall.set(e.callId, e);
+    const kids = new Map<number, TraceEvent[]>();
+    const roots: TraceEvent[] = [];
     for (const e of this.events) {
-      const k = e.parentCallId;
-      if (!byParent.has(k)) byParent.set(k, []);
-      byParent.get(k)!.push(e);
+      const p = e.parentCallId;
+      if (p != null && p > 0 && p !== e.callId && byCall.has(p)) {
+        if (!kids.has(p)) kids.set(p, []);
+        kids.get(p)!.push(e);
+      } else {
+        roots.push(e);
+      }
     }
-    const render = (parent: number | null, depth: number): string => {
-      const kids = byParent.get(parent) || [];
-      if (!kids.length) return '';
-      const inner = kids.map((e) => {
-        const block =
-          `<thinking depth="${depth}">\n[call #${e.callId} | ${e.phase} | ${e.model} | ${e.latencyMs}ms]\n` +
-          `PROMPT:\n${e.prompt.slice(0, 2000)}` +
-          `\n\nRESPONSE:\n${e.response.slice(0, 2000)}` +
-          `\n${render(e.callId, depth + 1)}</thinking>`;
-        return block;
-      });
-      return inner.join('\n');
+    const seen = new Set<number>();
+    const render = (e: TraceEvent, depth: number): string => {
+      if (seen.has(e.callId)) return '';
+      seen.add(e.callId);
+      const inner = (kids.get(e.callId) || []).map((k) => render(k, depth + 1)).filter(Boolean);
+      const label = Number.isFinite(e.depth) && e.depth > 0 ? e.depth : depth;
+      return (
+        `<thinking depth="${label}">\n[call #${e.callId} | ${e.phase} | ${e.model} | ${e.latencyMs}ms]\n` +
+        `PROMPT:\n${e.prompt.slice(0, 2000)}` +
+        `\n\nRESPONSE:\n${e.response.slice(0, 2000)}` +
+        (inner.length ? '\n' + inner.join('\n') : '') +
+        `\n</thinking>`
+      );
     };
-    return render(null, 1);
+    const out = roots.map((e) => render(e, 1)).filter(Boolean);
+    // cyclic parent links leave events unreachable from roots; emit them anyway
+    for (const e of this.events) {
+      if (!seen.has(e.callId)) {
+        const block = render(e, 1);
+        if (block) out.push(block);
+      }
+    }
+    return out.join('\n');
   }
 
   /** one block per LLM call, tagged with its id */
@@ -189,7 +192,7 @@ export class TraceStore {
     if (!this.events.length) return '';
     return this.events
       .map((e) => {
-        const tag = e.parentCallId != null ? ` parent="#${e.parentCallId}"` : '';
+        const tag = e.parentCallId != null && e.parentCallId > 0 ? ` parent="#${e.parentCallId}"` : '';
         return (
           `<thinking callId="${e.callId}" phase="${e.phase}" depth="${e.depth}"${tag}>\n` +
           `[${e.model} | ${e.latencyMs}ms]\n` +

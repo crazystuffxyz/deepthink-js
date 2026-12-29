@@ -8,6 +8,8 @@ export {
   detectExternalImages,
   detectBrokenLinks,
   generateAutomationScript,
+  parseModelJSON,
+  safeJoin,
 } from './fileBlocks.js';
 export {
   compareResults,

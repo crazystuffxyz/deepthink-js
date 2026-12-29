@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import PQueue from 'p-queue';
+import { compareResults } from '../codeGenerator/run.js';
 import { TraceStore } from './trace.js';
 import { AdaptiveConcurrency } from './concurrency.js';
 declare const SAMPLING: {
@@ -71,6 +72,21 @@ type ChatResult = {
 type ProviderClient = {
     chat: (p: ChatParams) => Promise<ChatResult>;
 };
+/** per-call wire stats feeding the adaptive concurrency scaler */
+type BatchStats = {
+    calls: number;
+    errors: number;
+    rateLimited: number;
+    timeouts: number;
+    latencies: number[];
+};
+/** one checker persona: base personas respect the checks budget, `full` ones read the whole draft */
+type CheckerPersona = {
+    label: string;
+    system: string;
+    model?: string;
+    full?: boolean;
+};
 type DeepthinkOptions = {
     model?: string;
     type?: string;
@@ -113,6 +129,10 @@ type DeepthinkOptions = {
     enableCode?: boolean;
     samplingProfile?: keyof typeof SAMPLING;
     options?: Record<string, unknown>;
+    temperature?: number;
+    top_p?: number;
+    top_k?: number;
+    num_predict?: number;
     format?: string | object;
     think?: boolean | string;
     keep_alive?: string;
@@ -134,6 +154,7 @@ type DeepthinkOptions = {
     verbose?: boolean;
     provider?: string;
     _trace?: TraceStore;
+    _batchStats?: BatchStats;
     _phase?: string;
     _depth?: number;
     _parentCallId?: number | null;
@@ -158,6 +179,30 @@ declare class Async {
     private chain;
     run<T>(fn: () => Promise<T>): Promise<T>;
 }
+declare class Metacognitive {
+    windowSize: number;
+    similarityThreshold: number;
+    maxSameFeedback: number;
+    _rHist: string[];
+    _fHist: string[];
+    interventions: number;
+    _best: string | null;
+    _bestScore: number;
+    emit: (event: string, payload: LogEvent) => void;
+    constructor(opts?: {
+        windowSize?: number;
+        similarityThreshold?: number;
+        maxSameFeedback?: number;
+        emit?: (event: string, payload: LogEvent) => void;
+    });
+    _score(text: string, passed?: number): number;
+    updateBest(text: string, passed?: number): void;
+    _jaccard(a: string, b: string, n?: number): number;
+    trackResponse(text: string): boolean;
+    trackFeedback(failed: Check[]): boolean;
+    interrupt(current: string): string;
+    reset(): void;
+}
 export declare class Deepthink extends EventEmitter {
     model: string;
     auditModel: string;
@@ -175,12 +220,44 @@ export declare class Deepthink extends EventEmitter {
     _globalLogBridge: (e: LogEvent) => void;
     _lastTrace: TraceStore | null;
     _activeCalls: number;
-    _batch: {
-        calls: number;
-        errors: number;
-        rateLimited: number;
-        timeouts: number;
-        latencies: number[];
+    _batch: BatchStats;
+    static BrainMemory: typeof Brain;
+    static MetacognitiveMonitor: typeof Metacognitive;
+    static AsyncMutex: typeof Async;
+    static compareResults: typeof compareResults;
+    static PYTHON_BIN: string | null;
+    static SANDBOX_GT_SENTINEL: string;
+    static SAMPLING: {
+        creative: {
+            temperature: number;
+            top_p: number;
+            top_k: number;
+        };
+        reasoning: {
+            temperature: number;
+            top_p: number;
+            top_k: number;
+        };
+        json: {
+            temperature: number;
+            top_p: number;
+            top_k: number;
+        };
+        verify: {
+            temperature: number;
+            top_p: number;
+            top_k: number;
+        };
+        code: {
+            temperature: number;
+            top_p: number;
+            top_k: number;
+        };
+    };
+    static QWEN_DEFAULTS: {
+        temperature: number;
+        top_p: number;
+        top_k: number;
     };
     constructor(model?: string, apiKeys?: string[], clientOptions?: Record<string, unknown>, concurrency?: number, auditModel?: string | null, extra?: {
         adaptiveConcurrency?: boolean;
@@ -188,22 +265,32 @@ export declare class Deepthink extends EventEmitter {
         maxConcurrency?: number;
     });
     /**
-       * Cleans up global event listeners to prevent memory leaks.
-       * Call this when you are finished with a Deepthink instance in long-running applications.
-       */
+     * Cleans up global event listeners to prevent memory leaks.
+     * Call this when you are finished with a Deepthink instance in long-running applications.
+     */
     destroy(): void;
     _log(level: LogLevel, source: string, msg: string): void;
     _syncConcurrency(): void;
+    _newBatch(): BatchStats;
+    /** queue a task on the limiter; p-queue types add `void` for paused queues */
+    private _enqueue;
+    /** sibling modules type callChat with unknown[] messages; adapt once */
+    private _looseCallChat;
     /** accumulate per-call stats (attempts that hit the wire) */
-    _recordBatchCall(ok: boolean, rateLimited: boolean, timedOut: boolean, latencyMs: number): void;
-    /** when all in-flight work drains, hand the batch to the scaler so it
-     *  can double/hold/halve. */
+    _recordBatchCall(ok: boolean, rateLimited: boolean, timedOut: boolean, latencyMs: number, batch?: BatchStats): void;
+    /** hand one finished batch to the scaler so it can double/hold/halve. */
+    _flushBatch(b: BatchStats): void;
+    /** when all in-flight direct calls drain, hand the instance batch to the scaler.
+     *  generate() flows flush their own per-call batch instead (see generate). */
     _maybeFlushBatch(): void;
     getNextApiKey(): Promise<string | null>;
     _markKeyFailure(key: string | null): void;
     _markKeySuccess(key: string | null): void;
     buildClient(key: string | null): ProviderClient;
     normalizeMessages(input: unknown, opts?: DeepthinkOptions): ChatMessage[];
+    /** hyperparameter tuner: bounded and fed a short task summary, never the
+     *  whole prompt; falls back to null (profile defaults) if it won't emit JSON. */
+    private _chooseSampling;
     callChat(messages: ChatMessage[], stream?: boolean, onChunk?: ((chunk: string, meta: {
         kind: 'content' | 'thinking';
     }) => void) | null, opts?: DeepthinkOptions): Promise<ChatResult>;
@@ -212,10 +299,12 @@ export declare class Deepthink extends EventEmitter {
         task?: string;
         tasks?: string[];
     }>;
+    /** the persona roster for one check pass (shared by runChecks and the loop's counts) */
+    private _checkerRoster;
     runChecks(input: unknown, response: string, checksCount: number, opts?: DeepthinkOptions, groundTruth?: {
         value: unknown;
         sandboxValidated?: boolean;
-    } | null, sandboxPrefix?: ChatMessage[]): Promise<CheckResult[]>;
+    } | null, sandboxPrefix?: ChatMessage[], roster?: CheckerPersona[]): Promise<CheckResult[]>;
     consolidateBrainMemory(brain: Brain, opts?: DeepthinkOptions): Promise<void>;
     generate(input: unknown, opts?: DeepthinkOptions): Promise<unknown>;
     private _generateInner;

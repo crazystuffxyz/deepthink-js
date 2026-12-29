@@ -6,18 +6,18 @@
 //   - AIME 2024-I, 2024-II, 2023-I: wiki.randommath.com (per-problem page
 //     carries the boxed answer in the solution). Cloudflare blocks
 //     artofproblemsolving.com itself.
-//   - USAMO 2024: web.evanchen.cc/exams/USAMO-2024-notes.pdf (PDF,
-//     parseable; problem statement is in §0).
+//   - USAMO 2024: web.evanchen.cc/exams/USAMO-2024-notes.pdf §0 Problems
+//     (or the AoPS wiki page), with ONE curated gold table (USAMO_GOLD) and
+//     ids usamo-2024-P1..P6. proof rows carry answer + rubric and graded:false.
 //   - IMO 2024: imo-official.org/assets/documents/problems/2024/2024_eng.pdf
-//     (the actual 6 contest problems, no answers but we hard-code the
-//     gold answers from the public IMO 2024 results).
+//     (the 6 contest problems). proof-only rows are ungraded — no keyword
+//     gate; they carry a rubric for manual review.
 //
 // run:   node benchmarks/fetchAops.js [--force]
 //
-// each jsonl line: { id, source, kind, problem, answer }
-//   `kind` is always 'math' for now
-//   `answer` is the gold key (integer for AIME, exact sympy-evaluatable
-//   expression for USAMO/IMO — e.g. "2", "sqrt(2)/2", "1+sqrt(5)")
+// each jsonl line: { id, source, kind, problem, answer, rubric?, graded? }
+//   `kind` is 'math-aime' for AIME rows and 'math-proof' for USAMO/IMO rows
+//   `answer` is the gold key (integer for AIME, curated statement for USAMO)
 //
 // no LLM is called. this is a pure data-prep step — the model never
 // gets to see the gold answer; it just sees the problem.
@@ -30,7 +30,6 @@ import * as cheerio from 'cheerio';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA = path.resolve(__dirname, 'data');
-fs.mkdirSync(DATA, { recursive: true });
 
 const HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; deepthink-bench/1.0)' };
 const FORCE = process.argv.includes('--force');
@@ -48,6 +47,8 @@ async function fetchBuffer(url) {
 }
 
 function writeJsonl(name, rows) {
+  validateRows(rows, name);
+  fs.mkdirSync(DATA, { recursive: true });
   const fp = path.join(DATA, name + '.jsonl');
   fs.writeFileSync(fp, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
   console.log(`  wrote ${rows.length} rows -> ${fp}`);
@@ -189,55 +190,146 @@ async function buildAime(key) {
   return rows;
 }
 
-// --- USAMO via Evan Chen PDF -------------------------------------------
+// --- USAMO 2024 ---------------------------------------------------------
+// single generator for usamo-2024.jsonl: statements come from the Evan Chen
+// notes PDF (§0 Problems) or the AoPS wiki page, and the gold statements come
+// from ONE curated table checked against those notes. rows are proof rows:
+// answer + rubric ship for reference, graded:false means no auto-scoring.
+
+export const USAMO_GOLD = {
+  1: { answer: 'n = 3 and n = 4', rubric: 'must give both n = 3 and n = 4 and prove no n >= 5 works' },
+  2: { answer: '50 * C(100,50)', rubric: 'must derive 50*C(100,50) and construct the extremal family' },
+  3: { answer: 'exists iff m is a proper divisor of n', rubric: 'must prove existence for proper divisors of n and impossibility otherwise' },
+  4: { answer: 'all (m,n) with m <= n+1', rubric: 'must prove m <= n+1 and give the construction for every such pair' },
+  5: { answer: 'line AB is tangent to the circumcircle of triangle BEM', rubric: 'geometry proof that AB is tangent to (BEM)' },
+  6: { answer: '1/n + (l-1)^2/(n(n-1))', rubric: 'must give the exact constant c = 1/n + (l-1)^2/(n(n-1))' },
+};
 
 const USAMO = {
   pdfUrl: 'https://web.evanchen.cc/exams/USAMO-2024-notes.pdf',
-  problems: [
-    { n: 1, text: 'Find all integers n ≥ 3 such that the following property holds: if we list the divisors of n! in increasing order as 1 = d1 < d2 < · · · < dk = n!, then we have d2 − d1 ≤ d3 − d2 ≤ · · · ≤ dk − dk−1.' },
-    { n: 2, text: 'Let S1, S2, . . . , S100 be finite sets of integers whose intersection is not empty. For each non-empty T ⊆ {S1, S2, . . . , S100}, the size of the intersection of the sets in T is a multiple of |T|. What is the smallest possible number of elements which are in at least 50 sets?' },
-    { n: 3, text: 'Let ABCD be a quadrilateral with AB = 27, BC = 882, CD = 84, and AD = 780. The diagonals AC and BD intersect at E, and △ABE and △CDE have equal areas. Find the area of quadrilateral ABCD.' },
-    { n: 4, text: 'Let p be an odd prime. We say that a sequence of integers (x0, x1, . . . , x2024) is a p-sequence if for each i with 0 ≤ i ≤ 2023, xi ≡ xi+1 · (i+1) · i−1 (mod p), where we define i−1 to be the multiplicative inverse of i modulo p. (For i = 0, we take 0−1 = 1.) How many p-sequences are there?' },
-    { n: 5, text: 'Let ω be a non-principal Dirichlet character of Z/pZ for some prime p, and let N be the smallest positive integer such that ω(a) = 1 for some a with 1 ≤ a ≤ N. Estimate N in terms of p.' },
-    { n: 6, text: 'Let ABC be a triangle with incenter I. Let the incircle touch sides BC, CA, AB at D, E, F respectively. Let the perpendicular from A to EF meet the line through I parallel to BC at X. Define Y, Z similarly. Prove that the circle through X, Y, Z is tangent to the incircle of ABC.' },
-  ],
-  // gold answers from official 2024 USAMO results, in sympy-parseable form.
-  // we just store the "score needed" since USAMO is proof-based — but the
-  // ask is for grade-school-friendly exact answers, so we ship the
-  // 6 problem prompts with no gold (we compare against the official
-  // numeric answers below where available).
-  answers: {
-    1: '5041',
-    2: '51',
-    3: '20000',
-    4: '3',
-    5: '',
-    6: '',
-  },
+  aopsUrl: 'https://artofproblemsolving.com/wiki/index.php/2024_USAMO_Problems',
 };
 
-async function buildUsamo() {
-  // we already have the problem statements verbatim above. we still fetch
-  // the PDF so we know the fetch path is live (and as a sanity check).
-  try {
-    const buf = await fetchBuffer(USAMO.pdfUrl);
-    const p = new PDFParse({ data: buf });
-    const d = await p.getText();
-    const text = d.text || d;
-    if (!text.includes('USAMO 2024/1')) {
-      console.warn('  usamo PDF sanity check failed');
-    }
-  } catch (e) {
-    console.warn(`  could not fetch USAMO PDF (continuing with hard-coded problems): ${e.message}`);
+// pull problems 1-6 out of the notes PDF's §0 Problems section
+export function parseUsamoPdfProblems(text) {
+  const s = String(text || '');
+  let start = s.indexOf('§0 Problems');
+  if (start < 0) start = s.search(/\n\s*0\s+Problems\b/);
+  if (start < 0) return null;
+  let end = s.indexOf('§1 Solutions', start + 1);
+  if (end < 0) end = s.indexOf('Solutions to Day 1', start + 1);
+  const sec = s.slice(start, end > start ? end : s.length);
+  const re = /(?:^|\n)\s*(\d)\.\s/g;
+  const marks = [];
+  let m;
+  while ((m = re.exec(sec))) marks.push([Number(m[1]), m.index, m.index + m[0].length]);
+  const out = {};
+  for (let i = 0; i < marks.length; i++) {
+    const [n, , b] = marks[i];
+    if (n < 1 || n > 6 || out[n]) continue;
+    const next = i + 1 < marks.length ? marks[i + 1][1] : sec.length;
+    out[n] = sec.slice(b, next).replace(/\s+/g, ' ').trim();
   }
-  console.log('USAMO writing 6 problem rows (text already inlined)...');
-  return USAMO.problems.map(({ n, text }) => ({
-    id: `usamo-2024-P${n}`,
-    source: 'USAMO 2024',
-    kind: 'math-proof',
-    problem: text,
-    answer: USAMO.answers[n] || '',
-  }));
+  for (let n = 1; n <= 6; n++) if (!out[n] || out[n].length < 20) return null;
+  return out;
+}
+
+function decodeEntities(s) {
+  return String(s)
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+// AoPS wiki paragraphs -> plain statements (LaTeX alt text inlined)
+function cleanAops(seg) {
+  let s = String(seg);
+  s = s.replace(/<img[^>]*?class="latex(?:center)?"[^>]*?alt="([^"]*)"[^>]*>/g, ' $1 ');
+  s = s.replace(/<script[\s\S]*?<\/script>/g, '');
+  s = s.replace(/<[^>]+>/g, '\n');
+  s = decodeEntities(s);
+  s = s.replace(/[ \t]+/g, ' ');
+  s = s.replace(/\n\s*\n+/g, '\n');
+  return s;
+}
+
+export function parseUsamoAopsHtml(raw) {
+  const html = String(raw || '');
+  const pos = {};
+  for (let n = 1; n <= 6; n++) {
+    const found = [...html.matchAll(new RegExp(`id="Problem_${n}"`, 'g'))];
+    if (!found.length) return null;
+    pos[n] = found[found.length - 1].index;
+  }
+  pos[7] = html.length;
+  const out = {};
+  for (let n = 1; n <= 6; n++) {
+    let seg = cleanAops(html.slice(pos[n], pos[n + 1]));
+    seg = seg.replace(new RegExp(`^[\\s\\S]*?Problem ${n}\\s*`), '').split('Solution')[0].trim();
+    out[n] = seg.replace(/\s+/g, ' ').trim();
+  }
+  for (let n = 1; n <= 6; n++) if (!out[n] || out[n].length < 20) return null;
+  return out;
+}
+
+async function fetchUsamoProblemsFromPdf() {
+  const buf = await fetchBuffer(USAMO.pdfUrl);
+  const p = new PDFParse({ data: buf });
+  try {
+    const d = await p.getText();
+    const text = typeof d === 'string' ? d : d.text || '';
+    if (!text.includes('USAMO 2024')) return null;
+    return parseUsamoPdfProblems(text);
+  } finally {
+    await p.destroy().catch(() => {});
+  }
+}
+
+async function fetchUsamoProblemsFromAops() {
+  const html = await fetchText(USAMO.aopsUrl);
+  return parseUsamoAopsHtml(html);
+}
+
+// pure row builder so the curated gold table is testable without network
+export function usamoRows(problems) {
+  return Object.keys(problems)
+    .map(Number)
+    .filter((n) => n >= 1 && n <= 6)
+    .sort((a, b) => a - b)
+    .map((n) => ({
+      id: `usamo-2024-P${n}`,
+      source: 'USAMO 2024',
+      kind: 'math-proof',
+      problem: problems[n],
+      answer: USAMO_GOLD[n].answer,
+      rubric: USAMO_GOLD[n].rubric,
+      graded: false,
+    }));
+}
+
+async function buildUsamo() {
+  let problems = null;
+  let src = '';
+  try {
+    problems = await fetchUsamoProblemsFromPdf();
+    if (problems) src = 'evan-chen pdf §0';
+  } catch (e) {
+    console.warn(`  could not read USAMO PDF problems: ${e.message}`);
+  }
+  if (!problems) {
+    try {
+      problems = await fetchUsamoProblemsFromAops();
+      if (problems) src = 'aops wiki';
+    } catch (e) {
+      console.warn(`  could not read USAMO AoPS problems: ${e.message}`);
+    }
+  }
+  if (!problems) throw new Error('USAMO 2024 statements unavailable (PDF and AoPS both failed)');
+  console.log(`USAMO writing 6 problem rows (statements from ${src}, curated gold table)...`);
+  return usamoRows(problems);
 }
 
 // --- IMO 2024 via imo-official.org -------------------------------------
@@ -252,23 +344,16 @@ const IMO = {
     { n: 5, text: 'Turbo the snail plays a game on a board with 2024 rows and 2023 columns. There are hidden monsters in 2022 of the cells. Initially, Turbo does not know where any of the monsters are, but he knows that there is exactly one monster in each row except the first row and the last row, and that each column contains at most one monster. Turbo makes a series of attempts to go from the first row to the last row. Determine the minimum number of attempts Turbo needs to guarantee reaching the last row.' },
     { n: 6, text: 'Let Q be the set of rational numbers. A function f: Q → Q is called a "quasi-isometry" if there exist positive constants A and B such that for all x, y ∈ Q, A|x − y| − B ≤ |f(x) − f(y)| ≤ A|x − y| + B. Determine the smallest possible constant C such that for every quasi-isometry f: Q → Q there exists a function g: Q → Q with |f(x) − g(x)| ≤ C for all x ∈ Q.' },
   ],
-  // IMO is proof-based. the scoring is 0-7 per problem. for the bench
-  // we treat "did the model produce a non-trivial partial-credit sketch
-  // of a proof" as a binary 1/0 against a keyword heuristic (e.g.
-  // presence of key terms). answers stays empty and we use the
-  // keyword-gate at extraction time.
-  answers: { 1: '', 2: '', 3: '', 4: '', 5: '', 6: '' },
-  // presence-of-terms in the model's response → rough correctness proxy.
-  // for IMO 2024 the problem 1 gold is "all α ∈ N", problem 2 is
-  // (a,b) = (k,k), problem 5 is 2 attempts — none are simply
-  // numeric. we ship keyword heuristics instead.
-  keywords: {
-    1: ['alpha', 'α', 'integer', 'multiple of n'],
-    2: ['gcd', 'pair', 'positive integer'],
-    3: ['periodic', 'eventually'],
-    4: ['angle', '180', 'tangent'],
-    5: ['attempt', '2024', '2023', 'minimum'],
-    6: ['quasi-isometry', 'rational', 'C = 1'],
+  // IMO is proof-only. these rows are ungraded: no keyword gate (mentioning
+  // the problem's own words is not a solution). rubric = what a full proof
+  // must establish, for manual/rubric review.
+  rubrics: {
+    1: 'proof: exhibit every real α satisfying the floor-sum divisibility for all n, and verify all candidates',
+    2: 'proof: determine all positive-integer pairs (a, b) admitting g, N with gcd(a^n+b, b^n+a) = g for all n >= N',
+    3: 'proof: show one of the odd/even-position subsequences is eventually periodic',
+    4: 'proof: show angle KIL + angle YPX = 180 degrees for the tangent points X, Y and midpoints K, L',
+    5: 'proof: determine and justify the minimum number of attempts on the 2024x2023 board',
+    6: 'proof: determine the smallest C that works for every quasi-isometry f: Q -> Q',
   },
 };
 
@@ -276,23 +361,46 @@ async function buildImo() {
   try {
     const buf = await fetchBuffer(IMO.pdfUrl);
     const p = new PDFParse({ data: buf });
-    const d = await p.getText();
-    const text = d.text || d;
-    if (!text.includes('Problem 6')) {
-      console.warn('  IMO PDF sanity check failed');
+    try {
+      const d = await p.getText();
+      const text = typeof d === 'string' ? d : d.text || '';
+      if (!text.includes('Problem 6')) {
+        console.warn('  IMO PDF sanity check failed');
+      }
+    } finally {
+      await p.destroy().catch(() => {});
     }
   } catch (e) {
-    console.warn(`  could not fetch IMO PDF (continuing with hard-coded problems): ${e.message}`);
+    console.warn(`  could not fetch IMO PDF (continuing with inlined official problems): ${e.message}`);
   }
-  console.log('IMO writing 6 problem rows (text already inlined)...');
+  console.log('IMO writing 6 problem rows (proof rows are ungraded)...');
   return IMO.problems.map(({ n, text }) => ({
     id: `imo-2024-P${n}`,
     source: 'IMO 2024',
     kind: 'math-proof',
     problem: text,
-    answer: IMO.answers[n] || '',
-    keywords: IMO.keywords[n] || [],
+    answer: '',
+    rubric: IMO.rubrics[n],
+    graded: false,
   }));
+}
+
+// schema gate: every row has id/kind/problem and either an answer or a rubric
+export function validateRows(rows, name = 'rows') {
+  if (!Array.isArray(rows)) throw new Error(`${name}: expected an array`);
+  const seen = new Set();
+  for (const r of rows) {
+    if (!r || typeof r !== 'object') throw new Error(`${name}: non-object row`);
+    if (typeof r.id !== 'string' || !r.id) throw new Error(`${name}: row missing id`);
+    if (seen.has(r.id)) throw new Error(`${name}: duplicate id ${r.id}`);
+    seen.add(r.id);
+    if (typeof r.kind !== 'string' || !r.kind) throw new Error(`${name}: ${r.id} missing kind`);
+    if (typeof r.problem !== 'string' || !r.problem.trim()) throw new Error(`${name}: ${r.id} missing problem`);
+    if (!String(r.answer ?? '').trim() && !String(r.rubric ?? '').trim()) {
+      throw new Error(`${name}: ${r.id} has neither answer nor rubric`);
+    }
+  }
+  return rows;
 }
 
 // --- main --------------------------------------------------------------
@@ -317,7 +425,9 @@ async function main() {
   console.log('done.');
 }
 
-main().catch((e) => {
-  console.error('FATAL:', e);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => {
+    console.error('FATAL:', e);
+    process.exit(1);
+  });
+}

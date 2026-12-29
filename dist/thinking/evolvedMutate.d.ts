@@ -22,7 +22,7 @@ type Ctx = {
 type Op = {
     name: string;
     description: string;
-    apply: (parent: Candidate, ctx: Ctx) => Promise<Candidate[]>;
+    apply: (this: Op, parent: Candidate, ctx: Ctx) => Promise<Candidate[]>;
 };
 type ChatMessage = {
     role: string;

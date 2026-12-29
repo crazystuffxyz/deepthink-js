@@ -27,12 +27,121 @@ function esc(s) {
   );
 }
 
+// allowlist sanitizer for model-produced html section bodies
+const ALLOWED_HTML_TAGS = new Set([
+  'p',
+  'br',
+  'hr',
+  'strong',
+  'b',
+  'em',
+  'i',
+  'u',
+  's',
+  'code',
+  'pre',
+  'blockquote',
+  'ul',
+  'ol',
+  'li',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'caption',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'a',
+  'span',
+  'div',
+  'section',
+  'figure',
+  'figcaption',
+  'small',
+  'sub',
+  'sup',
+  'mark',
+  'dl',
+  'dt',
+  'dd',
+]);
+const ALLOWED_HTML_ATTRS = {
+  a: new Set(['href', 'title']),
+  th: new Set(['colspan', 'rowspan', 'scope']),
+  td: new Set(['colspan', 'rowspan']),
+  ol: new Set(['start']),
+};
+const HTML_BODY_RX =
+  /<\/?(?:p|div|section|article|ul|ol|li|table|thead|tbody|tr|th|td|h[1-6]|strong|em|b|i|code|pre|br|hr|a|span|blockquote|figure|figcaption)\b[^>]*>/i;
+
+function sanitizeHtml(html) {
+  let s = String(html);
+  // drop dangerous elements whole, then any stray open/close tags
+  s = s.replace(
+    /<(script|style|iframe|object|embed|noscript|template|svg|math|form|textarea|select)\b[\s\S]*?<\/\1\s*>/gi,
+    '',
+  );
+  s = s.replace(/<\/?(script|style|iframe|object|embed|noscript|template|svg|math|form|textarea|select)\b[^>]*>/gi, '');
+  s = s.replace(/<!--[\s\S]*?-->/g, '');
+  return s.replace(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^<>]*?)?)(\/?)>/g, (m, close, tagRaw, attrsRaw) => {
+    const tag = tagRaw.toLowerCase();
+    if (!ALLOWED_HTML_TAGS.has(tag)) return '';
+    if (close) return `</${tag}>`;
+    let attrs = '';
+    const allowed = ALLOWED_HTML_ATTRS[tag];
+    if (allowed) {
+      const rx = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let am;
+      while ((am = rx.exec(attrsRaw || ''))) {
+        const name = am[1].toLowerCase();
+        if (!allowed.has(name)) continue;
+        let val = am[2] ?? am[3] ?? am[4] ?? '';
+        if (name === 'href') {
+          const v = String(val).trim();
+          if (/^\s*(javascript|data|vbscript|file):/i.test(v)) continue;
+          if (!/^(https?:|mailto:|#|\/)/i.test(v)) continue;
+          val = v;
+        }
+        if ((name === 'colspan' || name === 'rowspan' || name === 'start') && !/^\d{1,4}$/.test(String(val).trim())) {
+          continue;
+        }
+        attrs += ` ${name}="${esc(val)}"`;
+      }
+    }
+    if (tag === 'br' || tag === 'hr') return `<${tag}>`;
+    return `<${tag}${attrs}>`;
+  });
+}
+
 // pick a default out dir + filename w/ ext, ensure it exists
 function resolveOut({ outDir, filename, ext }) {
-  const dir = outDir || REPORTS_DIR;
-  let name = filename || `report-${Date.now()}.${ext}`;
+  const dir = path.resolve(outDir || REPORTS_DIR);
+  let name;
+  if (filename == null || filename === '') {
+    name = `report-${Date.now()}.${ext}`;
+  } else {
+    const raw = String(filename);
+    const base = path.basename(raw);
+    // any path segment in the filename is a traversal attempt, not a name
+    if (base !== raw || base === '.' || base === '..' || base.includes('\0')) {
+      throw new Error(`skill: filename must be a plain file name: ${raw}`);
+    }
+    name = base;
+  }
   if (!name.toLowerCase().endsWith(`.${ext}`)) name += `.${ext}`;
-  return { dir, path: path.join(dir, name), filename: name };
+  const full = path.resolve(dir, name);
+  const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep;
+  if (!full.startsWith(prefix)) {
+    throw new Error('skill: output path escapes outDir');
+  }
+  return { dir, path: full, filename: name };
 }
 
 // excel-style column letter helpers (also used by chart embed anchors)
@@ -54,22 +163,33 @@ function colLetterToNum(letters) {
   return n;
 }
 
-// safe row filter for csv — no eval/Function.
-// supports: r.key, r["key"], numbers, strings, true/false/null,
-// comparisons, && || !, unary +/-, arithmetic, parens.
-// anything weirder keeps the row (fail-open like the old try/catch).
+// safe row filter for csv, no eval/Function. parses once to an AST, then
+// evaluates per row with real &&/|| short-circuiting.
+// supports: r.key, r["key"], r.a.b (incl .length), numbers, strings,
+// true/false/null, comparisons, && || !, unary +/-, arithmetic, parens.
+// unsupported syntax lands on the returned fn's .error (caller returns ok:false)
+// instead of silently keeping every row.
+const UNSAFE_FILTER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function compileRowFilter(expr) {
-  if (expr == null || expr === '') return () => true;
-  if (typeof expr !== 'string') return () => true;
+  const keepAll = () => true;
+  if (expr == null || expr === '') return keepAll;
+  if (typeof expr !== 'string') return keepAll;
   const src = expr.trim();
-  if (!src) return () => true;
+  if (!src) return keepAll;
+
+  const reject = (msg) => {
+    const fn = () => false;
+    fn.error = msg;
+    return fn;
+  };
   // hard reject known escape hatches
   if (/\b(require|process|globalThis|global|Function|eval|import|export|constructor|__proto__|prototype)\b/.test(src)) {
-    return () => true;
+    return reject('unsupported filter identifier');
   }
   // only allow a small alphabet of tokens
   if (!/^[a-zA-Z0-9_\s.\[\]'"+\-*/%<>=!&|()?:.,]+$/.test(src)) {
-    return () => true;
+    return reject('unsupported characters in filter');
   }
 
   let i = 0;
@@ -82,12 +202,12 @@ function compileRowFilter(expr) {
     throw new Error(msg || 'bad filter');
   };
 
-  function parsePrimary(row) {
+  function parsePrimary() {
     skip();
     const c = peek();
     if (c === '(') {
       eat();
-      const v = parseOr(row);
+      const v = parseOr();
       skip();
       if (peek() !== ')') fail('unclosed (');
       eat();
@@ -106,7 +226,7 @@ function compileRowFilter(expr) {
       }
       if (peek() !== q) fail('unclosed string');
       eat();
-      return s;
+      return { t: 'lit', v: s };
     }
     // number
     if (c === '.' || (c >= '0' && c <= '9')) {
@@ -114,89 +234,91 @@ function compileRowFilter(expr) {
       while (i < src.length && /[0-9.]/.test(peek())) n += eat();
       const num = Number(n);
       if (Number.isNaN(num)) fail('bad number');
-      return num;
+      return { t: 'lit', v: num };
     }
-    // ident / keyword / r.field
+    // ident / keyword / r
     if (/[a-zA-Z_]/.test(c || '')) {
       let id = '';
       while (i < src.length && /[a-zA-Z0-9_]/.test(peek())) id += eat();
-      if (id === 'true') return true;
-      if (id === 'false') return false;
-      if (id === 'null') return null;
-      if (id === 'r') {
-        skip();
-        if (peek() === '.') {
-          eat();
-          skip();
-          let key = '';
-          if (!/[a-zA-Z_]/.test(peek() || '')) fail('expected field after r.');
-          while (i < src.length && /[a-zA-Z0-9_]/.test(peek())) key += eat();
-          return row != null ? row[key] : undefined;
-        }
-        if (peek() === '[') {
-          eat();
-          skip();
-          const key = parsePrimary(row);
-          skip();
-          if (peek() !== ']') fail('unclosed [');
-          eat();
-          return row != null ? row[key] : undefined;
-        }
-        return row;
-      }
+      if (id === 'true') return { t: 'lit', v: true };
+      if (id === 'false') return { t: 'lit', v: false };
+      if (id === 'null') return { t: 'lit', v: null };
+      if (id === 'r') return { t: 'ref', keys: [] };
       fail('unknown ident: ' + id);
     }
     fail('unexpected: ' + c);
   }
 
-  function parseUnary(row) {
+  // property chain: r.key, r["key"], r.data.length, ...
+  function parsePostfix() {
+    const node = parsePrimary();
+    for (;;) {
+      skip();
+      if (peek() === '.') {
+        eat();
+        skip();
+        if (node.t !== 'ref') fail('property access on non-row value');
+        let key = '';
+        if (!/[a-zA-Z_]/.test(peek() || '')) fail('expected field name');
+        while (i < src.length && /[a-zA-Z0-9_]/.test(peek())) key += eat();
+        node.keys.push(key);
+      } else if (peek() === '[') {
+        eat();
+        skip();
+        if (node.t !== 'ref') fail('index access on non-row value');
+        const k = parseOr();
+        skip();
+        if (peek() !== ']') fail('unclosed [');
+        eat();
+        node.keys.push({ expr: k });
+      } else break;
+    }
+    return node;
+  }
+
+  function parseUnary() {
     skip();
     if (peek() === '!') {
       eat();
-      return !parseUnary(row);
+      return { t: 'un', op: '!', a: parseUnary() };
     }
     if (peek() === '-') {
       eat();
-      return -Number(parseUnary(row));
+      return { t: 'un', op: '-', a: parseUnary() };
     }
     if (peek() === '+') {
       eat();
-      return +Number(parseUnary(row));
+      return { t: 'un', op: '+', a: parseUnary() };
     }
-    return parsePrimary(row);
+    return parsePostfix();
   }
 
-  function parseMul(row) {
-    let left = parseUnary(row);
+  function parseMul() {
+    let left = parseUnary();
     for (;;) {
       skip();
       const op = peek();
       if (op !== '*' && op !== '/' && op !== '%') break;
       eat();
-      const right = parseUnary(row);
-      if (op === '*') left = left * right;
-      else if (op === '/') left = left / right;
-      else left = left % right;
+      left = { t: 'bin', op, l: left, r: parseUnary() };
     }
     return left;
   }
 
-  function parseAdd(row) {
-    let left = parseMul(row);
+  function parseAdd() {
+    let left = parseMul();
     for (;;) {
       skip();
       const op = peek();
       if (op !== '+' && op !== '-') break;
       eat();
-      const right = parseMul(row);
-      if (op === '+') left = left + right;
-      else left = left - right;
+      left = { t: 'bin', op, l: left, r: parseMul() };
     }
     return left;
   }
 
-  function parseCmp(row) {
-    const left = parseAdd(row);
+  function parseCmp() {
+    const left = parseAdd();
     skip();
     // multi-char ops first
     const rest = src.slice(i);
@@ -204,55 +326,98 @@ function compileRowFilter(expr) {
     for (const op of ops) {
       if (rest.startsWith(op)) {
         i += op.length;
-        const right = parseAdd(row);
-        if (op === '===') return left === right;
-        if (op === '!==') return left !== right;
-        if (op === '==') return left == right; // eslint-disable-line eqeqeq
-        if (op === '!=') return left != right; // eslint-disable-line eqeqeq
-        if (op === '<=') return left <= right;
-        if (op === '>=') return left >= right;
-        if (op === '<') return left < right;
-        if (op === '>') return left > right;
+        return { t: 'bin', op, l: left, r: parseAdd() };
       }
     }
     return left;
   }
 
-  function parseAnd(row) {
-    let left = parseCmp(row);
+  function parseAnd() {
+    let left = parseCmp();
     for (;;) {
       skip();
       if (src.slice(i, i + 2) !== '&&') break;
       i += 2;
-      // short-circuit
-      const right = parseCmp(row);
-      left = left && right;
+      left = { t: 'and', l: left, r: parseCmp() };
     }
     return left;
   }
 
-  function parseOr(row) {
-    let left = parseAnd(row);
+  function parseOr() {
+    let left = parseAnd();
     for (;;) {
       skip();
       if (src.slice(i, i + 2) !== '||') break;
       i += 2;
-      const right = parseAnd(row);
-      left = left || right;
+      left = { t: 'or', l: left, r: parseAnd() };
     }
     return left;
   }
 
-  // compile once — parse tree is re-run per row via the same source cursor reset
+  let root;
+  try {
+    root = parseOr();
+    skip();
+    if (i < src.length) return reject(`unexpected token at ${i}: ${src.slice(i, i + 16)}`);
+  } catch (e) {
+    return reject(e.message || 'bad filter');
+  }
+
+  function evalNode(n, row) {
+    if (!n) return undefined;
+    if (n.t === 'lit') return n.v;
+    if (n.t === 'ref') {
+      let v = row;
+      for (const k of n.keys) {
+        if (v == null) return undefined;
+        const key = typeof k === 'string' ? k : evalNode(k.expr, row);
+        if (key == null) return undefined;
+        if (UNSAFE_FILTER_KEYS.has(String(key))) return undefined;
+        v = v[key];
+      }
+      return v;
+    }
+    if (n.t === 'un') {
+      const v = evalNode(n.a, row);
+      if (n.op === '!') return !v;
+      if (n.op === '-') return -Number(v);
+      return +Number(v);
+    }
+    if (n.t === 'and') {
+      // short-circuit: rhs only evaluates when lhs is truthy
+      const l = evalNode(n.l, row);
+      return l ? evalNode(n.r, row) : l;
+    }
+    if (n.t === 'or') {
+      const l = evalNode(n.l, row);
+      return l ? l : evalNode(n.r, row);
+    }
+    if (n.t === 'bin') {
+      const l = evalNode(n.l, row);
+      const r = evalNode(n.r, row);
+      if (n.op === '*') return l * r;
+      if (n.op === '/') return l / r;
+      if (n.op === '%') return l % r;
+      if (n.op === '+') return l + r;
+      if (n.op === '-') return l - r;
+      if (n.op === '===') return l === r;
+      if (n.op === '!==') return l !== r;
+      if (n.op === '==') return l == r; // eslint-disable-line eqeqeq
+      if (n.op === '!=') return l != r; // eslint-disable-line eqeqeq
+      if (n.op === '<=') return l <= r;
+      if (n.op === '>=') return l >= r;
+      if (n.op === '<') return l < r;
+      if (n.op === '>') return l > r;
+      return undefined;
+    }
+    return undefined;
+  }
+
   return (row) => {
     try {
-      i = 0;
-      const v = parseOr(row);
-      skip();
-      if (i < src.length) return true; // trailing junk -> keep row
-      return !!v;
+      return !!evalNode(root, row);
     } catch {
-      return true;
+      return false;
     }
   };
 }
@@ -549,7 +714,12 @@ class Skill {
   async resolveSpec(ctx, input, hint) {
     if (input.specFromGoal && input.goal && ctx?.engine) {
       const derived = await this.deriveSpec(ctx, { goal: input.goal, format: 'JSON', hint });
-      return { ...input, ...derived };
+      const extra = derived && typeof derived === 'object' && !Array.isArray(derived) ? { ...derived } : {};
+      // the model never picks where files land
+      delete extra.outDir;
+      delete extra.outFile;
+      if (input.filename != null) delete extra.filename;
+      return { ...input, ...extra };
     }
     return input;
   }
@@ -705,6 +875,7 @@ Return ONLY the JSON object. No prose, no fences.`;
     if (spec.filter) {
       // safe expression filter — no Function/eval
       const fn = compileRowFilter(spec.filter);
+      if (fn.error) return { ok: false, error: `csv skill: invalid filter: ${fn.error}` };
       rows = rows.filter((r) => fn(r));
     }
 
@@ -925,9 +1096,18 @@ The data should be realistic, varied, and look like real data — not placeholde
     }
 
     if (input.outFile) {
-      const outDir = input.outDir || REPORTS_DIR;
+      const outDir = path.resolve(input.outDir || REPORTS_DIR);
+      const rawName = String(input.outFile);
+      const base = path.basename(rawName);
+      if (base !== rawName || base === '.' || base === '..' || base.includes('\0')) {
+        return { ok: false, error: `json-spec: "outFile" must be a plain file name: ${rawName}` };
+      }
+      const fp = path.resolve(outDir, base);
+      const prefix = outDir.endsWith(path.sep) ? outDir : outDir + path.sep;
+      if (!fp.startsWith(prefix)) {
+        return { ok: false, error: 'json-spec: outFile escapes outDir' };
+      }
       await this.ensureOut(outDir);
-      const fp = path.join(outDir, input.outFile);
       await fsp.writeFile(fp, JSON.stringify(items, null, 2), 'utf8');
       return { ok: true, count: items.length, path: fp, items };
     }
@@ -1054,7 +1234,10 @@ function themeCss(theme) {
 function renderHtml({ title, subtitle, author, theme, sections }) {
   const sectionHtml = sections
     .map((s) => {
-      const body = mdToHtml(s.body || '');
+      const raw = s.body || '';
+      // SPEC_HINT_HTML asks for html bodies; markdown still works
+      const isHtml = s.bodyFormat === 'html' || s.format === 'html' || HTML_BODY_RX.test(raw);
+      const body = isHtml ? sanitizeHtml(raw) : mdToHtml(raw);
       let chart = '';
       if (s.chart && Array.isArray(s.chart.series) && s.chart.series.length) {
         chart = `<div class="chart-wrap">${chartSvgBuild(s.chart, { width: 720, height: 360 })}</div>`;
@@ -1148,11 +1331,13 @@ function mdToHtml(md) {
       continue;
     }
     const para = [];
-    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|\s*[-*]\s|\s*\d+\.\s|\|.*\|)/.test(lines[i])) {
+    // orphan pipe lines (table syntax without a separator row) land here as text
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|\s*[-*]\s|\s*\d+\.\s)/.test(lines[i])) {
       para.push(lines[i]);
       i++;
     }
     if (para.length) out.push(`<p>${inline(para.join(' '))}</p>`);
+    else i++; // every branch must consume a line or a bad input spins forever
   }
   return out.join('\n');
 }
@@ -1357,8 +1542,10 @@ class ExcelSkill extends Skill {
       dataStartRow = 2;
     }
 
-    const cols = (spec.columns || []).map((c) => ({ key: c.key, width: c.width || 16 }));
-    ws.columns = cols;
+    // keep every column field (header/format/style/formula/total); the loops
+    // below read them; exceljs only gets key+width so it won't pre-write headers
+    const cols = (spec.columns || []).map((c) => ({ ...c, key: c.key, width: c.width || 16 }));
+    ws.columns = cols.map((c) => ({ key: c.key, width: c.width }));
 
     const headerRow = ws.getRow(dataStartRow);
     cols.forEach((c, j) => {

@@ -1,105 +1,106 @@
-// thinking/__tests__/proofWorkflow.test.ts
-// unit tests for proof-detection workflow enhancements
+// tests/proofWorkflow.test.ts
+// proof-detection workflow checks against the SHIPPED Deepthink pipeline.
+// runs as a plain node test (node strips the types; node >= 22.18 default):
+//   node tests/proofWorkflow.test.ts
+// all model calls go through a stubbed callChat — no network, no ollama.
 
-import { describe, it, expect } from 'vitest';
+import Deepthink from '../dist/index.js';
 
-// Import the helper functions from deepthink.ts
-// Note: these are module-private, so we test via the compiled output
-// For now, we test the regex patterns directly
+type Msg = { role: string; content: string };
+type Call = { messages: Msg[]; opts: Record<string, unknown> };
 
-describe('isProofProblem detection', () => {
-  const proofPatterns = [
-    'Prove that for all integers n ≥ 3, ...',
-    'Show that the sequence is monotonic',
-    'Find all functions f: ℝ → ℝ such that ...',
-    'Determine all integers n such that ...',
-    'For every positive integer n, prove ...',
-    'Must be divisible by 3 for all n',
-  ];
+function makeStub(reply = '42') {
+  const calls: Call[] = [];
+  const dt = new Deepthink('stub-model', [], { provider: 'ollama' });
+  (dt as unknown as { callChat: (...a: unknown[]) => Promise<{ content: string }> }).callChat = async (
+    messages: Msg[],
+    _stream: boolean,
+    _onChunk: unknown,
+    opts: Record<string, unknown>
+  ) => {
+    calls.push({ messages, opts });
+    return { content: reply, promptTokens: 1, responseTokens: 1 };
+  };
+  return { dt, calls };
+}
 
-  const nonProofPatterns = [
-    'Compute 2^100',
-    'What is the value of x?',
-    'Calculate the sum of 1 to 100',
-    'Evaluate the integral ∫₀¹ x² dx',
-    'Find the value of n that satisfies ...',
-  ];
-
-  function isProofProblem(inputText: string): boolean {
-    return (
-      /prove that|show that|determine all|find all|for every|for all|must be/i.test(inputText) &&
-      !/compute|evaluate|calculate|what is|find the value/i.test(inputText)
-    );
+let pass = 0;
+let fail = 0;
+function check(label: string, cond: boolean): void {
+  if (cond) {
+    pass++;
+    console.log(`  ok  ${label}`);
+  } else {
+    fail++;
+    console.log(`  FAIL ${label}`);
   }
+}
 
-  it('detects proof problems correctly', () => {
-    for (const p of proofPatterns) {
-      expect(isProofProblem(p)).toBe(true);
-    }
-  });
+const allText = (calls: Call[]): string =>
+  calls.map((c) => c.messages.map((m) => m.content).join('\n')).join('\n');
 
-  it('rejects non-proof problems', () => {
-    for (const p of nonProofPatterns) {
-      expect(isProofProblem(p)).toBe(false);
-    }
-  });
+const proofInputs = [
+  'Prove that for all integers n ≥ 3, the sum of the first n cubes is a square.',
+  'Show that the sequence is monotonic.',
+  'Find all functions f: R -> R such that f(x + y) = f(x) + f(y).',
+  'Determine all integers n such that n^2 - n + 41 is prime.',
+  'For every positive integer n, prove the identity holds.',
+  'Must be divisible by 3 for all n.',
+];
 
-  it('handles mixed language (proof + compute)', () => {
-    // "Compute" should override "Prove" — this is a computational problem
-    expect(isProofProblem('Compute and prove that...')).toBe(false);
-    // "Find all" without computational override — proof problem
-    expect(isProofProblem('Find all n such that n² = 4')).toBe(true);
-  });
-});
+const nonProofInputs = [
+  'Compute 2^100',
+  'What is the value of x?',
+  'Calculate the sum of 1 to 100',
+  'Evaluate the integral of x^2 from 0 to 1',
+  'Find the value of n that satisfies 2n = 10',
+];
 
-describe('estimateDifficulty for proof problems', () => {
-  function estimateDifficulty(inputText: string, depth: number): boolean {
-    let score = 0;
-    if (inputText.length > 500) score++;
-    if (/prove|show that|find all|for all n|for every|determine all|is it possible|must be/i.test(inputText)) score++;
-    if (/integer|prime|modulo|mod |divisib|permutation|combinator|probability|expected|sequence|polynomial|triangle|circle|convex/i.test(inputText)) score++;
-    if (depth >= 3) score++;
-    return score >= 2;
-  }
+// ---- isProofProblem: proof-only checker personas fire on proof inputs ----
+for (const p of proofInputs) {
+  const { dt, calls } = makeStub('{"verdict":"YES","reason":"ok"}');
+  await dt.runChecks(p, 'ANSWER: yes', 3, { checkStyle: 'full' });
+  const text = allText(calls);
+  check(
+    `proof personas fire: ${p.slice(0, 44)}`,
+    text.includes('Case Exhaustion Checker') && text.includes('Lemma Validator') && text.includes('Counterexample Hunter')
+  );
+}
+for (const p of nonProofInputs) {
+  const { dt, calls } = makeStub('{"verdict":"YES","reason":"ok"}');
+  await dt.runChecks(p, 'ANSWER: 42', 3, { checkStyle: 'full' });
+  const text = allText(calls);
+  check(
+    `no proof personas: ${p.slice(0, 44)}`,
+    !/Case Exhaustion Checker|Lemma Validator|Counterexample Hunter/.test(text)
+  );
+}
 
-  it('marks long proof problems as hard', () => {
-    const longProof = 'Prove that for all integers n ≥ 3, if we list the divisors of n! in increasing order, the differences between consecutive divisors form a non-decreasing sequence. Consider the prime factorization and the distribution of divisors...';
-    expect(estimateDifficulty(longProof, 3)).toBe(true);
-  });
+// ---- estimateDifficulty: budget forcing lands on hard proof problems ----
+{
+  const hardProof =
+    'Prove that for all integers n ≥ 3, if we list the divisors of n! in increasing order, the differences between consecutive divisors form a non-decreasing sequence. Consider the prime factorization and the distribution of divisors, the multiplicative structure of factorials, and construct a rigorous argument by induction for every integer n in the range.';
+  const { dt, calls } = makeStub('42');
+  await dt.generate(hardProof, { depth: 0, checks: 0 });
+  const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  check('long proof problem gets budget forcing', user.includes('Wait. Let me reconsider this step by step.'));
+  check('enumeration problem gets edge-case directive', user.includes('explicitly list ALL edge cases and boundary values'));
+  check('hard proof fires at least one model call', calls.length >= 1);
+}
+{
+  const { dt, calls } = makeStub('42');
+  await dt.generate('Compute 2^100', { depth: 0, checks: 0 });
+  const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  check('short compute problem gets no budget forcing', !user.includes('Wait. Let me reconsider this step by step.'));
+  check('non-enumeration gets no edge-case directive', !user.includes('explicitly list ALL edge cases and boundary values'));
+}
+{
+  const borderline = 'Find all primes p such that p + 2 is also prime';
+  const { dt, calls } = makeStub('42');
+  await dt.generate(borderline, { depth: 0, checks: 0 });
+  const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+  check('enumeration primes question gets edge-case directive', user.includes('explicitly list ALL edge cases and boundary values'));
+}
 
-  it('marks short computational problems as easy', () => {
-    const shortComp = 'Compute 2^100';
-    expect(estimateDifficulty(shortComp, 1)).toBe(false);
-  });
-
-  it('marks proof problems as hard regardless of depth', () => {
-    const borderline = 'Find all primes p such that p+2 is also prime';
-    // "Find all" + "primes" triggers both proof and math vocab = hard even at depth 1
-    expect(estimateDifficulty(borderline, 1)).toBe(true);
-    expect(estimateDifficulty(borderline, 3)).toBe(true);
-  });
-});
-
-describe('edge-case enumeration trigger', () => {
-  const edgeCasePatterns = [
-    'Find all integers n ≥ 3',
-    'Determine all functions f: ℝ → ℝ',
-    'For all n ≥ 1, prove...',
-    'For every integer k, show...',
-  ];
-
-  function triggersEdgeCaseCheck(inputText: string): boolean {
-    return /find all|determine all|for all n ≥|for every integer/i.test(inputText);
-  }
-
-  it('triggers edge-case check for enumeration problems', () => {
-    for (const p of edgeCasePatterns) {
-      expect(triggersEdgeCaseCheck(p)).toBe(true);
-    }
-  });
-
-  it('does not trigger for non-enumeration', () => {
-    expect(triggersEdgeCaseCheck('Prove the sequence converges')).toBe(false);
-    expect(triggersEdgeCaseCheck('Compute the limit')).toBe(false);
-  });
-});
+console.log(`\nproofWorkflow: ${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

@@ -17,9 +17,9 @@ export interface TraceEvent {
     concurrency: number;
 }
 /**
- * TraceStore — append-only record of LLM calls. Scopes model the
- * pipeline hierarchy (generate -> think -> final), so parallel calls
- * inside one scope share a parent and keep deterministic ids.
+ * TraceStore: append-only record of LLM calls. Scopes model the pipeline
+ * hierarchy (generate -> think -> final), so parallel calls inside one scope
+ * share a parent and keep deterministic ids.
  */
 export declare class TraceStore {
     events: TraceEvent[];
@@ -52,7 +52,8 @@ export declare class TraceStore {
     toJSON(): TraceEvent[];
     /** one big <thinking> block containing the entire internal transcript */
     formatFlat(): string;
-    /** nested depth-labelled blocks per scope */
+    /** nested depth-labelled blocks; children are calls whose parentCallId is
+     *  another call's callId (scope ids are negative and never match) */
     formatHierarchical(): string;
     /** one block per LLM call, tagged with its id */
     formatCalls(): string;

@@ -10,9 +10,9 @@ async function sampleOnce(callChat, input, opts) {
     });
     return (r.content || '').trim();
 }
-export function vote(samples) {
+function tally(samples) {
     if (!samples.length)
-        return '';
+        return { winner: '', count: 0 };
     const counts = new Map();
     for (const s of samples) {
         const k = s.replace(/\s+/g, ' ').trim();
@@ -26,7 +26,10 @@ export function vote(samples) {
             bestN = n;
         }
     }
-    return best;
+    return { winner: best, count: bestN };
+}
+export function vote(samples) {
+    return tally(samples).winner;
 }
 export async function selfConsistency(callChat, input, opts = {}) {
     const n = Math.max(1, Math.min(opts.samples || 5, 11));
@@ -39,7 +42,7 @@ export async function selfConsistency(callChat, input, opts = {}) {
     const ok = out.filter(r => r.status === 'fulfilled').map(r => r.value);
     if (!ok.length)
         throw new Error('selfConsistency: all samples failed');
-    const winner = vote(ok);
-    return { answer: winner, samples: ok, count: ok.length, votes: winner === vote(ok) ? 1 : 0 };
+    const { winner, count } = tally(ok);
+    return { answer: winner, samples: ok, count: ok.length, votes: count };
 }
 export { sampleOnce };

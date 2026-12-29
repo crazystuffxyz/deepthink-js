@@ -687,6 +687,39 @@ When the task is complete, verify your work and respond with:
         };
       }
 
+      // decision gate between heuristic floor and tournament; only a real
+      // model answer is trusted, heuristic fallback keeps the existing path
+      let decideRisk = null;
+      try {
+        const mod = await import('../../dist/decision/router.js');
+        decideRisk = await mod.assessToolRisk(
+          { tool: toolCall.tool, params: toolCall.params || {}, context: task?.description },
+          { timeoutMs: 1500 },
+        );
+      } catch {}
+      if (
+        decideRisk &&
+        decideRisk.ok === true &&
+        decideRisk.backend !== 'heuristic' &&
+        decideRisk.fallbackUsed === false
+      ) {
+        const conf = Number.isFinite(decideRisk.confidence) ? decideRisk.confidence : 0.5;
+        if (decideRisk.verdict === 'run' && decideRisk.safeToRun === true) {
+          return { approved: true, confidence: conf, reason: 'decision gate approved', source: 'decision' };
+        }
+        if (decideRisk.verdict === 'reject') {
+          const best = candidates[0] || toolCall;
+          return {
+            approved: false,
+            confidence: conf,
+            reason: 'decision gate rejected: irreversible or unsafe action',
+            best,
+            feedback: `The decision gate flagged this call as irreversible or unsafe. Consider this alternative instead: ${JSON.stringify(best).slice(0, 300)}`,
+          };
+        }
+        // ask / alternative keep the existing tournament path
+      }
+
       // tier 2: capped pairwise tournament, judged by the fast model
       const result = await beamSearch({
         engine: this.engine,

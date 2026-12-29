@@ -369,6 +369,81 @@ async function extractAndSummarize(callChat: any, source: any, topic: string, an
   return { url, goal, query, summary, credibilityScore, publicationDate };
 }
 
+// System One gate helpers: only a real model answer may change research
+// behavior; heuristic fallback or any failure keeps the existing path.
+type ResearchGateVerdict = {
+  ok: boolean;
+  backend: string;
+  fallbackUsed: boolean;
+  aboutTarget: boolean;
+  claimSupported: boolean;
+  probability: number;
+};
+
+function decisionTarget(opts: any): { targetCompany?: string; ticker?: string } | null {
+  const rawCompany = typeof opts?.targetCompany === 'string' && opts.targetCompany.trim()
+    ? opts.targetCompany
+    : typeof opts?.companyName === 'string' ? opts.companyName : '';
+  const company = rawCompany.trim();
+  const ticker = typeof opts?.ticker === 'string' ? opts.ticker.trim() : '';
+  if (!company && !ticker) return null;
+  const out: { targetCompany?: string; ticker?: string } = {};
+  if (company) out.targetCompany = company;
+  if (ticker) out.ticker = ticker;
+  return out;
+}
+
+async function assessResearchGate(
+  input: { query: string; targetCompany?: string; ticker?: string; snippet?: string },
+  opts: any
+): Promise<ResearchGateVerdict | null> {
+  try {
+    const mod: any = await import('../decision/router.js');
+    if (typeof mod?.assessResearchInput !== 'function') return null;
+    const gateOpts: any = {
+      model: opts?.decisionModel,
+      provider: opts?.decisionProvider,
+      signal: opts?.signal,
+    };
+    if (typeof opts?.decisionBaseUrl === 'string' && opts.decisionBaseUrl) gateOpts.baseUrl = opts.decisionBaseUrl;
+    if (typeof opts?.decisionTimeoutMs === 'number' && Number.isFinite(opts.decisionTimeoutMs)) gateOpts.timeoutMs = opts.decisionTimeoutMs;
+    if (opts?.decisionBypassCache === true) gateOpts.bypassCache = true;
+    const res = await mod.assessResearchInput(input, gateOpts);
+    if (!res || res.ok !== true || res.backend === 'heuristic' || res.fallbackUsed !== false) return null;
+    return res as ResearchGateVerdict;
+  } catch {
+    return null;
+  }
+}
+
+// source relevance: a real aboutTarget=false verdict drops off-topic
+// summaries before ranking; without a target company/ticker nothing changes.
+async function filterOffTopicSummaries(summaries: any[], topic: string, opts: any): Promise<any[]> {
+  const target = decisionTarget(opts);
+  if (!target || !summaries.length) return summaries;
+  const drop = new Array<boolean>(summaries.length).fill(false);
+  const batchSize = 4;
+  for (let i = 0; i < summaries.length; i += batchSize) {
+    await Promise.all(summaries.slice(i, i + batchSize).map(async (s, j) => {
+      const snippet = String(s?.summary || '');
+      if (!snippet.trim()) return;
+      const verdict = await assessResearchGate({ query: topic, ...target, snippet }, opts);
+      if (verdict && verdict.aboutTarget === false) drop[i + j] = true;
+    }));
+  }
+  return summaries.filter((_, i) => !drop[i]);
+}
+
+// claim pre-triage: a confident real unsupported verdict discards the claim
+// before the verifier runs; anything else leaves the verifier untouched.
+async function claimRejectedByDecision(claim: string, source: any, opts: any): Promise<boolean> {
+  const snippet = String(source?.summary || '');
+  if (!snippet.trim()) return false;
+  const target = decisionTarget(opts) || {};
+  const verdict = await assessResearchGate({ query: claim, ...target, snippet }, opts);
+  return !!verdict && verdict.claimSupported === false && verdict.probability >= 0.8;
+}
+
 async function extractWithFallback(callChat: any, primarySources: any[], fallbackPool: any[], topic: string, answerSpec: any, opts: any): Promise<any[]> {
   const maxToFetch = opts.maxSummaries ?? 20;
   const batchSize = opts.extractBatchSize ?? 10;
@@ -401,23 +476,30 @@ async function extractWithFallback(callChat: any, primarySources: any[], fallbac
   }
   log({ level: 'info', msg: `[STEP 4] Raw extraction: ${results.length} valid summaries`, source: 'researchAgent', ts: Date.now() });
   if (results.length === 0) return [];
-  if (results.length <= 5) return results;
-  const summaryIndex = results.map((s, i) => `[${i}] URL: ${s.url}\nCredibility: ${s.credibilityScore}\nExcerpt: ${(s.summary || '').slice(0, 1200)}`).join('\n\n---\n\n');
+  let pool = results;
+  const onTarget = await filterOffTopicSummaries(results, topic, opts);
+  if (onTarget.length !== results.length) {
+    log({ level: 'warn', msg: `[STEP 4] Relevance gate dropped ${results.length - onTarget.length} off-topic summaries`, source: 'researchAgent', ts: Date.now() });
+    pool = onTarget;
+  }
+  if (pool.length === 0) return [];
+  if (pool.length <= 5) return pool;
+  const summaryIndex = pool.map((s, i) => `[${i}] URL: ${s.url}\nCredibility: ${s.credibilityScore}\nExcerpt: ${(s.summary || '').slice(0, 1200)}`).join('\n\n---\n\n');
   try {
     const rankR = await isolatedCall(callChat,
       `You are a Research Relevance Ranker.\nGiven a topic and source summaries, rank them by how directly they answer the topic.\nOutput ONLY valid JSON — no prose, no markdown fences: {"ranked": [0, 3, 1, ...]}\nInclude ALL indices in the output. Do not filter any out.`,
       `Topic: "${topic}"\n\nSummaries:\n${summaryIndex}`,
       { ...opts, samplingProfile: 'json' });
     const rankData = parseJsonSafe(rankR.content || '', RankedSchema);
-    if (rankData && rankData.ranked.length === results.length) {
-      const reranked = rankData.ranked.filter(idx => typeof idx === 'number' && idx >= 0 && idx < results.length).map(idx => results[idx]);
+    if (rankData && rankData.ranked.length === pool.length) {
+      const reranked = rankData.ranked.filter(idx => typeof idx === 'number' && idx >= 0 && idx < pool.length).map(idx => pool[idx]);
       log({ level: 'info', msg: `[STEP 4] Meta-selection reranked ${reranked.length} summaries`, source: 'researchAgent', ts: Date.now() });
       return reranked;
     }
   } catch (e) {
     log({ level: 'warn', msg: `[STEP 4] Meta-selection failed (${(e as Error).message}) — using credibility order`, source: 'researchAgent', ts: Date.now() });
   }
-  return results;
+  return pool;
 }
 
 function applyMMR(summaries: any[], maxResults = 20, diversityLambda = 0.6): any[] {
@@ -478,6 +560,10 @@ async function verifyOneSource(callChat: any, source: any, topic: string, opts: 
   const max = 2;
   const verifiedClaims: any[] = [];
   for (const claim of claims) {
+    if (await claimRejectedByDecision(claim, source, opts)) {
+      log({ level: 'warn', msg: `[STEP 5] Claim discarded: "${claim.slice(0, 100)}..."`, source: 'researchAgent', ts: Date.now() });
+      continue;
+    }
     let verifiedClaim = claim, verified = false;
     for (let loop = 0; loop < max; loop++) {
       const verifyR = await callChat(

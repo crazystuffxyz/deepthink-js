@@ -1,5 +1,6 @@
 // thinking/types.ts
 import type { EventEmitter } from 'node:events';
+import type { DecisionProviderName } from '../decision/schemas.js';
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -92,6 +93,9 @@ export interface DeepthinkOptions {
   onToken?: (e: TokenEvent) => void;
   signal?: AbortSignal; // cancels in-flight calls and stops the pipeline at stage boundaries
   allowLocalFiles?: boolean; // string image paths outside cwd/tmp; default false
+  effort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
+  decisionModel?: string;
+  decisionProvider?: DecisionProviderName;
   [k: string]: unknown;
 }
 

@@ -5,6 +5,7 @@ import { log } from '../thinking/events.js';
 import { runPythonSandbox, runJSSandbox, PYTHON_BIN } from './sandbox.js';
 import { parseModelJSON } from './fileBlocks.js';
 import { evalMathExpr } from '../thinking/safeMath.js';
+import { selectProbeDomains, PROBE_DOMAINS } from '../decision/router.js';
 
 export { PYTHON_BIN };
 
@@ -147,6 +148,46 @@ export async function fixCodeRuntime(callChat: any, task: string, code: string, 
   return stripCodeFences(r.content || '');
 }
 
+function suppliedDomains(opts: any): string[] | null {
+  for (const key of ['mctsDomains', 'probeDomains', 'domains']) {
+    const raw = opts?.[key];
+    if (!Array.isArray(raw)) continue;
+    const list = raw.filter((d: unknown): d is string => typeof d === 'string' && d.trim().length > 0);
+    if (list.length) return list;
+  }
+  return null;
+}
+
+function fillDomains(list: string[], count: number): string[] {
+  const out: string[] = [];
+  for (const d of list) if (!out.includes(d)) out.push(d);
+  for (const source of [PROBE_DOMAINS, MATH_DOMAINS]) {
+    for (const d of source) {
+      if (out.length >= count) break;
+      if (!out.includes(d)) out.push(d);
+    }
+  }
+  return out.slice(0, count);
+}
+
+async function decisionDomains(task: string, inputText: string, count: number, opts: any): Promise<string[] | null> {
+  try {
+    const res = await selectProbeDomains(`${task}\n${inputText}`, {
+      count,
+      model: opts.decisionModel,
+      provider: opts.decisionProvider,
+      signal: opts.signal,
+    });
+    if (!res || res.ok !== true || res.backend === 'heuristic' || res.fallbackUsed) return null;
+    const picked = Array.isArray(res.domains)
+      ? res.domains.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+      : [];
+    return picked.length ? picked : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runMCTSApproaches(callChat: any, task: string, inputText: string, opts: any = {}): Promise<{ result: string; count: number; total: number; confidence: string; sandboxValidated: boolean } | null> {
   // use the PATH-detected constant, not the raw env var — the env var was
   // never set, so MCTS + python cross-validation silently never ran.
@@ -157,7 +198,8 @@ export async function runMCTSApproaches(callChat: any, task: string, inputText: 
   const THRESHOLD = opts.mctsConsensusThreshold ?? 3;
   // domains are pre-assigned so all approach generations run in parallel —
   // uniqueness is guaranteed by construction, not by serial "already used"
-  const domains = MATH_DOMAINS.slice(0, NUM);
+  const picked = suppliedDomains(opts) ?? await decisionDomains(task, inputText, NUM, opts);
+  const domains = picked ? fillDomains(picked, NUM) : MATH_DOMAINS.slice(0, NUM);
   const plans = await Promise.allSettled(domains.map(async (domain, i) => {
     const r = await callChat(
       [{

@@ -14,12 +14,15 @@
 // body.deepthink.effort / x-deepthink-effort header — the request instead
 // runs through the deepthink-js engine with depth/checks mapped from the
 // effort tier, re-framed into whichever wire format the caller used.
+// A payload with deepthink.autoEffort=true, or with no effort field at all,
+// asks the decision model (when one is live) to pick the tier; if that call
+// fails, times out or falls back to heuristic, the request rides the old path.
 //
 // Capture mode: set DEEPTHINK_CAPTURE=1 (or a file path) to append every
 // inbound request body to a log — for discovering where a client parks its
 // effort parameter.
 import Fastify from 'fastify';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { TraceStore } from '../dist/index.js';
 import { getEngine, destroyEngines } from './mcp.js';
@@ -131,6 +134,8 @@ const app = Fastify({ logger: false });
 let inflight = 0;
 
 app.addHook('onRequest', (req, reply, done) => {
+  reply.header('x-deepthink-decision-model', DECISION_NONE['x-deepthink-decision-model']);
+  reply.header('x-deepthink-decision-backend', DECISION_NONE['x-deepthink-decision-backend']);
   const origin = req.headers.origin;
   if (origin && !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
     reply.code(403).send({ error: 'origin not allowed' });
@@ -201,6 +206,100 @@ function extractEffort(body, headers) {
   const tb = g.thinkingConfig?.thinkingBudget ?? g.thinking_config?.thinking_budget ?? body.thinkingConfig?.thinkingBudget;
   if (Number(tb) > 0) return tierName(budgetToTier(Number(tb))); // Gemini
   return null;
+}
+
+// any effort knob present, valid or not, means the caller chose explicitly
+function hasEffortField(body, headers) {
+  if (!body || typeof body !== 'object') return false;
+  if (body.deepthink?.effort !== undefined && body.deepthink?.effort !== null) return true;
+  if (headers?.['x-deepthink-effort'] !== undefined) return true;
+  if (body.reasoning_effort !== undefined) return true;
+  if (body.reasoning?.effort !== undefined) return true;
+  if (body.think !== undefined) return true;
+  if (body.output_config?.effort !== undefined) return true;
+  if (body.effort !== undefined) return true;
+  if (body.thinking !== undefined) return true;
+  if (body.thinkingConfig !== undefined) return true;
+  const g = body.generationConfig || body.generation_config || {};
+  if (g.thinkingConfig !== undefined || g.thinking_config !== undefined) return true;
+  return false;
+}
+
+const AUTO_BUDGET_MS = Number(process.env.DEEPTHINK_AUTO_EFFORT_MS || 1500);
+const AUTO_TEXT_MAX = 4000;
+const AUTO_CACHE_MAX = 100;
+const AUTO_LADDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const autoCache = new Map();
+const DECISION_NONE = {
+  'x-deepthink-decision-model': 'none',
+  'x-deepthink-decision-backend': 'local',
+};
+
+function decisionHeaders(decision) {
+  if (!decision) return DECISION_NONE;
+  return {
+    'x-deepthink-decision-model': String(decision.model || 'none'),
+    'x-deepthink-decision-backend': String(decision.backend || 'local'),
+  };
+}
+
+// prompt always survives the cap; system prompt takes whatever room is left
+function autoText(body, pathModel) {
+  const norm = normalizeRequest(body, pathModel);
+  if (!norm) return '';
+  const prompt = String(norm.prompt || '').trim();
+  const sys = String(norm.system || '').trim();
+  if (!sys) return prompt.slice(0, AUTO_TEXT_MAX);
+  const room = Math.max(0, AUTO_TEXT_MAX - prompt.length - 2);
+  return [sys.slice(0, room), prompt].filter(Boolean).join('\n\n').slice(0, AUTO_TEXT_MAX);
+}
+
+function planTier(plan) {
+  const d = Number(plan?.difficulty);
+  const diff = Number.isFinite(d) ? Math.max(0, Math.min(4, Math.round(d))) : 0;
+  const idx = Math.min(AUTO_LADDER.length - 1, diff + (plan?.isProof ? 1 : 0));
+  const tier = AUTO_LADDER[idx];
+  return Object.hasOwn(TIERS, tier) ? tier : null;
+}
+
+// a heuristic plan is not a decision; the old path stays in charge
+function isRealPlan(plan) {
+  return !!plan && plan.ok === true && plan.backend !== 'heuristic' && plan.fallbackUsed === false;
+}
+
+async function planAutoEffort(text) {
+  if (!text) return null;
+  const key = createHash('sha1').update(text).digest('hex');
+  const hit = autoCache.get(key);
+  if (hit) {
+    autoCache.delete(key);
+    autoCache.set(key, hit);
+    return hit;
+  }
+  const ac = new AbortController();
+  let timer;
+  const run = (async () => {
+    const mod = await import('../dist/decision/router.js');
+    return mod.planEffortConfig(text, { signal: ac.signal, timeoutMs: AUTO_BUDGET_MS });
+  })();
+  const cutoff = new Promise((resolve) => {
+    timer = setTimeout(() => { ac.abort(); resolve(null); }, AUTO_BUDGET_MS);
+  });
+  let plan = null;
+  try {
+    plan = await Promise.race([run, cutoff]);
+  } catch {
+    plan = null;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!isRealPlan(plan)) return null;
+  const tier = planTier(plan);
+  if (!tier) return null;
+  const entry = { tier, model: plan.model, backend: plan.backend };
+  autoCache.set(key, entry);
+  while (autoCache.size > AUTO_CACHE_MAX) autoCache.delete(autoCache.keys().next().value);
+  return entry;
 }
 
 // ---------- request normalization ----------
@@ -282,7 +381,7 @@ function raceAbort(p, signal) {
 
 // ---------- passthrough ----------
 
-async function passthrough(req, reply) {
+async function passthrough(req, reply, dh = DECISION_NONE) {
   const method = String(req.method || 'GET').toUpperCase();
   const sendBody = method !== 'GET' && method !== 'HEAD';
   let body;
@@ -307,6 +406,7 @@ async function passthrough(req, reply) {
     upstream.headers.forEach((v, k) => {
       if (!['content-encoding', 'transfer-encoding', 'connection', 'content-length'].includes(k)) out[k] = v;
     });
+    Object.assign(out, dh);
     // headers ride on the first byte so a body that never starts can still 502
     const start = () => {
       if (started) return;
@@ -375,11 +475,11 @@ function defaultModel() {
     || 'gemma4:31b-cloud';
 }
 
-async function engineReply(req, reply, framing, body, effort, pathModel) {
+async function engineReply(req, reply, framing, body, effort, pathModel, dh = DECISION_NONE) {
   const norm = normalizeRequest(body, pathModel);
-  if (!norm) return passthrough(req, reply);
+  if (!norm) return passthrough(req, reply, dh);
   const tier = TIERS[effort];
-  if (!tier) return passthrough(req, reply);
+  if (!tier) return passthrough(req, reply, dh);
   const chosen = norm.model || defaultModel();
   if (!chosen) {
     return reply.code(502).send({ error: { message: 'no model in payload and no default (set DEEPTHINK_MODEL/OLLAMA_MODEL or start the ollama daemon)' } });
@@ -410,8 +510,8 @@ async function engineReply(req, reply, framing, body, effort, pathModel) {
   if (wantStream && framing !== 'gemini') {
     reply.hijack();
     reply.raw.writeHead(200, ndjsonFraming
-      ? { 'Content-Type': 'application/x-ndjson', 'x-deepthink-effort': String(effort) }
-      : { ...SSE, 'x-deepthink-effort': String(effort) });
+      ? { 'Content-Type': 'application/x-ndjson', 'x-deepthink-effort': String(effort), ...dh }
+      : { ...SSE, 'x-deepthink-effort': String(effort), ...dh });
     // SSE clients need keep-alives to survive long silent generation; NDJSON
     // lines ARE the heartbeat and a stray ": keep-alive" comment would be an
     // illegal JSON line for strict clients
@@ -604,13 +704,13 @@ async function engineReply(req, reply, framing, body, effort, pathModel) {
       if (String(req.url).includes('streamGenerateContent')) {
         if (String(req.url).includes('alt=sse')) {
           reply.hijack();
-          reply.raw.writeHead(200, SSE);
+          reply.raw.writeHead(200, { ...SSE, ...dh });
           reply.raw.end(`data: ${JSON.stringify(candidate)}\n\n`);
         } else {
           // default streamGenerateContent is a JSON array — emit the whole
           // result as a one-element array (engine completes before flushing)
           reply.hijack();
-          reply.raw.writeHead(200, { 'Content-Type': 'application/json' });
+          reply.raw.writeHead(200, { 'Content-Type': 'application/json', ...dh });
           reply.raw.end(JSON.stringify([candidate]));
         }
         return reply;
@@ -718,13 +818,25 @@ async function gate(req, reply, framing, pathModel) {
   const body = req.body;
   if (req.method !== 'POST' || body === undefined || Buffer.isBuffer(body)) return passthrough(req, reply);
   capture(req, body); // ring + optional disk capture: see where effort hides
-  const effort = extractEffort(body, req.headers);
-  if (!effort) return passthrough(req, reply);
+  let effort = extractEffort(body, req.headers);
+  let decision = null;
+  const wantsAuto = body.deepthink?.autoEffort === true
+    || (body.deepthink?.autoEffort !== false && !hasEffortField(body, req.headers));
+  if (wantsAuto) {
+    const pick = await planAutoEffort(autoText(body, pathModel));
+    if (pick) {
+      effort = pick.tier;
+      decision = { model: pick.model, backend: pick.backend };
+    }
+  }
+  const dh = decisionHeaders(decision);
+  for (const [k, v] of Object.entries(dh)) reply.header(k, v);
+  if (!effort) return passthrough(req, reply, dh);
   reply.header('x-deepthink-effort', String(effort));
   if (inflight >= MAX_INFLIGHT) { reply.code(429).send({ error: 'too many concurrent deepthink calls' }); return reply; }
   inflight++;
   try {
-    return await engineReply(req, reply, framing, body, effort, pathModel);
+    return await engineReply(req, reply, framing, body, effort, pathModel, dh);
   } finally {
     inflight--;
   }

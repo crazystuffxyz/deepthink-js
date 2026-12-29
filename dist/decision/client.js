@@ -335,8 +335,10 @@ function extractErrorMessage(text) {
         if (isObj(j)) {
             if (typeof j.error === 'string' && j.error)
                 return j.error;
-            if (isObj(j.error) && typeof j.error.message === 'string' && j.error.message)
-                return j.error.message;
+            if (isObj(j.error) && typeof j.error.message === 'string' && j.error.message) {
+                // openrouter {error:{code,message}} keeps the code visible
+                return j.error.code != null ? `${j.error.code}: ${j.error.message}` : j.error.message;
+            }
             if (typeof j.message === 'string' && j.message)
                 return j.message;
             if (Array.isArray(j.errors) && j.errors.length) {
@@ -829,12 +831,22 @@ async function sendQuestions(ctx, cfg) {
     return { model, answers: merged, inputTokens: tokens };
 }
 function makeWireBody(ctx, subset, opts) {
-    const body = { model: ctx.model, state: ctx.state, questions: subset };
+    const body = { model: ctx.model, state: opts.state, questions: subset };
     if (opts.keepAlive)
         body.keep_alive = '5m';
-    if (opts.images && Array.isArray(ctx.images) && ctx.images.length)
-        body.images = ctx.images;
     return body;
+}
+// docs carry images as image_url parts inside state
+function openrouterState(state, images) {
+    if (!Array.isArray(images))
+        return state;
+    const urls = images.filter((u) => typeof u === 'string' && u.length > 0);
+    if (!urls.length)
+        return state;
+    const parts = Array.isArray(state) ? state.slice() : [state];
+    for (const url of urls)
+        parts.push({ type: 'image_url', image_url: { url } });
+    return parts;
 }
 async function callBackend(ctx) {
     const provider = ctx.provider;
@@ -866,7 +878,7 @@ async function callBackend(ctx) {
         const headers = { 'content-type': 'application/json' };
         let url;
         let keepAlive = false;
-        let sendImages = false;
+        let state = ctx.state;
         if (provider === 'ollama') {
             url = `${ollamaHost(ctx.baseUrl)}/v1/systemone`;
             keepAlive = true;
@@ -875,10 +887,10 @@ async function callBackend(ctx) {
             const key = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || envStr('OPENROUTER_API_KEY');
             if (!key)
                 throw new DecisionError('openrouter: missing OPENROUTER_API_KEY', { retryable: false });
-            // openrouter documents /api/v1/decisions; /api/v1/systemone is the typesafe-compatible alias, unverified
-            url = `${stripBase(ctx.baseUrl || 'https://openrouter.ai/api')}/v1/systemone`;
+            // documented route; same body and response shape as systemone
+            url = `${stripBase(ctx.baseUrl || 'https://openrouter.ai/api')}/v1/decisions`;
             headers.authorization = `Bearer ${key}`;
-            sendImages = true;
+            state = openrouterState(ctx.state, ctx.images);
         }
         else {
             const base = stripBase((typeof ctx.baseUrl === 'string' && ctx.baseUrl.trim()) || envStr('DEEPTHINK_DECISION_BASE_URL') || envStr('TYPESAFE_BASE_URL'));
@@ -899,7 +911,7 @@ async function callBackend(ctx) {
             headers,
             maxPerChunk: ctx.prepared.mode === 'nimble' ? 1 : 64,
             defaultModel: ctx.model,
-            makeBody: (subset) => makeWireBody(ctx, subset, { keepAlive, images: sendImages }),
+            makeBody: (subset) => makeWireBody(ctx, subset, { keepAlive, state }),
             parse: (json) => parseSystemOneEnvelope(json, provider),
         });
         if (ctx.prepared.mode === 'tev1' && ctx.prepared.scoreSources.size) {
@@ -1099,10 +1111,7 @@ async function decideInner(opts, t0) {
     }
     catch (err) {
         const de = err instanceof DecisionError ? err : new DecisionError(errMsg(err), { retryable: false });
-        let reason = de.message;
-        if (provider === 'openrouter' && de.status === 404) {
-            reason += ' (openrouter /v1/systemone is unverified; documented route is /api/v1/decisions)';
-        }
+        const reason = de.message;
         traceEnd(opts.trace, traceId, {
             latencyMs: Date.now() - t0,
             status: de.aborted ? 'aborted' : de.timeout ? 'timeout' : 'error',

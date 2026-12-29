@@ -3,6 +3,8 @@ import PQueue from 'p-queue';
 import { compareResults } from '../codeGenerator/run.js';
 import { TraceStore } from './trace.js';
 import { AdaptiveConcurrency } from './concurrency.js';
+import type { EffortPlan, CheckTriage } from '../decision/router.js';
+import type { DecisionProviderName } from '../decision/schemas.js';
 declare const SAMPLING: {
     creative: {
         temperature: number;
@@ -161,6 +163,11 @@ type DeepthinkOptions = {
     _parentCallId?: number | null;
     signal?: AbortSignal;
     allowLocalFiles?: boolean;
+    effort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
+    decisionModel?: string;
+    decisionProvider?: DecisionProviderName;
+    probeDomains?: string[];
+    _coRefineHint?: string;
     [k: string]: unknown;
 };
 declare class Brain {
@@ -222,6 +229,8 @@ export declare class Deepthink extends EventEmitter {
     _keyMutex: Async;
     _globalLogBridge: (e: LogEvent) => void;
     _lastTrace: TraceStore | null;
+    _lastPlan: EffortPlan | null;
+    _lastTriage: CheckTriage | null;
     _activeCalls: number;
     _batch: BatchStats;
     static BrainMemory: typeof Brain;
@@ -273,6 +282,8 @@ export declare class Deepthink extends EventEmitter {
      */
     destroy(): void;
     _log(level: LogLevel, source: string, msg: string): void;
+    /** synthetic trace event for decision gates that are not LLM calls */
+    _traceNote(trace: TraceStore | null | undefined, phase: string, model: string, note: string, response?: string): void;
     _syncConcurrency(): void;
     _newBatch(): BatchStats;
     /** queue a task on the limiter; p-queue types add `void` for paused queues */
@@ -304,11 +315,15 @@ export declare class Deepthink extends EventEmitter {
     }>;
     /** the persona roster for one check pass (shared by runChecks and the loop's counts) */
     private _checkerRoster;
+    /** fast triage gate before the checker pass; null unless the model itself answered */
+    private _triageCheckPass;
     runChecks(input: unknown, response: string, checksCount: number, opts?: DeepthinkOptions, groundTruth?: {
         value: unknown;
         sandboxValidated?: boolean;
     } | null, sandboxPrefix?: ChatMessage[], roster?: CheckerPersona[]): Promise<CheckResult[]>;
     consolidateBrainMemory(brain: Brain, opts?: DeepthinkOptions): Promise<void>;
+    /** effort=auto planning; any failure leaves depth/checks on legacy defaults */
+    private _planEffort;
     generate(input: unknown, opts?: DeepthinkOptions): Promise<unknown>;
     private _generateInner;
 }

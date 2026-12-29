@@ -472,6 +472,203 @@ await test('typesafe and compat: wire shape, auth headers, provider error naming
   assert.ok(noKey.error.includes('api key'));
 });
 
+await test('openrouter: documented /api/v1/decisions, bearer auth, answers envelope, error shape, refusal', async () => {
+  await withMock((rec) => {
+    const state = rec.body && rec.body.state;
+    if (state === 'openrouter credits') {
+      return { status: 402, body: { error: { code: 402, message: 'Insufficient credits' } } };
+    }
+    if (state === 'openrouter missing model') {
+      return { status: 404, body: { error: { code: 404, message: 'No endpoints found for cloudflare/clef-2' } } };
+    }
+    if (state === 'openrouter upstream down') {
+      return { status: 502, body: { error: { code: 502, message: 'Provider returned error' } } };
+    }
+    if (state === 'openrouter sparse answers') {
+      return {
+        status: 200,
+        body: {
+          model: 'cloudflare/clef-2',
+          answers: { q2: { type: 'choice', choice: 'a' }, q3: { type: 'score', score: 1 } },
+          usage: { input_tokens: 10 },
+        },
+      };
+    }
+    if (state === 'openrouter refusal') {
+      return {
+        status: 200,
+        body: { model: 'cloudflare/clef-2', answers: { q1: { type: 'refusal' } }, usage: { input_tokens: 9 } },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        id: 'gen-dec-1794949771-test',
+        model: 'cloudflare/clef-2',
+        provider: 'Cloudflare',
+        answers: {
+          q1: { type: 'noul', noul: 0.12, confidence: 0.88 },
+          q2: { type: 'choice', choice: 'b', probabilities: { a: 0.2, b: 0.8 }, confidence: 0.6 },
+          q3: { type: 'score', score: 1.7, probabilities: { 0: 0.05, 1: 0.2, 2: 0.75 }, confidence: 0.55 },
+        },
+        usage: { input_tokens: 132, output_tokens: 0, cost: 0.0000317 },
+      },
+    };
+  }, async (mock) => {
+    const state = 'Our checkout has returned 500 errors since 9am.';
+    const common = {
+      provider: 'openrouter',
+      model: 'cloudflare/clef-2',
+      apiKey: 'sk-or-test',
+      baseUrl: `${mock.url}/api/`,
+      bypassCache: true,
+    };
+    const count = (s) => mock.requests.filter((r) => r.body && r.body.state === s).length;
+
+    const ok = await decide({ ...common, state, questions: [nq('q1'), cq('q2', { a: 'Alpha', b: 'Beta' }), sq('q3')] });
+    assert.equal(mock.requests.length, 1);
+    const req = mock.requests[0];
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/api/v1/decisions');
+    assert.ok(String(req.headers['content-type']).includes('application/json'));
+    assert.equal(req.headers.authorization, 'Bearer sk-or-test');
+    assert.deepEqual(Object.keys(req.body).sort(), ['model', 'questions', 'state']);
+    assert.equal(req.body.model, 'cloudflare/clef-2');
+    assert.equal(req.body.state, state);
+    assert.equal(Array.isArray(req.body.questions), false);
+    assert.deepEqual(Object.keys(req.body.questions), ['q1', 'q2', 'q3']);
+    assert.deepEqual(req.body.questions.q1, { type: 'noul', instructions: 'Is the system healthy?', criteria: { false: 'No', true: 'Yes' } });
+    assert.deepEqual(req.body.questions.q2.criteria, { a: 'Alpha', b: 'Beta' });
+    assert.deepEqual(req.body.questions.q3.criteria, ['low', 'mid', 'high']);
+    assert.equal('id' in req.body.questions.q1, false);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.backend, 'openrouter');
+    assert.equal(ok.model, 'cloudflare/clef-2');
+    assert.equal(ok.fallbackUsed, false);
+    assert.equal(ok.cached, false);
+    assert.equal(ok.inputTokens, 132);
+    assert.equal(ok.answers.q1.type, 'noul');
+    assert.equal(ok.answers.q1.noul, 0.12);
+    assert.equal(ok.answers.q2.choice, 'b');
+    assert.equal(ok.answers.q2.confidence, 0.6);
+    assert.equal(ok.answers.q3.score, 1.7);
+    assert.deepEqual(ok.answers.q3.legend, { 0: 'low', 1: 'mid', 2: 'high' });
+
+    const sparse = await decide({ ...common, state: 'openrouter sparse answers', questions: [cq('q2'), sq('q3')] });
+    assert.equal(sparse.ok, true);
+    assert.equal(sparse.backend, 'openrouter');
+    assert.equal(sparse.fallbackUsed, false);
+    assert.equal(sparse.answers.q2.choice, 'a');
+    assert.deepEqual(sparse.answers.q2.probabilities, { a: 1 });
+    assert.equal(sparse.answers.q2.confidence, 1);
+    assert.equal(sparse.answers.q3.score, 1);
+    assert.equal('probabilities' in sparse.answers.q3, false);
+    assert.equal(sparse.answers.q3.confidence, 0);
+
+    const credits = await decide({ ...common, state: 'openrouter credits', questions: [nq('q1')], maxRetries: 3 });
+    assert.equal(count('openrouter credits'), 1);
+    assert.equal(credits.ok, true);
+    assert.equal(credits.backend, 'heuristic');
+    assert.equal(credits.fallbackUsed, true);
+    assert.ok(credits.error.includes('openrouter HTTP 402'));
+    assert.ok(credits.error.includes('402: Insufficient credits'));
+
+    const missing = await decide({ ...common, state: 'openrouter missing model', questions: [nq('q1')], maxRetries: 3 });
+    assert.equal(count('openrouter missing model'), 1);
+    assert.equal(missing.backend, 'heuristic');
+    assert.ok(missing.error.includes('openrouter HTTP 404'));
+    assert.ok(missing.error.includes('404: No endpoints found for cloudflare/clef-2'));
+    assert.equal(missing.error.includes('systemone'), false);
+
+    const down = await decide({ ...common, state: 'openrouter upstream down', questions: [nq('q1')], maxRetries: 1 });
+    assert.equal(count('openrouter upstream down'), 2);
+    assert.equal(down.backend, 'heuristic');
+    assert.equal(down.fallbackUsed, true);
+    assert.ok(down.error.includes('openrouter HTTP 502'));
+    assert.ok(down.error.includes('502: Provider returned error'));
+
+    const refused = await decide({ ...common, state: 'openrouter refusal', questions: [nq('q1')] });
+    assert.equal(count('openrouter refusal'), 1);
+    assert.equal(refused.ok, true);
+    assert.equal(refused.backend, 'heuristic');
+    assert.equal(refused.fallbackUsed, true);
+    assert.ok(refused.error.includes('incomplete or invalid answers'));
+    assert.equal(refused.answers.q1.noul, 0.7);
+
+    const before = mock.requests.length;
+    const noKey = await decide({
+      state: 'openrouter no key state',
+      questions: [nq('q1')],
+      provider: 'openrouter',
+      model: 'cloudflare/clef-2',
+      baseUrl: mock.url,
+      bypassCache: true,
+    });
+    assert.equal(mock.requests.length, before);
+    assert.equal(noKey.ok, true);
+    assert.equal(noKey.backend, 'heuristic');
+    assert.equal(noKey.fallbackUsed, true);
+    assert.ok(noKey.error.includes('openrouter'));
+    assert.ok(noKey.error.includes('OPENROUTER_API_KEY'));
+  });
+});
+
+await test('openrouter: env key resolves provider with default cloudflare/clef-2; images ride state parts', async () => {
+  process.env.OPENROUTER_API_KEY = 'sk-or-env';
+  try {
+    await withMock((rec) => {
+      if (rec.method === 'GET' && rec.url === '/api/tags') return { status: 200, body: { models: [] } };
+      return {
+        status: 200,
+        body: { model: rec.body.model, answers: answersFor(rec.body.questions), usage: { input_tokens: 44, output_tokens: 0 } },
+      };
+    }, async (mock) => {
+      const plain = await decide({ state: 'env key state', questions: [nq('q1')], baseUrl: mock.url, bypassCache: true });
+      assert.equal(mock.requests.length, 2);
+      assert.equal(mock.requests[0].method, 'GET');
+      assert.equal(mock.requests[0].url, '/api/tags');
+      const req = mock.requests[1];
+      assert.equal(req.url, '/v1/decisions');
+      assert.equal(req.headers.authorization, 'Bearer sk-or-env');
+      assert.equal(req.body.model, 'cloudflare/clef-2');
+      assert.equal(req.body.state, 'env key state');
+      assert.equal(plain.ok, true);
+      assert.equal(plain.backend, 'openrouter');
+      assert.equal(plain.model, 'cloudflare/clef-2');
+      assert.equal(plain.fallbackUsed, false);
+      assert.equal(plain.inputTokens, 44);
+
+      const withImages = await decide({
+        state: 'Listing: vintage red bicycle',
+        questions: [nq('matches_listing', 'Does the attached media show the listed item?')],
+        provider: 'openrouter',
+        model: 'cloudflare/clef-2',
+        apiKey: 'sk-or-test',
+        images: ['data:image/png;base64,AAAA', 'https://example.com/photo.jpg'],
+        baseUrl: mock.url,
+        bypassCache: true,
+      });
+      assert.equal(mock.requests.length, 3);
+      const imgReq = mock.requests[2];
+      assert.equal(imgReq.url, '/v1/decisions');
+      assert.equal(imgReq.headers.authorization, 'Bearer sk-or-test');
+      assert.equal('images' in imgReq.body, false);
+      assert.equal('keep_alive' in imgReq.body, false);
+      assert.deepEqual(imgReq.body.state, [
+        'Listing: vintage red bicycle',
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        { type: 'image_url', image_url: { url: 'https://example.com/photo.jpg' } },
+      ]);
+      assert.equal(imgReq.body.questions.matches_listing.type, 'noul');
+      assert.equal(withImages.ok, true);
+      assert.equal(withImages.backend, 'openrouter');
+      assert.equal(withImages.fallbackUsed, false);
+    });
+  } finally {
+    delete process.env.OPENROUTER_API_KEY;
+  }
+});
+
 await test('nimble: three questions become three parallel single-question requests, answers merged', async () => {
   let active = 0;
   let maxActive = 0;

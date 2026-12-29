@@ -25,6 +25,7 @@ import { globalEmitter } from './events.js';
 import { TraceStore } from './trace.js';
 import { AdaptiveConcurrency, isRateLimitError, isTimeoutError } from './concurrency.js';
 import { loadImages, describeImages, looksVisionCapable } from './images.js';
+import { planEffortConfig, triageCandidate } from '../decision/router.js';
 const SAMPLING = {
     creative: { temperature: 0.7, top_p: 0.9, top_k: 40 },
     reasoning: { temperature: 0.55, top_p: 0.85, top_k: 25 },
@@ -286,6 +287,32 @@ function estimateDifficulty(inputText, depth) {
         score++;
     return score >= 2;
 }
+// heuristic/fallback answers never count as a decision
+function isRealDecision(r) {
+    return !!r && r.ok === true && r.backend !== 'heuristic' && r.fallbackUsed === false;
+}
+// triage stays off unless a decision source is configured
+function hasDecisionSource(opts) {
+    if (opts.effort === 'auto')
+        return true;
+    if (opts.decisionProvider === 'heuristic')
+        return false;
+    if (typeof opts.decisionProvider === 'string' && opts.decisionProvider.trim())
+        return true;
+    if (typeof opts.decisionModel === 'string' && opts.decisionModel.trim())
+        return true;
+    const env = process.env;
+    return !!(env.DEEPTHINK_DECISION_PROVIDER || env.DEEPTHINK_DECISION_MODEL || env.DEEPTHINK_DECISION_BASE_URL);
+}
+const RETHINK_HINT = 'RETHINK: a decision triage flagged the current reasoning as flawed. Point out the specific flaw and re-derive the answer from scratch.';
+const ALTERNATIVE_HINT = 'ALTERNATIVE: a decision triage judged the current approach weak. Try a different approach or paradigm.';
+function coRefineHint(action) {
+    if (action === 'rethink')
+        return RETHINK_HINT;
+    if (action === 'alternative')
+        return ALTERNATIVE_HINT;
+    return '';
+}
 /** probe dumps are verbose LaTeX — the final call only needs the reasoning
  *  flavor + every probe's ANSWER line (which sits at the block tail). cut
  *  each block to head+tail so the re-sent thinkCtx shrinks ~3x without
@@ -447,6 +474,8 @@ export class Deepthink extends EventEmitter {
     _globalLogBridge;
     // trace + batch accounting
     _lastTrace;
+    _lastPlan;
+    _lastTriage;
     _activeCalls;
     _batch;
     static BrainMemory = Brain;
@@ -466,6 +495,8 @@ export class Deepthink extends EventEmitter {
         this.clientOptions = clientOptions || {};
         this.traceMode = extra.traceMode ?? 'flat';
         this._lastTrace = null;
+        this._lastPlan = null;
+        this._lastTriage = null;
         this._activeCalls = 0;
         this._batch = this._newBatch();
         // PQueue rejects 0/negative/NaN concurrency; those mean "unlimited"
@@ -505,6 +536,19 @@ export class Deepthink extends EventEmitter {
     }
     _log(level, source, msg) {
         this.emit('log', { level, source, msg, ts: Date.now() });
+    }
+    /** synthetic trace event for decision gates that are not LLM calls */
+    _traceNote(trace, phase, model, note, response = '') {
+        const t = trace instanceof TraceStore ? trace : null;
+        if (!t)
+            return;
+        try {
+            const id = t.begin({ phase, model, prompt: note.slice(0, 2000), concurrency: 1 });
+            t.end(id, { latencyMs: 0, status: 'ok', response: response.slice(0, 2000) });
+        }
+        catch {
+            // trace must never break the pipeline
+        }
     }
     _syncConcurrency() {
         if (this.concurrencyScaler) {
@@ -868,9 +912,42 @@ export class Deepthink extends EventEmitter {
             auditModel: this.auditModel
         });
     }
+    /** fast triage gate before the checker pass; null unless the model itself answered */
+    async _triageCheckPass(inputText, candidate, deterministicOk, deterministicDetail, opts) {
+        if (!hasDecisionSource(opts))
+            return null;
+        try {
+            const res = await triageCandidate({ problem: inputText, candidate, deterministicOk, deterministicDetail }, { model: opts.decisionModel, provider: opts.decisionProvider, signal: opts.signal, trace: opts._trace });
+            return isRealDecision(res) ? res : null;
+        }
+        catch {
+            return null;
+        }
+    }
     async runChecks(input, response, checksCount, opts = {}, groundTruth = null, sandboxPrefix = [], roster) {
         throwIfAborted(opts.signal);
         const inputText = messagesToText(input);
+        const deterministicOk = groundTruth ? groundTruth.sandboxValidated === true : null;
+        const gtText = groundTruth ? String(groundTruth.value).trim().slice(0, 60) : '';
+        const deterministicDetail = groundTruth
+            ? (groundTruth.sandboxValidated === true ? `deterministic sandbox value [${gtText}] verified` : `deterministic sandbox value [${gtText}] not cross-validated`)
+            : undefined;
+        const triage = await this._triageCheckPass(inputText, response, deterministicOk, deterministicDetail, opts);
+        throwIfAborted(opts.signal);
+        const realTriage = triage && isRealDecision(triage) ? triage : null;
+        this._lastTriage = realTriage;
+        const hint = coRefineHint(realTriage?.action);
+        opts._coRefineHint = hint;
+        // skip only on a real model accept with no failed deterministic check
+        if (realTriage && realTriage.shouldRunChecks === false && deterministicOk !== false) {
+            this._log('info', 'triage', `checks skipped: decision triage accepted the candidate (${realTriage.model}, soundness ${realTriage.soundness.toFixed(2)}, confidence ${realTriage.confidence.toFixed(2)})`);
+            this._traceNote(opts._trace, 'triage', realTriage.model, `checks skipped: soundness=${realTriage.soundness.toFixed(2)} confidence=${realTriage.confidence.toFixed(2)} deterministicOk=${String(deterministicOk)}`, response.slice(0, 1000));
+            return [];
+        }
+        if (realTriage && hint) {
+            this._log('info', 'triage', `decision triage action ${realTriage.action}: ${hint}`);
+            this._traceNote(opts._trace, 'triage', realTriage.model, `action=${realTriage.action} hint=${hint}`, response.slice(0, 1000));
+        }
         // checkStyle: 'full' = checker audits the whole draft; 'blind' (DEFAULT)
         // = checker sees ONLY the claimed answer and must re-derive it
         // (verifier-blind — fresh-context verifier subagents outperform
@@ -936,23 +1013,60 @@ export class Deepthink extends EventEmitter {
             }
         }
     }
+    /** effort=auto planning; any failure leaves depth/checks on legacy defaults */
+    async _planEffort(input, opts, trace) {
+        try {
+            return await planEffortConfig(input, {
+                decisionModel: opts.decisionModel,
+                decisionProvider: opts.decisionProvider,
+                trace,
+                signal: opts.signal
+            });
+        }
+        catch {
+            return null;
+        }
+    }
     async generate(input, opts = {}) {
         const type = opts.type ?? 'string';
-        const depth = opts.depth ?? 1;
-        const checks = opts.checks ?? 0;
         const onChunk = opts.onChunk ?? null;
-        const mergedOpts = { ...opts, type, depth };
-        throwIfAborted(mergedOpts.signal);
+        throwIfAborted(opts.signal);
         // per-generate batch stats so concurrent generate() calls never share a flush
         const batch = this._newBatch();
-        mergedOpts._batchStats = batch;
-        const brain = mergedOpts.humanBrain ? (mergedOpts._brain instanceof Brain ? mergedOpts._brain : new Brain()) : null;
         // trace: one store per generation, threaded through every call
-        const trace = (mergedOpts._trace instanceof TraceStore ? mergedOpts._trace : null) ?? new TraceStore(this.traceMode === 'off' ? 'off' : 'flat', 500);
-        mergedOpts._trace = trace;
+        const trace = (opts._trace instanceof TraceStore ? opts._trace : null) ?? new TraceStore(this.traceMode === 'off' ? 'off' : 'flat', 500);
         trace.markStart();
         const traceScope = trace.pushScope('generate');
         try {
+            this._lastPlan = null;
+            this._lastTriage = null;
+            let depth = opts.depth ?? 1;
+            let checks = opts.checks ?? 0;
+            let profile;
+            let probeDomains;
+            if (opts.effort === 'auto') {
+                const plan = await this._planEffort(input, opts, trace);
+                this._lastPlan = plan;
+                if (plan && isRealDecision(plan)) {
+                    depth = Math.max(depth, plan.recommendedDepth);
+                    checks = Math.max(checks, plan.recommendedChecks);
+                    if (opts.samplingProfile === undefined && plan.samplingProfile !== 'planning')
+                        profile = plan.samplingProfile;
+                    if (Array.isArray(plan.probeDomains) && plan.probeDomains.length && opts.probeDomains === undefined && opts.mctsDomains === undefined && opts.domains === undefined)
+                        probeDomains = plan.probeDomains;
+                }
+                this._traceNote(trace, 'plan', plan?.model ?? 'heuristic', `effort=auto backend=${plan?.backend ?? 'none'} difficulty=${plan?.difficulty ?? '-'} depth=${plan?.recommendedDepth ?? '-'} checks=${plan?.recommendedChecks ?? '-'}`, plan ? JSON.stringify({ difficulty: plan.difficulty, recommendedDepth: plan.recommendedDepth, recommendedChecks: plan.recommendedChecks, samplingProfile: plan.samplingProfile, probeDomains: plan.probeDomains, backend: plan.backend, fallbackUsed: plan.fallbackUsed }) : '');
+            }
+            const mergedOpts = {
+                ...opts,
+                type,
+                depth,
+                ...(profile ? { samplingProfile: profile } : {}),
+                ...(probeDomains ? { probeDomains } : {})
+            };
+            mergedOpts._batchStats = batch;
+            mergedOpts._trace = trace;
+            const brain = mergedOpts.humanBrain ? (mergedOpts._brain instanceof Brain ? mergedOpts._brain : new Brain()) : null;
             // autoChoose: tune sampling once per generate, not once per inner callChat
             if (mergedOpts.autoChoose) {
                 const picked = await this._chooseSampling(input, mergedOpts);
@@ -1445,7 +1559,8 @@ export class Deepthink extends EventEmitter {
                     break;
                 }
                 const gtReminder = gt?.sandboxValidated ? `GROUND TRUTH: The answer is [${gt.value}]. Do not recalculate.` : '';
-                const feedback = `${failed.length}/${checkerCount} checker(s) found issues:\n` + [...new Set(failed.map(f => f.feedback).filter(Boolean))].map((f, i) => `• ${i + 1}: ${f}`).join('\n') + gtReminder + '\n\nRevise your response to address all issues.';
+                const triageHint = mergedOpts._coRefineHint || '';
+                const feedback = `${failed.length}/${checkerCount} checker(s) found issues:\n` + [...new Set(failed.map(f => f.feedback).filter(Boolean))].map((f, i) => `• ${i + 1}: ${f}`).join('\n') + gtReminder + '\n\nRevise your response to address all issues.' + (triageHint ? `\n\n${triageHint}` : '');
                 const lastIsFeedback = convo.at(-1)?.role === 'user' && convo.at(-1).content.includes('checker(s) found issues');
                 convo = lastIsFeedback ? [...convo.slice(0, -1), { role: 'user', content: feedback }] : [...convo, { role: 'user', content: feedback }];
                 const isLast = iter === maxIter - 1;

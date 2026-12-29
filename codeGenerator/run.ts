@@ -11,6 +11,7 @@ import { FILE_BLOCK_PROMPT, parseFilesFromResponse, applyPatchBlocks, checkSynta
 import { tmpSuffix } from './sandbox.js';
 import { compareResults, runMCTSApproaches } from './python.js';
 import { log } from '../thinking/events.js';
+import { classifyComplexityDecision } from '../decision/router.js';
 
 export { compareResults };
 
@@ -654,6 +655,32 @@ async function oracleFixLoop(callChat: any, files: Record<string, string>, oracl
 // security + deployment agents (6-8 wasted LLM calls). only "large" tasks
 // get the full 12-step treatment.
 export async function classifyTaskComplexity(callChat: any, task: string, opts: any = {}): Promise<{ level: 'small' | 'medium' | 'large'; backend: boolean; frontend: boolean; packages: string[]; reason: string }> {
+  try {
+    const decision = await classifyComplexityDecision(task, {
+      model: opts.decisionModel,
+      provider: opts.decisionProvider,
+      signal: opts.signal,
+    });
+    if (
+      decision &&
+      decision.ok === true &&
+      decision.backend !== 'heuristic' &&
+      decision.fallbackUsed === false &&
+      decision.level === 'small' &&
+      decision.backendNeeded === false &&
+      decision.frontend === false
+    ) {
+      return {
+        level: 'small',
+        backend: false,
+        frontend: false,
+        packages: [],
+        reason: String(decision.reason || '').slice(0, 120) || 'decision model: small task',
+      };
+    }
+  } catch {
+    // decision gate is optional; the LLM classifier below stays the fallback
+  }
   try {
     const r = await callChat(
       [{ role: 'system', content:

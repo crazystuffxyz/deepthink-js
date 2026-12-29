@@ -1,4 +1,5 @@
 import type { EventEmitter } from 'node:events';
+import type { DecisionProviderName } from '../decision/schemas.js';
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 export interface Message {
     role: Role;
@@ -77,6 +78,9 @@ export interface DeepthinkOptions {
     onToken?: (e: TokenEvent) => void;
     signal?: AbortSignal;
     allowLocalFiles?: boolean;
+    effort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
+    decisionModel?: string;
+    decisionProvider?: DecisionProviderName;
     [k: string]: unknown;
 }
 export interface ResearchOptions extends DeepthinkOptions {

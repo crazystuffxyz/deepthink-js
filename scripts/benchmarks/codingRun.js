@@ -192,7 +192,7 @@ function loadDone() {
       lines.push([r.id, mode, m.pass ? 1 : 0, m.total, m.minAxis, ...(m.axes || [0, 0, 0, 0, 0]), m.html.length, m.ms, csvEscape(m.notes)].join(','));
     }
   }
-  fs.appendFileSync(CSV, lines.join('\n') + '\n', 'utf-8');
+  if (lines.length) fs.appendFileSync(CSV, lines.join('\n') + '\n', 'utf-8');
 
   // summary + table come from the FULL stored csv so a resumed run reports
   // the whole set, not only the rows it generated this time

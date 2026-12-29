@@ -150,7 +150,7 @@ function loadDone() {
     if (r.plain && !r.plain.error && !done.has(r.id + '|plain')) lines.push([r.id, r.kind, 'plain', csvEscape(r.plain.answer), csvEscape(r.gold), r.plainOk ? 1 : 0, r.plain.ms, r.plain.tokens, r.plain.calls ?? 1, csvEscape(r.plain.raw)].join(','));
     if (r.dt && !r.dt.error && !done.has(r.id + '|dt')) lines.push([r.id, r.kind, 'dt', csvEscape(r.dt.answer), csvEscape(r.gold), r.dtOk ? 1 : 0, r.dt.ms, r.dt.tokens, r.dt.calls ?? 1, csvEscape(r.dt.raw)].join(','));
   }
-  fs.appendFileSync(CSV, lines.join('\n') + '\n', 'utf-8');
+  if (lines.length) fs.appendFileSync(CSV, lines.join('\n') + '\n', 'utf-8');
 
   // summary from full csv (all completed rows) — the shared quote-aware parser
   const allRows = fs.readFileSync(CSV, 'utf-8').split('\n').slice(1).filter(Boolean).map((l) => {

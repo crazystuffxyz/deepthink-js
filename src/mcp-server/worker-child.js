@@ -113,6 +113,16 @@ async function handle(msg) {
 }
 
 let queue = Promise.resolve();
+function enqueue(line) {
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    reply({ id: null, ok: false, error: 'invalid json line' });
+    return;
+  }
+  queue = queue.then(() => handle(msg)).catch((e) => reply({ id: msg && msg.id, ok: false, error: e.message }));
+}
 process.stdin.setEncoding('utf8');
 let buf = '';
 process.stdin.on('data', (chunk) => {
@@ -121,15 +131,16 @@ process.stdin.on('data', (chunk) => {
   while ((idx = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, idx).trim();
     buf = buf.slice(idx + 1);
-    if (!line) continue;
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      reply({ id: null, ok: false, error: 'invalid json line' });
-      continue;
-    }
-    queue = queue.then(() => handle(msg)).catch((e) => reply({ id: msg && msg.id, ok: false, error: e.message }));
+    if (line) enqueue(line);
   }
 });
-process.stdin.on('end', () => process.exit(0));
+// stdin closed: let queued replies finish and stdout drain before exiting
+process.stdin.on('end', () => {
+  const tail = buf.trim();
+  buf = '';
+  if (tail) enqueue(tail);
+  queue.then(
+    () => realStdout('', () => process.exit(0)),
+    () => process.exit(0),
+  );
+});

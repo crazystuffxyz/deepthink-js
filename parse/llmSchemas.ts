@@ -202,6 +202,7 @@ export const VerifyResultSchema = z.object({
 export type VerifyResult = z.infer<typeof VerifyResultSchema>;
 
 export const SourceFidelityIssueSchema = z.object({
+  location: z.string().optional(),
   claimIndex: z.preprocess((v) => {
     if (v === null || v === undefined) return undefined;
     if (typeof v === 'number') return Number.isNaN(v) ? undefined : v;

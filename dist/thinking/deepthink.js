@@ -564,6 +564,9 @@ function throwIfAborted(signal) {
         throw makeAbortError();
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+function toTraceMode(v) {
+    return v === 'off' || v === 'flat' || v === 'hierarchical' || v === 'calls' ? v : 'flat';
+}
 export class Deepthink extends EventEmitter {
     model;
     auditModel;
@@ -599,7 +602,7 @@ export class Deepthink extends EventEmitter {
         this.apiKeys = Array.isArray(apiKeys) ? apiKeys.map(k => String(k).trim()).filter(Boolean) : [];
         this.currentKeyIndex = 0;
         this.clientOptions = clientOptions || {};
-        this.traceMode = extra.traceMode ?? 'flat';
+        this.traceMode = toTraceMode(extra.traceMode);
         this._lastTrace = null;
         this._lastPlan = null;
         this._lastTriage = null;
@@ -1159,7 +1162,7 @@ export class Deepthink extends EventEmitter {
         // per-generate batch stats so concurrent generate() calls never share a flush
         const batch = this._newBatch();
         // trace: one store per generation, threaded through every call
-        const trace = (opts._trace instanceof TraceStore ? opts._trace : null) ?? new TraceStore(this.traceMode === 'off' ? 'off' : 'flat', 500);
+        const trace = (opts._trace instanceof TraceStore ? opts._trace : null) ?? new TraceStore(this.traceMode, 500);
         trace.markStart();
         const traceScope = trace.pushScope('generate');
         try {

@@ -510,5 +510,89 @@ function check(name, cond, detail = '') {
   check('stale raw range does not reject quoted price', m.price === 217.55, `got ${m.price}`);
 }
 
+// ---- AUX-07: EPS % guard must slice harvestText, not the claims-only text ----
+{
+  const m = runQuantModel(['The beta is 1.87.'], ['EPS was 214.42% year over year in the latest report.']);
+  check('AUX-07 raw-summary EPS growth % rejected', m.eps === null, `got ${m.eps}`);
+  const ctl = runQuantModel(['The beta is 1.87.'], ['EPS came in at $6.53 for the year.']);
+  check('AUX-07 raw-summary EPS still harvested', ctl.eps === 6.53, `got ${ctl.eps}`);
+}
+
+// ---- AUX-08: 52-week range walks every match; a dated first hit must not hide the pair ----
+{
+  const m = runQuantModel([
+    'NVDA is trading at $8.00.',
+    '52-week range as of 2026-08-10: $164.07 to $236.54.',
+  ]);
+  check('AUX-08 dated 52-week range rejects glitched $8 quote', m.price == null || m.price > 150, `got ${m.price}`);
+  check('AUX-08 priceSource names 52-week rejection', /52-week/.test(m.priceSource || ''), m.priceSource);
+
+  const m2 = runQuantModel([
+    'NVDA is trading at $8.00.',
+    '52-week range as of 2026-08-10 is between 2026 and 2027.',
+    'The 52-week range: $164.07 to $236.54.',
+  ]);
+  check('AUX-08 valid range found after garbage first match', m2.price == null || m2.price > 150, `got ${m2.price}`);
+  check('AUX-08 second priceSource names 52-week rejection', /52-week/.test(m2.priceSource || ''), m2.priceSource);
+}
+
+// ---- AUX-09: volatility drag / implied volatility never feed sigma ----
+{
+  const drag = runQuantModel(['The volatility drag is 6.7%.', 'Annualized volatility is 36.7%.', 'The beta is 1.87.']);
+  check('AUX-09 drag skipped, annualized volatility used', Math.abs(drag.sigma - 0.367) < 1e-9, `got ${drag.sigma}`);
+  const imp = runQuantModel(['Implied volatility of 45% in the options market.', 'Annualized volatility is 36.7%.']);
+  check('AUX-09 implied skipped, annualized volatility used', Math.abs(imp.sigma - 0.367) < 1e-9, `got ${imp.sigma}`);
+  const dragOnly = runQuantModel(['The volatility drag is 6.7%.', 'The beta is 1.87.']);
+  check('AUX-09 drag-only falls back to beta-based vol', Math.abs(dragOnly.sigma - 1.87 * 0.18) < 1e-9, `got ${dragOnly.sigma}`);
+  check('AUX-09 drag-only section says beta-based estimate', dragOnly.inputs.some((s) => s.includes('beta-based estimate')), dragOnly.inputs.join(' | '));
+  const impOnly = runQuantModel(['Implied volatility of 45% in the options market.', 'The beta is 1.87.']);
+  check('AUX-09 implied-only falls back to beta-based vol', Math.abs(impOnly.sigma - 1.87 * 0.18) < 1e-9, `got ${impOnly.sigma}`);
+}
+
+// ---- AUX-10: no double-dollar $$ LaTeX and no $n/a in the quant section ----
+{
+  const full = runQuantModel([
+    'NVDA stock price is $217.55.',
+    'Diluted EPS for fiscal year 2026 stood at $6.53.',
+    'Revenue grew 50% year over year.',
+    'NVDA beta is 1.87.',
+    'NVDA volatility is 40.1%.',
+    'risk-free rate 4.2%, equity risk premium 5.5%',
+  ]);
+  check('AUX-10 section has no $$ anywhere', !full.section.includes('$$'), full.section);
+  check('AUX-10 expected price is single-$', full.section.includes(`= $${full.expectedPrice.toFixed(2)}.`), full.section);
+  check('AUX-10 1-day 95% VaR single-$', full.section.includes(`= $${full.var95_1d.toFixed(2)} (`), full.section);
+  check('AUX-10 1-day 99% VaR single-$', full.section.includes(`= $${full.var99_1d.toFixed(2)};`), full.section);
+  check('AUX-10 1-year 95% VaR single-$', full.section.includes(`= $${full.var95_1y.toFixed(2)}.`), full.section);
+
+  const none = runQuantModel([
+    'Diluted EPS for fiscal year 2026 stood at $6.53.',
+    'Revenue grew 50% year over year.',
+    'NVDA beta is 1.87.',
+    'NVDA volatility is 40.1%.',
+  ]);
+  check('AUX-10 null expected price renders = n/a', none.section.includes('= n/a.'), none.section);
+  check('AUX-10 no $n/a when values are null', !none.section.includes('$n/a'), none.section);
+  check('AUX-10 null section has no $$', !none.section.includes('$$'), none.section);
+}
+
+// ---- AUX-06 + AUX-18: conformance sweep guards and span-targeted replacement ----
+{
+  const q = { ok: true, price: 1217.55, eps: 6.53, beta: 1.87, sigma: 0.367, costOfEquity: 0.1449, intrinsicValue: 1256.65, expectedPrice: 258.87, expectedLogReturn: 0.077, expectedReturn: 0.1449, sharpe: 0.28, var95_1d: 8.52, var99_1d: 12.05, var95_1y: 135.24 };
+  const a = quantConformanceRepair('EPS growth of 5.00 % year over year.', q);
+  check('AUX-06 EPS growth with space before % untouched', a === 'EPS growth of 5.00 % year over year.', a);
+  const b = quantConformanceRepair('EPS of $1,300.00% was reported.', q);
+  check('AUX-06 comma EPS followed by % untouched', b === 'EPS of $1,300.00% was reported.', b);
+  const c = quantConformanceRepair('The current market price is $1,217.50 per share.', q);
+  check('AUX-06 price comma style preserved', c === 'The current market price is $1,217.55 per share.', c);
+  const d = quantConformanceRepair('Diluted EPS of $1,300.00 was reported for the year.', q);
+  check('AUX-06 comma EPS rewritten to engine EPS', d.includes('EPS of $6.53'), d);
+  const e = quantConformanceRepair('Sharpe ratio against a 14.5% cost of equity is 0.36.', q);
+  check('AUX-18 Sharpe leaves the unrelated 14.5% alone', e.includes('14.5% cost of equity'), e);
+  check('AUX-18 Sharpe rewrites the ratio after "is"', e === 'Sharpe ratio against a 14.5% cost of equity is 0.28.', e);
+  const f = quantConformanceRepair('The expected price in 2027 of $254.71 is based on GBM.', q);
+  check('AUX-18 expected price skips the year token', f === 'The expected price in 2027 of $258.87 is based on GBM.', f);
+}
+
 console.log(`\nquantEngine: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

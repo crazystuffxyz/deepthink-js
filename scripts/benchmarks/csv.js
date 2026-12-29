@@ -18,6 +18,7 @@ export function parseCsvLine(line) {
   const out = [];
   let cur = '';
   let inQ = false;
+  let atStart = true;
   for (let i = 0; i < l.length; i++) {
     const ch = l[i];
     if (inQ) {
@@ -25,9 +26,17 @@ export function parseCsvLine(line) {
         if (l[i + 1] === '"') { cur += '"'; i++; }
         else inQ = false;
       } else cur += ch;
-    } else if (ch === '"') inQ = true;
-    else if (ch === ',') { out.push(cur); cur = ''; }
-    else cur += ch;
+    } else if (ch === '"' && atStart) {
+      inQ = true;
+      atStart = false;
+    } else if (ch === ',') {
+      out.push(cur);
+      cur = '';
+      atStart = true;
+    } else {
+      cur += ch;
+      atStart = false;
+    }
   }
   out.push(cur);
   return out;

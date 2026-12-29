@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import PQueue from 'p-queue';
 import { compareResults } from '../codeGenerator/run.js';
 import { TraceStore } from './trace.js';
+import type { TraceMode } from './trace.js';
 import { AdaptiveConcurrency } from './concurrency.js';
 import type { EffortPlan, CheckTriage } from '../decision/router.js';
 import type { DecisionProviderName } from '../decision/schemas.js';
@@ -247,7 +248,7 @@ export declare class Deepthink extends EventEmitter {
     clientOptions: Record<string, unknown>;
     limiter: PQueue;
     concurrencyScaler: AdaptiveConcurrency | null;
-    traceMode: string;
+    traceMode: TraceMode;
     _keyFailures: Map<string, {
         count: number;
         quarantineUntil: number;

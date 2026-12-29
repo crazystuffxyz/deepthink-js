@@ -136,6 +136,7 @@ export declare const VerifyResultSchema: z.ZodObject<{
 }, z.core.$strip>;
 export type VerifyResult = z.infer<typeof VerifyResultSchema>;
 export declare const SourceFidelityIssueSchema: z.ZodObject<{
+    location: z.ZodOptional<z.ZodString>;
     claimIndex: z.ZodPreprocess<z.ZodOptional<z.ZodNumber>, unknown>;
     severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
@@ -146,6 +147,7 @@ export declare const SourceFidelityIssueSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const SourceFidelitySchema: z.ZodObject<{
     issues: z.ZodDefault<z.ZodArray<z.ZodObject<{
+        location: z.ZodOptional<z.ZodString>;
         claimIndex: z.ZodPreprocess<z.ZodOptional<z.ZodNumber>, unknown>;
         severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
             [x: string]: string;

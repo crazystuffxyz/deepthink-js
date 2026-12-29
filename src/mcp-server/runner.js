@@ -37,9 +37,16 @@ function missingDirs(dir) {
   return out.reverse();
 }
 
+// Number(null) and Number("") are 0, so only take real numbers and numeric strings
 function toInt(v) {
-  const n = Number(v);
-  return Number.isFinite(n) ? Math.trunc(n) : null;
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+  return null;
 }
 
 // split a command line into argv, honoring single/double quotes
@@ -937,11 +944,49 @@ async function deepthink_ai_analyze(args, ctx) {
   }
 }
 
+// '/' is legal base64, so path checks run before the base64 shape check
+function isRawBase64(s) {
+  return s.length > 0 && s.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(s);
+}
+
+function looksPathOrUrl(s) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return true;
+  if (/^[\\~.]/.test(s)) return true;
+  if (s.includes('\\')) return true;
+  return s.includes('/') && !isRawBase64(s);
+}
+
+function sniffImageMime(b64) {
+  const head = Buffer.from(b64.slice(0, 32), 'base64');
+  if (head.length >= 8 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) return 'image/png';
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg';
+  if (head.length >= 6 && head.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
+  if (head.length >= 12 && head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  if (head.length >= 2 && head[0] === 0x42 && head[1] === 0x4d) return 'image/bmp';
+  if (head.length >= 4 && ((head[0] === 0x49 && head[1] === 0x49 && head[2] === 0x2a) || (head[0] === 0x4d && head[1] === 0x4d && head[2] === 0x00 && head[3] === 0x2a))) return 'image/tiff';
+  const headText = head.subarray(0, 16).toString('latin1').trimStart().toLowerCase();
+  if (headText.startsWith('<svg') || headText.startsWith('<?xml')) return 'image/svg+xml';
+  return '';
+}
+
 async function deepthink_analyze_image(args, ctx) {
   const { base64, question, model = 'llava' } = args;
   if (!base64) return { ok: false, error: 'analyze_image: "base64" is required' };
+  if (typeof base64 !== 'string') return { ok: false, error: 'analyze_image: "base64" must be a string' };
+  const raw = base64.trim();
+  let source;
+  if (/^data:/i.test(raw)) {
+    if (!/^data:image\//i.test(raw)) return { ok: false, error: 'analyze_image: "base64" data URI must be an image' };
+    source = raw;
+  } else {
+    if (looksPathOrUrl(raw)) return { ok: false, error: 'analyze_image: "base64" must be base64 image data, not a file path or URL' };
+    if (!isRawBase64(raw)) return { ok: false, error: 'analyze_image: "base64" is not valid base64 image data' };
+    const mime = sniffImageMime(raw);
+    if (!mime && raw.includes('/')) return { ok: false, error: 'analyze_image: "base64" looks like a file path, not image data' };
+    source = `data:${mime || 'image/png'};base64,${raw}`;
+  }
   try {
-    const response = await ctx.engine.describe([base64], { model, prompt: question || 'What do you see in this image?' });
+    const response = await ctx.engine.describe([source], { model, prompt: question || 'What do you see in this image?' });
     return { ok: true, analysis: response };
   } catch (e) {
     return { ok: false, error: e.message };

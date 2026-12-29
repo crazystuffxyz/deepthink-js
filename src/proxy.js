@@ -73,10 +73,11 @@ function systemOf(messages) {
   return messages.filter((m) => m.role === 'system').map((m) => textOf(m.content)).join('\n\n');
 }
 
-function clampNum(v, fallback, min, max) {
-  let n = Number(v);
-  if (!Number.isFinite(n)) n = Number(fallback);
-  if (!Number.isFinite(n)) return min;
+function clampNum(v, fallback, dflt, min, max) {
+  const num = (x) => (typeof x === 'number' || (typeof x === 'string' && x.trim() !== '') ? Number(x) : NaN);
+  let n = num(v);
+  if (!Number.isFinite(n)) n = num(fallback);
+  if (!Number.isFinite(n)) n = dflt;
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 

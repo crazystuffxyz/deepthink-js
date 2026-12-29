@@ -23,6 +23,7 @@ import { PYTHON_BIN } from '../codeGenerator/python.js';
 import { compareResults } from '../codeGenerator/run.js';
 import { globalEmitter } from './events.js';
 import { TraceStore } from './trace.js';
+import type { TraceMode } from './trace.js';
 import { AdaptiveConcurrency, isRateLimitError, isTimeoutError } from './concurrency.js';
 import { loadImages, describeImages, looksVisionCapable } from './images.js';
 import { planEffortConfig, triageCandidate } from '../decision/router.js';
@@ -675,6 +676,10 @@ function throwIfAborted(signal?: AbortSignal): void {
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+function toTraceMode(v: unknown): TraceMode {
+  return v === 'off' || v === 'flat' || v === 'hierarchical' || v === 'calls' ? v : 'flat';
+}
+
 export class Deepthink extends EventEmitter {
   model: string;
   auditModel: string;
@@ -683,7 +688,7 @@ export class Deepthink extends EventEmitter {
   clientOptions: Record<string, unknown>;
   limiter: PQueue;
   concurrencyScaler: AdaptiveConcurrency | null;
-  traceMode: string;
+  traceMode: TraceMode;
   _keyFailures: Map<string, { count: number; quarantineUntil: number }>;
   _keyMutex: Async;
   _globalLogBridge: (e: LogEvent) => void;
@@ -711,7 +716,7 @@ export class Deepthink extends EventEmitter {
     this.apiKeys = Array.isArray(apiKeys) ? apiKeys.map(k => String(k).trim()).filter(Boolean) : [];
     this.currentKeyIndex = 0;
     this.clientOptions = clientOptions || {};
-    this.traceMode = extra.traceMode ?? 'flat';
+    this.traceMode = toTraceMode(extra.traceMode);
     this._lastTrace = null;
     this._lastPlan = null;
     this._lastTriage = null;
@@ -1258,7 +1263,7 @@ export class Deepthink extends EventEmitter {
     const batch = this._newBatch();
 
     // trace: one store per generation, threaded through every call
-    const trace = (opts._trace instanceof TraceStore ? opts._trace : null) ?? new TraceStore(this.traceMode === 'off' ? 'off' : 'flat', 500);
+    const trace = (opts._trace instanceof TraceStore ? opts._trace : null) ?? new TraceStore(this.traceMode, 500);
     trace.markStart();
     const traceScope = trace.pushScope('generate');
     try {

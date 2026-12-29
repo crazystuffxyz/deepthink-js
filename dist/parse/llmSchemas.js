@@ -159,6 +159,7 @@ export const VerifyResultSchema = z.object({
     correction: z.preprocess((v) => (v == null || typeof v === 'string' ? v : String(v)), z.string().nullable().optional())
 });
 export const SourceFidelityIssueSchema = z.object({
+    location: z.string().optional(),
     claimIndex: z.preprocess((v) => {
         if (v === null || v === undefined)
             return undefined;

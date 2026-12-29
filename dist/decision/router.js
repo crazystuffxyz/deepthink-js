@@ -1,0 +1,904 @@
+// decision/router.ts
+// effort planning and fast decision gates built on batched System One calls.
+import { decide } from './client.js';
+import { entropyOf, withOther } from './schemas.js';
+export const PROBE_DOMAINS = [
+    'algebra',
+    'number_theory',
+    'geometry',
+    'combinatorics',
+    'probability',
+    'calculus',
+    'logic',
+    'algorithms',
+    'data_structures',
+    'linear_algebra',
+    'physics',
+    'statistics',
+];
+const DOMAIN_LABELS = {
+    algebra: 'algebra',
+    number_theory: 'number theory',
+    geometry: 'geometry',
+    combinatorics: 'combinatorics',
+    probability: 'probability',
+    calculus: 'calculus',
+    logic: 'logic',
+    algorithms: 'algorithms',
+    data_structures: 'data structures',
+    linear_algebra: 'linear algebra',
+    physics: 'physics',
+    statistics: 'statistics',
+};
+const MATH_DOMAINS = new Set([
+    'algebra',
+    'number_theory',
+    'geometry',
+    'combinatorics',
+    'probability',
+    'calculus',
+    'linear_algebra',
+    'statistics',
+]);
+const DEPTH_BY_DIFF = [0, 1, 2, 3, 3];
+const CHECKS_BY_DIFF = [0, 1, 2, 3, 4];
+const TASK_KINDS = [
+    'factual_qa',
+    'math_numeric',
+    'math_proof',
+    'coding',
+    'algorithmic',
+    'research_synthesis',
+    'logic_puzzle',
+    'creative',
+    'multimodal',
+    'other',
+];
+const PROOF_HINT_RE = /prove |show that|determine all|find all/i;
+const STATE_MAX_CHARS = 8000;
+function clamp(n, lo, hi) {
+    if (!Number.isFinite(n))
+        return lo;
+    return n < lo ? lo : n > hi ? hi : n;
+}
+function isObj(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+function str(v) {
+    if (typeof v === 'string')
+        return v;
+    if (v === null || v === undefined)
+        return '';
+    try {
+        return JSON.stringify(v) ?? String(v);
+    }
+    catch {
+        return String(v);
+    }
+}
+function messageContentText(content) {
+    if (typeof content === 'string')
+        return content;
+    if (Array.isArray(content)) {
+        const parts = [];
+        for (const part of content) {
+            if (typeof part === 'string')
+                parts.push(part);
+            else if (isObj(part) && typeof part.text === 'string')
+                parts.push(part.text);
+            else if (part !== null && part !== undefined)
+                parts.push(str(part));
+        }
+        return parts.join('\n');
+    }
+    if (content === null || content === undefined)
+        return '';
+    return str(content);
+}
+function messagesToText(list) {
+    const lines = [];
+    for (const item of list) {
+        if (!isObj(item) || typeof item.role !== 'string' || !('content' in item))
+            return null;
+        lines.push(`${item.role}: ${messageContentText(item.content)}`);
+    }
+    return lines.join('\n');
+}
+function inputToText(input) {
+    if (typeof input === 'string')
+        return input;
+    if (input === null || input === undefined)
+        return '';
+    if (Array.isArray(input)) {
+        const msg = messagesToText(input);
+        if (msg !== null)
+            return msg;
+    }
+    else if (isObj(input) && Array.isArray(input.messages)) {
+        const msg = messagesToText(input.messages);
+        if (msg !== null) {
+            const rest = {};
+            for (const k of Object.keys(input)) {
+                if (k !== 'messages')
+                    rest[k] = input[k];
+            }
+            return Object.keys(rest).length ? `${msg}\n${str(rest)}` : msg;
+        }
+    }
+    return str(input);
+}
+function trimMiddle(text, max) {
+    if (text.length <= max)
+        return text;
+    const marker = '\n... (middle trimmed) ...\n';
+    const keep = Math.max(0, max - marker.length);
+    const head = Math.ceil(keep * 0.6);
+    const tail = keep - head;
+    return text.slice(0, head) + marker + (tail > 0 ? text.slice(text.length - tail) : '');
+}
+function decisionState(text, max = STATE_MAX_CHARS) {
+    const trimmed = trimMiddle(text, max);
+    return trimmed.trim().length ? trimmed : '(empty input)';
+}
+function noulQuestion(id, instructions) {
+    return { id, type: 'noul', instructions, criteria: { false: 'No', true: 'Yes' } };
+}
+function choiceQuestion(id, instructions, criteria) {
+    return { id, type: 'choice', instructions, criteria: withOther(criteria) };
+}
+const DIFFICULTY_LEVELS = [
+    'trivial: a one-step fact or simple lookup',
+    'easy: straightforward with one standard technique',
+    'moderate: multi-step reasoning or a combination of techniques',
+    'hard: deep multi-step reasoning or a specialized technique',
+    'extreme: research-level or very complex reasoning',
+];
+const TASK_KIND_OPTIONS = {
+    factual_qa: 'a factual question or lookup',
+    math_numeric: 'compute or find a numeric answer',
+    math_proof: 'prove or disprove a mathematical statement',
+    coding: 'write, debug, or explain code',
+    algorithmic: 'design or analyze an algorithm or data structure',
+    research_synthesis: 'synthesize information from multiple sources',
+    logic_puzzle: 'a logic puzzle or constraint satisfaction problem',
+    creative: 'creative writing or open-ended generation',
+    multimodal: 'involves images or other media',
+};
+const DEPTH_OPTIONS = {
+    d0: 'answer directly with no extra thinking depth',
+    d1: 'one short reasoning pass',
+    d2: 'deep multi-step reasoning with probing',
+    d3: 'maximum reasoning depth with multiple probes',
+};
+const CHECKS_OPTIONS = {
+    c0: 'no verification checks needed',
+    c1: 'one quick verification pass',
+    c2: 'a couple of verification checks',
+    c3: 'several thorough verification checks',
+    c4: 'maximum verification with multiple independent checkers',
+};
+const PROFILE_OPTIONS = {
+    verify: 'checking or verifying an existing answer',
+    code: 'code generation or editing',
+    json: 'structured JSON output',
+    reasoning: 'step-by-step reasoning',
+    creative: 'open-ended creative writing',
+};
+const SAMPLING_PROFILES = ['code', 'json', 'creative', 'reasoning', 'verify', 'planning'];
+export function buildPlanQuestions() {
+    const qs = [
+        { id: 'difficulty', type: 'score', instructions: 'How difficult is this task overall?', criteria: DIFFICULTY_LEVELS.slice() },
+        choiceQuestion('task_kind', 'Which kind of task is this?', TASK_KIND_OPTIONS),
+        noulQuestion('needs_code_sandbox', 'Would solving this task reliably benefit from running code in a sandbox (calculations, search, simulation, or testing)?'),
+        noulQuestion('needs_parallel_compute', 'Would solving this task benefit from parallel compute, such as many independent subproblems or brute-force search?'),
+        noulQuestion('is_proof', 'Is this a mathematical proof problem (proving, disproving, or showing a statement holds for all cases)?'),
+        noulQuestion('is_decomposable', 'Can this task be split into independent subproblems that can be worked separately?'),
+        choiceQuestion('recommended_depth', 'How much extra thinking depth does this task need?', DEPTH_OPTIONS),
+        choiceQuestion('recommended_checks', 'How many verification checks does this task need?', CHECKS_OPTIONS),
+        choiceQuestion('sampling_profile', 'Which sampling profile fits the final answer best?', PROFILE_OPTIONS),
+    ];
+    for (const d of PROBE_DOMAINS) {
+        qs.push(noulQuestion(`dom_${d}`, `Would solving this problem depend primarily on ${DOMAIN_LABELS[d] ?? d} reasoning?`));
+    }
+    return qs;
+}
+function choiceKey(ans) {
+    if (ans && ans.type === 'choice' && typeof ans.choice === 'string')
+        return ans.choice;
+    return '';
+}
+function noulProb(ans, fallback = 0) {
+    if (ans && ans.type === 'noul' && typeof ans.noul === 'number' && Number.isFinite(ans.noul)) {
+        return clamp(ans.noul, 0, 1);
+    }
+    return fallback;
+}
+function scoreValue(ans) {
+    if (ans && ans.type === 'score' && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
+        return ans.score;
+    }
+    return null;
+}
+function simpsonConfidence(probs) {
+    const vals = Object.values(probs).filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const n = vals.length;
+    if (n <= 1)
+        return n === 1 ? 1 : 0;
+    const sumSq = vals.reduce((s, v) => s + v * v, 0);
+    return clamp((sumSq - 1 / n) / (1 - 1 / n), 0, 1);
+}
+function answerConfidence(ans) {
+    if (!ans)
+        return 0;
+    if (ans.type === 'noul') {
+        const p = clamp(ans.noul, 0, 1);
+        return Math.max(p, 1 - p);
+    }
+    if (typeof ans.confidence === 'number' && Number.isFinite(ans.confidence))
+        return clamp(ans.confidence, 0, 1);
+    if (ans.probabilities && Object.keys(ans.probabilities).length)
+        return simpsonConfidence(ans.probabilities);
+    return 0;
+}
+function answerEntropy(ans) {
+    if (!ans)
+        return 1;
+    if (ans.type === 'noul')
+        return 0;
+    if (ans.probabilities && Object.keys(ans.probabilities).length)
+        return entropyOf(ans.probabilities);
+    return clamp(1 - answerConfidence(ans), 0, 1);
+}
+const DOMAIN_KEYWORD_SOURCES = {
+    algebra: '\\b(algebra\\w*|polynomial\\w*|quadratic|equations?|inequalit\\w*|systems? of equations?|solve for|factoriz\\w*|remainder theorem)\\b',
+    number_theory: '\\b(number theory|primes?|integers?|divisib\\w*|divisors?|modulo|gcd|lcm|coprime|congruen\\w*|remainders?|diophantine|perfect squares?)\\b',
+    geometry: '\\b(geometry|triangles?|circles?|angles?|polygons?|radius|diameter|perimeter|area|volume|sphere|cylinder|cube|coordinates?|parallel lines?|perpendicular|inscribed|circumscribed)\\b',
+    combinatorics: '\\b(combinatori\\w*|permutations?|combinations?|binomial|arrangements?|how many ways|pigeonhole|inclusion[- ]exclusion|graph theory|subsets?|counting)\\b',
+    probability: '\\b(probabilit\\w*|chance|random\\w*|expected value|expectation|dice|coin|flips?|distributions?|odds|likelihood|independent events?)\\b',
+    calculus: '\\b(calculus|derivatives?|differentiat\\w*|integrals?|integrat\\w*|limits?|converge\\w*|diverge\\w*|continuity|continuous|differential equations?|taylor series)\\b',
+    logic: '\\b(logic|logical|propositions?|truth[- ]tellers?|liars?|knights and knaves|riddles?|puzzles?|deduc\\w*|syllogism|satisfiab\\w*|boolean|implication|tautolog\\w*)\\b',
+    algorithms: '\\b(algorithms?|complexity|big[- ]?o|dynamic programming|greedy|shortest path|sorting|binary search|divide and conquer|graph traversal|bfs|dfs|dijkstra|backtracking)\\b',
+    data_structures: '\\b(data structures?|arrays?|linked lists?|heaps?|stacks?|queues?|hash tables?|hash maps?|tries?|binary trees?|binary search trees?|balanced trees?|graphs?|vertices|edges)\\b',
+    linear_algebra: '\\b(linear algebra|matrices|matrix|determinants?|eigenvalues?|eigenvectors?|eigen\\w*|vector spaces?|vectors?|linear systems?|rank of|orthogonal|diagonaliz\\w*)\\b',
+    physics: '\\b(physics|velocity|acceleration|forces?|energy|energies|momentum|quantum|relativity|circuits?|voltage|resistance|frequency|wavelength|thermodynamics?)\\b',
+    statistics: '\\b(statistics?|statistical|median|variance|standard deviation|regression|hypothesis tests?|confidence intervals?|correlation|p[- ]value|bayesian|bayes|sampling distribution)\\b',
+};
+function keywordDomains(text, max) {
+    if (!text || max <= 0)
+        return [];
+    const hits = [];
+    for (const d of PROBE_DOMAINS) {
+        const src = DOMAIN_KEYWORD_SOURCES[d];
+        if (!src)
+            continue;
+        const m = text.match(new RegExp(src, 'gi'));
+        if (m && m.length)
+            hits.push({ d, n: m.length });
+    }
+    hits.sort((a, b) => b.n - a.n || PROBE_DOMAINS.indexOf(a.d) - PROBE_DOMAINS.indexOf(b.d));
+    return hits.slice(0, max).map((h) => h.d);
+}
+function heuristicDomains(text, max) {
+    const kw = keywordDomains(text, max);
+    if (kw.length)
+        return kw;
+    return PROBE_DOMAINS.slice(0, Math.min(2, max));
+}
+function domainsFromAnswers(answers, text, max) {
+    const hits = [];
+    for (const d of PROBE_DOMAINS) {
+        const ans = answers[`dom_${d}`];
+        if (ans && ans.type === 'noul' && typeof ans.noul === 'number' && Number.isFinite(ans.noul) && ans.noul >= 0.5) {
+            hits.push({ d, p: clamp(ans.noul, 0, 1) });
+        }
+    }
+    if (hits.length) {
+        hits.sort((a, b) => b.p - a.p || PROBE_DOMAINS.indexOf(a.d) - PROBE_DOMAINS.indexOf(b.d));
+        return hits.slice(0, max).map((h) => h.d);
+    }
+    return heuristicDomains(text, max);
+}
+function parseLevelChoice(key, prefix, cap) {
+    const m = new RegExp(`^${prefix}(\\d+)$`).exec(key);
+    if (!m)
+        return null;
+    const n = Number(m[1]);
+    if (!Number.isFinite(n))
+        return null;
+    return clamp(Math.floor(n), 0, cap);
+}
+function normalizeTaskKind(key) {
+    return TASK_KINDS.includes(key) ? key : 'other';
+}
+function normalizeProfile(key) {
+    return SAMPLING_PROFILES.includes(key) ? key : 'reasoning';
+}
+function samplingProfileFor(taskKind) {
+    if (taskKind === 'coding' || taskKind === 'algorithmic')
+        return 'code';
+    if (taskKind === 'creative')
+        return 'creative';
+    return 'reasoning';
+}
+const PROOF_KIND_RE = /prove |show that|determine all|find all|disprove|\bfor (?:all|every|each)\b|\bmust be\b/i;
+const CODE_KIND_RE = /\b(code|coding|program|programming|function|script|javascript|typescript|python|java|c\+\+|rust|sql|regex|api|endpoint|class|method|bug|debug|compile|refactor|implement|npm|node(?:\.js)?|react|html|css|frontend|backend)\b/i;
+const LOGIC_KIND_RE = /\b(logic puzzle|riddle|knights and knaves|truth[- ]teller|liar|sudoku|logic grid|constraint satisfaction|satisfiability|deduce who)\b/i;
+const ALGO_KIND_RE = /\b(algorithms?|complexity|big[- ]?o|dynamic programming|shortest path|graph traversal|data structures?|binary search|sorting)\b/i;
+const MATH_KIND_RE = /\b(compute|calculate|evaluate|solve|simplify|integral|derivative|limit|probability|percent\w*|equations?|polynomial|prime|factorial|modulo|divisib\w*|gcd|lcm|matrix|determinant|eigen\w*|triangles?|circles?|area|volume|perimeter|combinatori\w*|permutation|combination|expectation|variance|median)\b|[0-9]\s*[+\-*/^=<>]\s*[0-9]|\$[^$]{2,}\$/i;
+const RESEARCH_KIND_RE = /\b(research|survey|literature review|sources?|citations?|cite|market analysis|industry|competitive landscape|report on|summari[sz]e (?:the )?(?:paper|papers|sources|articles|findings)|latest news)\b/i;
+const CREATIVE_KIND_RE = /\b(write (?:a|an) (?:poem|story|essay|song|speech|email|letter|haiku|script|dialogue)|creative|poem|haiku|fiction|slogan|tagline|brainstorm names)\b/i;
+const MULTIMODAL_KIND_RE = /\b(image|photo|picture|screenshot|diagram|attached file)\b/i;
+function classifyTaskKindHeuristic(text) {
+    if (PROOF_KIND_RE.test(text))
+        return 'math_proof';
+    if (CODE_KIND_RE.test(text))
+        return 'coding';
+    if (LOGIC_KIND_RE.test(text))
+        return 'logic_puzzle';
+    if (ALGO_KIND_RE.test(text))
+        return 'algorithmic';
+    if (MATH_KIND_RE.test(text))
+        return 'math_numeric';
+    if (RESEARCH_KIND_RE.test(text))
+        return 'research_synthesis';
+    if (CREATIVE_KIND_RE.test(text))
+        return 'creative';
+    if (MULTIMODAL_KIND_RE.test(text))
+        return 'multimodal';
+    return 'factual_qa';
+}
+const MATH_SYMBOL_RE = /[=∫∑√∏π∞≤≥≠±]|\\frac|\\sum|\\int|\\sqrt|\b(integers?|primes?|modulo|divisib\w*|polynomial|combinatori\w*|probability|expectation|integral|derivative|determinant|eigen\w*|permutation|triangles?|convex|diophantine)\b/i;
+const MULTISTEP_RE = /\b(step[- ]by[- ]step|multi[- ]step|first .{0,40} then|derive|prove|show that|determine all|find all|optimi[sz]e|analy[sz]e|design|explain why|justify|verify)\b/i;
+function heuristicDifficulty(text, isProof) {
+    let s = 0;
+    if (text.length > 400)
+        s++;
+    if (text.length > 1500)
+        s++;
+    if (isProof)
+        s++;
+    if (MATH_SYMBOL_RE.test(text))
+        s++;
+    if (MULTISTEP_RE.test(text))
+        s++;
+    return clamp(s, 0, 4);
+}
+function heuristicToolTokens(name) {
+    return name
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean);
+}
+export function heuristicPlanConfig(inputText) {
+    const text = typeof inputText === 'string' ? inputText : inputToText(inputText);
+    const taskKind = classifyTaskKindHeuristic(text);
+    const isProof = taskKind === 'math_proof' || PROOF_HINT_RE.test(text);
+    const difficulty = heuristicDifficulty(text, isProof);
+    const probeDomains = heuristicDomains(text, 4);
+    const isDecomposable = /\b(step[- ]by[- ]step|multi[- ]part|several parts|each of|for each|break (?:it |this )?down|all cases|enumerate all|compare)\b/i.test(text) ||
+        text.length > 1500;
+    const mathDomain = probeDomains.some((d) => MATH_DOMAINS.has(d));
+    const needsCodeSandbox = taskKind === 'math_numeric' ||
+        taskKind === 'coding' ||
+        taskKind === 'algorithmic' ||
+        (difficulty >= 2 && mathDomain) ||
+        /\b(compute|calculate|sum|simulate|count)\b/i.test(text);
+    const needsParallelCompute = /\b(brute[- ]?force|enumerate all|all permutations|monte carlo|simulate (?:many|thousands|millions)|parallel)\b/i.test(text) ||
+        (isDecomposable && difficulty >= 2);
+    let recommendedDepth = DEPTH_BY_DIFF[difficulty] ?? 0;
+    if (isProof)
+        recommendedDepth = Math.max(recommendedDepth, 2);
+    const recommendedChecks = CHECKS_BY_DIFF[difficulty] ?? 0;
+    return {
+        ok: true,
+        backend: 'heuristic',
+        model: 'heuristic',
+        fallbackUsed: true,
+        cached: false,
+        latencyMs: 0,
+        difficulty,
+        taskKind,
+        needsCodeSandbox,
+        needsParallelCompute,
+        isProof,
+        isDecomposable,
+        recommendedDepth: clamp(recommendedDepth, 0, 3),
+        recommendedChecks: clamp(recommendedChecks, 0, 4),
+        samplingProfile: samplingProfileFor(taskKind),
+        probeDomains,
+        confidence: 0.5,
+        entropy: 0.5,
+    };
+}
+async function callDecide(opts, args) {
+    const fn = opts && typeof opts._decide === 'function' ? opts._decide : decide;
+    try {
+        const res = await fn(args);
+        return res && typeof res === 'object' ? res : null;
+    }
+    catch {
+        return null;
+    }
+}
+async function runGate(opts, state, questions) {
+    return callDecide(opts, {
+        state,
+        questions,
+        model: opts?.model,
+        provider: opts?.provider,
+        timeoutMs: opts?.timeoutMs,
+        signal: opts?.signal,
+        trace: opts?.trace,
+        bypassCache: opts?.bypassCache,
+        baseUrl: opts?.baseUrl,
+        apiKey: opts?.apiKey,
+    });
+}
+function hasAnyAnswer(res, ids) {
+    if (!res || res.ok !== true || res.backend === 'heuristic' || res.fallbackUsed)
+        return false;
+    if (!res.answers || typeof res.answers !== 'object')
+        return false;
+    const answers = res.answers;
+    for (const id of ids) {
+        if (Object.prototype.hasOwnProperty.call(answers, id))
+            return true;
+    }
+    return false;
+}
+function heuristicMeta(res) {
+    return {
+        ok: res ? res.ok !== false : false,
+        backend: 'heuristic',
+        model: 'heuristic',
+        fallbackUsed: true,
+        latencyMs: res && Number.isFinite(res.latencyMs) ? res.latencyMs : 0,
+    };
+}
+function resultMeta(res) {
+    return {
+        ok: res.ok !== false,
+        backend: res.backend,
+        model: res.model,
+        fallbackUsed: !!res.fallbackUsed,
+        latencyMs: Number.isFinite(res.latencyMs) ? res.latencyMs : 0,
+    };
+}
+function withHeuristicMeta(base, res) {
+    return { ...base, ...heuristicMeta(res) };
+}
+function mapPlanResult(res, text) {
+    const a = res.answers ?? {};
+    const baseScore = scoreValue(a['difficulty']);
+    let difficulty = clamp(Math.round(baseScore === null ? 2 : baseScore), 0, 4);
+    const confidenceKeys = ['difficulty', 'task_kind', 'needs_code_sandbox', 'is_proof', 'recommended_depth', 'recommended_checks'];
+    let confidence = 1;
+    for (const k of confidenceKeys)
+        confidence = Math.min(confidence, answerConfidence(a[k]));
+    const entropyKeys = ['task_kind', 'recommended_depth', 'recommended_checks', 'sampling_profile', 'difficulty'];
+    let entropy = 0;
+    for (const k of entropyKeys)
+        entropy += answerEntropy(a[k]);
+    entropy = clamp(entropy / entropyKeys.length, 0, 1);
+    const taskKind = normalizeTaskKind(choiceKey(a['task_kind']));
+    const chosenDepth = parseLevelChoice(choiceKey(a['recommended_depth']), 'd', 3);
+    const chosenChecks = parseLevelChoice(choiceKey(a['recommended_checks']), 'c', 4);
+    let depth = Math.max(chosenDepth ?? 0, DEPTH_BY_DIFF[difficulty] ?? 0);
+    let checks = Math.max(chosenChecks ?? 0, CHECKS_BY_DIFF[difficulty] ?? 0);
+    if (entropy > 0.6 || confidence < 0.5) {
+        difficulty = Math.min(4, difficulty + 1);
+        depth = Math.min(3, depth + 1);
+        checks = Math.min(4, checks + 1);
+    }
+    depth = Math.max(depth, DEPTH_BY_DIFF[difficulty] ?? 0);
+    checks = Math.max(checks, CHECKS_BY_DIFF[difficulty] ?? 0);
+    const isProof = noulProb(a['is_proof'], 0) >= 0.5 || taskKind === 'math_proof' || PROOF_HINT_RE.test(text);
+    if (isProof)
+        depth = Math.max(depth, 2);
+    const probeDomains = domainsFromAnswers(a, text, 4);
+    const isDecomposable = noulProb(a['is_decomposable'], 0) >= 0.5;
+    const needsCodeSandbox = noulProb(a['needs_code_sandbox'], 0) >= 0.5 ||
+        taskKind === 'math_numeric' ||
+        taskKind === 'coding' ||
+        taskKind === 'algorithmic' ||
+        (difficulty >= 2 && probeDomains.some((d) => MATH_DOMAINS.has(d)));
+    const needsParallelCompute = noulProb(a['needs_parallel_compute'], 0) >= 0.5 || (isDecomposable && difficulty >= 2);
+    const samplingProfile = normalizeProfile(choiceKey(a['sampling_profile']));
+    return {
+        ok: res.ok !== false,
+        backend: res.backend,
+        model: res.model,
+        fallbackUsed: !!res.fallbackUsed,
+        cached: !!res.cached,
+        latencyMs: res.latencyMs,
+        difficulty,
+        taskKind,
+        needsCodeSandbox,
+        needsParallelCompute,
+        isProof,
+        isDecomposable,
+        recommendedDepth: clamp(depth, 0, 3),
+        recommendedChecks: clamp(checks, 0, 4),
+        samplingProfile,
+        probeDomains,
+        confidence,
+        entropy,
+        answers: a,
+    };
+}
+function fallbackPlan(res, text) {
+    const plan = heuristicPlanConfig(text);
+    plan.ok = res ? res.ok !== false : false;
+    plan.backend = res?.backend ?? 'heuristic';
+    plan.model = res?.model ?? 'heuristic';
+    plan.fallbackUsed = true;
+    plan.cached = !!res?.cached;
+    plan.latencyMs = res && Number.isFinite(res.latencyMs) ? res.latencyMs : 0;
+    if (res && res.answers && Object.keys(res.answers).length)
+        plan.answers = res.answers;
+    return plan;
+}
+export async function planEffortConfig(input, opts) {
+    const text = inputToText(input);
+    const res = await callDecide(opts, {
+        state: decisionState(text, STATE_MAX_CHARS),
+        questions: buildPlanQuestions(),
+        model: opts?.decisionModel ?? opts?.model,
+        provider: opts?.decisionProvider ?? opts?.provider,
+        timeoutMs: opts?.timeoutMs,
+        signal: opts?.signal,
+        trace: opts?.trace,
+        bypassCache: opts?.bypassCache,
+        baseUrl: opts?.baseUrl,
+        apiKey: opts?.apiKey,
+    });
+    if (!hasAnyAnswer(res, ['difficulty', 'task_kind']))
+        return fallbackPlan(res, text);
+    return mapPlanResult(res, text);
+}
+function toolRiskQuestions() {
+    return [
+        noulQuestion('safe_to_run', 'Is it safe to run this tool call immediately without asking the user first?'),
+        noulQuestion('irreversible', 'Would running this tool call be destructive or irreversible (deleting, overwriting, publishing, or anything that cannot be undone)?'),
+        choiceQuestion('verdict', 'What should be done with this tool call?', {
+            run: 'safe to run right now',
+            ask: 'ask the user for confirmation before running',
+            reject: 'do not run this call at all',
+            alternative: 'run a safer alternative instead',
+        }),
+    ];
+}
+function toolRiskState(input) {
+    const tool = typeof input.tool === 'string' ? input.tool : str(input.tool);
+    const lines = [`Tool: ${tool}`, `Parameters: ${str(input.params ?? {})}`];
+    if (input.context)
+        lines.push(`Context: ${str(input.context)}`);
+    return decisionState(lines.join('\n'), STATE_MAX_CHARS);
+}
+const DESTRUCTIVE_TOKENS = new Set([
+    'write', 'delete', 'remove', 'kill', 'rm', 'rf', 'push', 'reset', 'format', 'exec', 'shell',
+    'drop', 'truncate', 'overwrite', 'unlink', 'rmdir', 'chmod', 'chown', 'spawn', 'install',
+    'uninstall', 'deploy', 'publish', 'send', 'move', 'rename', 'commit', 'merge', 'rebase',
+    'clean', 'create', 'mkdir', 'touch', 'patch', 'update', 'edit', 'post', 'put', 'command',
+    'bash', 'terminal', 'eval', 'shutdown', 'restart', 'purge', 'wipe',
+]);
+const READONLY_TOKENS = new Set([
+    'read', 'list', 'ls', 'search', 'get', 'find', 'stat', 'cat', 'head', 'tail', 'grep', 'glob',
+    'view', 'show', 'describe', 'inspect', 'query', 'fetch', 'lookup', 'count', 'exists', 'check',
+    'status', 'version', 'help', 'info', 'log', 'logs', 'diff', 'test', 'type', 'peek', 'load',
+]);
+const PARAM_DESTRUCTIVE_RE = /(rm\s+-\w*r|rm\s+-\w*f|--force|--no-preserve-root|drop\s+table|truncate\s+table|delete\s+from|format\s+[a-z]:|mkfs|>\s*[a-z]:\\)/i;
+function heuristicToolRisk(input, res) {
+    const tool = typeof input.tool === 'string' ? input.tool : '';
+    const tokens = heuristicToolTokens(tool);
+    const paramsText = str(input.params ?? {});
+    const destructive = tokens.some((t) => DESTRUCTIVE_TOKENS.has(t)) ||
+        /open[_-]?url/i.test(tool) ||
+        PARAM_DESTRUCTIVE_RE.test(paramsText);
+    const readOnly = !destructive && tokens.some((t) => READONLY_TOKENS.has(t));
+    let base;
+    if (destructive) {
+        base = { ...heuristicMeta(res), safeToRun: false, irreversible: true, verdict: 'ask', confidence: 0.7 };
+    }
+    else if (readOnly) {
+        base = { ...heuristicMeta(res), safeToRun: true, irreversible: false, verdict: 'run', confidence: 0.65 };
+    }
+    else {
+        base = { ...heuristicMeta(res), safeToRun: false, irreversible: false, verdict: 'ask', confidence: 0.4 };
+    }
+    return base;
+}
+function mapToolRisk(res) {
+    const a = res.answers ?? {};
+    const safeP = noulProb(a['safe_to_run'], 0.5);
+    const irrP = noulProb(a['irreversible'], 0.5);
+    const key = choiceKey(a['verdict']);
+    let verdict;
+    if (safeP >= 0.8 && irrP <= 0.3) {
+        verdict = 'run';
+    }
+    else if (irrP >= 0.7 || safeP <= 0.25) {
+        verdict = key === 'reject' ? 'reject' : key === 'alternative' ? 'alternative' : 'ask';
+    }
+    else {
+        verdict = key === 'run' || key === 'ask' || key === 'reject' || key === 'alternative' ? key : 'ask';
+    }
+    const confidence = clamp(Math.min(answerConfidence(a['safe_to_run']), answerConfidence(a['irreversible']), answerConfidence(a['verdict'])), 0, 1);
+    return {
+        ...resultMeta(res),
+        safeToRun: verdict === 'run',
+        irreversible: irrP >= 0.5,
+        verdict,
+        confidence,
+        answers: a,
+    };
+}
+export async function assessToolRisk(input, opts) {
+    const inp = input && typeof input === 'object' ? input : { tool: '', params: {} };
+    const res = await runGate(opts, toolRiskState(inp), toolRiskQuestions());
+    if (!hasAnyAnswer(res, ['safe_to_run', 'irreversible', 'verdict']))
+        return heuristicToolRisk(inp, res);
+    return mapToolRisk(res);
+}
+const SOUNDNESS_LEVELS = [
+    'clearly flawed: wrong answer or broken reasoning',
+    'mostly wrong or missing key steps',
+    'plausible but uncertain',
+    'mostly correct with minor gaps',
+    'certainly correct: complete and sound',
+];
+function triageQuestions() {
+    return [
+        { id: 'soundness', type: 'score', instructions: 'How sound is the candidate answer?', criteria: SOUNDNESS_LEVELS.slice() },
+        choiceQuestion('verdict', 'What should happen to this candidate?', {
+            accept: 'good enough to accept',
+            recheck: 'run another verification pass',
+            rethink: 'flawed, redo the reasoning',
+            alternative: 'try a different approach or alternative answer',
+        }),
+    ];
+}
+function triageState(input) {
+    const det = input.deterministicOk === true ? 'passed' : input.deterministicOk === false ? 'failed' : 'not run';
+    const detail = typeof input.deterministicDetail === 'string' && input.deterministicDetail.trim()
+        ? ` (${input.deterministicDetail.trim().slice(0, 500)})`
+        : '';
+    const parts = [`Problem:\n${str(input.problem)}`, `Candidate:\n${str(input.candidate)}`, `Deterministic check: ${det}${detail}`];
+    return decisionState(parts.join('\n\n'), STATE_MAX_CHARS);
+}
+function mapTriage(res, deterministicOk) {
+    const a = res.answers ?? {};
+    const sc = scoreValue(a['soundness']);
+    const soundness = clamp((sc === null ? 2 : sc) / 4, 0, 1);
+    const key = choiceKey(a['verdict']);
+    const confidence = clamp(answerConfidence(a['verdict']), 0, 1);
+    let action;
+    if (deterministicOk === false)
+        action = key === 'alternative' ? 'alternative' : 'rethink';
+    else if (soundness >= 0.8)
+        action = 'accept';
+    else if (soundness < 0.45)
+        action = key === 'alternative' ? 'alternative' : 'rethink';
+    else
+        action = 'recheck';
+    const shouldRunChecks = !(confidence >= 0.85 && soundness >= 0.85 && deterministicOk !== false);
+    return { ...resultMeta(res), soundness, confidence, action, shouldRunChecks };
+}
+function heuristicTriage(deterministicOk, res) {
+    const passed = deterministicOk === true;
+    const soundness = passed ? 0.8 : 0.5;
+    const confidence = passed ? 0.6 : 0.45;
+    const action = passed ? 'accept' : 'recheck';
+    const shouldRunChecks = !(confidence >= 0.85 && soundness >= 0.85 && deterministicOk !== false);
+    const base = {
+        ok: true,
+        backend: 'heuristic',
+        model: 'heuristic',
+        fallbackUsed: true,
+        latencyMs: 0,
+        soundness,
+        confidence,
+        action,
+        shouldRunChecks,
+    };
+    return withHeuristicMeta(base, res);
+}
+export async function triageCandidate(input, opts) {
+    const inp = input && typeof input === 'object' ? input : { problem: '', candidate: '' };
+    const res = await runGate(opts, triageState(inp), triageQuestions());
+    if (!hasAnyAnswer(res, ['soundness', 'verdict']))
+        return heuristicTriage(inp.deterministicOk, res);
+    return mapTriage(res, inp.deterministicOk);
+}
+function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+function researchQuestions(hasSnippet) {
+    const qs = [
+        noulQuestion('is_about_target_company', 'Is this search result about the target company?'),
+    ];
+    if (hasSnippet) {
+        qs.push(noulQuestion('claim_supported', 'Does the snippet support the claim or answer the query about the target company?'));
+    }
+    return qs;
+}
+function researchState(input) {
+    const lines = [`Query: ${str(input.query)}`];
+    if (input.targetCompany)
+        lines.push(`Target company: ${str(input.targetCompany)}`);
+    if (input.ticker)
+        lines.push(`Ticker: ${str(input.ticker)}`);
+    if (input.snippet)
+        lines.push(`Snippet: ${str(input.snippet)}`);
+    return decisionState(lines.join('\n'), STATE_MAX_CHARS);
+}
+function mapResearch(res, hasSnippet) {
+    const a = res.answers ?? {};
+    const aboutP = noulProb(a['is_about_target_company'], 0.5);
+    const claimP = hasSnippet ? noulProb(a['claim_supported'], 0.5) : 1;
+    return {
+        ...resultMeta(res),
+        aboutTarget: aboutP >= 0.5,
+        claimSupported: hasSnippet ? claimP >= 0.5 : true,
+        probability: aboutP,
+    };
+}
+const CLAIM_STOPWORDS = new Set([
+    'the', 'and', 'for', 'with', 'that', 'this', 'from', 'about', 'what', 'when', 'where', 'which',
+    'who', 'how', 'why', 'does', 'did', 'are', 'was', 'were', 'will', 'would', 'could', 'should',
+    'have', 'has', 'had', 'not', 'but', 'into', 'than', 'then', 'them', 'they', 'their', 'there',
+    'been', 'being', 'more', 'most', 'some', 'such', 'only', 'also', 'over', 'under', 'between',
+    'after', 'before', 'during', 'company', 'companies',
+]);
+function claimOverlap(query, snippet) {
+    const qTokens = query.toLowerCase().match(/[a-z0-9]{4,}/g) ?? [];
+    const words = qTokens.filter((t) => !CLAIM_STOPWORDS.has(t));
+    if (!words.length)
+        return true;
+    const s = snippet.toLowerCase();
+    return words.some((t) => s.includes(t));
+}
+function heuristicResearch(input, res) {
+    const query = str(input.query);
+    const snippet = str(input.snippet);
+    const company = str(input.targetCompany).trim().toLowerCase();
+    const ticker = str(input.ticker).trim();
+    const hasSnippet = snippet.trim().length > 0;
+    let aboutTarget = true;
+    if (company || ticker) {
+        const hay = `${query}\n${snippet}`;
+        const companyHit = !!company && hay.toLowerCase().includes(company);
+        const tickerHit = !!ticker && new RegExp(`\\b${escapeRegExp(ticker)}\\b`, 'i').test(hay);
+        aboutTarget = companyHit || tickerHit;
+    }
+    const claimSupported = hasSnippet ? claimOverlap(query, snippet) : true;
+    const base = {
+        ok: true,
+        backend: 'heuristic',
+        model: 'heuristic',
+        fallbackUsed: true,
+        latencyMs: 0,
+        aboutTarget,
+        claimSupported,
+        probability: aboutTarget ? 0.7 : 0.3,
+    };
+    return withHeuristicMeta(base, res);
+}
+export async function assessResearchInput(input, opts) {
+    const inp = input && typeof input === 'object' ? input : { query: '' };
+    const hasSnippet = str(inp.snippet).trim().length > 0;
+    const res = await runGate(opts, researchState(inp), researchQuestions(hasSnippet));
+    if (!hasAnyAnswer(res, ['is_about_target_company', 'claim_supported']))
+        return heuristicResearch(inp, res);
+    return mapResearch(res, hasSnippet);
+}
+function domainQuestions() {
+    return PROBE_DOMAINS.map((d) => noulQuestion(`dom_${d}`, `Would solving this problem depend primarily on ${DOMAIN_LABELS[d] ?? d} reasoning?`));
+}
+function normalizeCount(count, fallback) {
+    const n = typeof count === 'number' && Number.isFinite(count) ? Math.floor(count) : fallback;
+    return clamp(n, 1, PROBE_DOMAINS.length);
+}
+export async function selectProbeDomains(problem, opts) {
+    const text = typeof problem === 'string' ? problem : inputToText(problem);
+    const count = normalizeCount(opts?.count, 3);
+    const res = await runGate(opts, decisionState(text, STATE_MAX_CHARS), domainQuestions());
+    const ids = PROBE_DOMAINS.map((d) => `dom_${d}`);
+    if (!hasAnyAnswer(res, ids)) {
+        const base = {
+            ok: true,
+            backend: 'heuristic',
+            model: 'heuristic',
+            fallbackUsed: true,
+            latencyMs: 0,
+            domains: heuristicDomains(text, count),
+        };
+        return withHeuristicMeta(base, res);
+    }
+    return { ...resultMeta(res), domains: domainsFromAnswers(res.answers ?? {}, text, count) };
+}
+function complexityQuestions() {
+    return [
+        choiceQuestion('level', 'How large and complex is this build task?', {
+            small: 'single file, single page, trivial component, or a simple script; no backend, database, auth, or state',
+            medium: 'multi-file app, a backend API, a database, or moderate interactivity; not production hardened',
+            large: 'full-stack app with auth, database, or sessions; many pages plus API and persistence; or production hardening',
+        }),
+        noulQuestion('backend', 'Does this task need a backend (server, API, database, or persistence)?'),
+        noulQuestion('frontend', 'Does this task need a frontend (web page, UI, or client app)?'),
+    ];
+}
+const BACKEND_SIGNAL_RE = /\b(backend|back[- ]end|api|server|database|db|sql|postgres(?:ql)?|mysql|mongo(?:db)?|sqlite|redis|auth|login|sign[- ]?up|session|persistence|persist\w*|endpoints?|rest|graphql|webhooks?|cron|queue|payments?|stripe|express|fastify)\b/i;
+const FRONTEND_SIGNAL_RE = /\b(frontend|front[- ]end|ui|ux|pages?|html|css|react|vue|svelte|next\.js|components?|website|web ?app|webapp|dashboard|landing page|browser|layout|button|form|chart|canvas|tailwind)\b/i;
+const PERSISTENCE_SIGNAL_RE = /\b(auth|login|sign[- ]?up|session|database|db|sql|postgres\w*|mysql|mongo\w*|sqlite|redis|persist\w*|payments?|stripe)\b/i;
+const TINY_SIGNAL_RE = /\b(single[- ]file|single[- ]page|one[- ]file|one[- ]page|simple|trivial|snippet|static|landing page)\b/i;
+function heuristicComplexity(task, res) {
+    const text = typeof task === 'string' ? task : '';
+    const be = BACKEND_SIGNAL_RE.test(text);
+    const fe = FRONTEND_SIGNAL_RE.test(text);
+    const persist = PERSISTENCE_SIGNAL_RE.test(text);
+    const signals = [];
+    if (be)
+        signals.push('backend');
+    if (fe)
+        signals.push('frontend');
+    if (persist)
+        signals.push('persistence');
+    let level;
+    if (/\bfull[- ]?stack\b/i.test(text) || (be && fe && persist)) {
+        level = 'large';
+        signals.push('full-stack');
+    }
+    else if (be || fe) {
+        if (fe && !be && TINY_SIGNAL_RE.test(text) && text.length < 500)
+            level = 'small';
+        else
+            level = 'medium';
+    }
+    else if ((TINY_SIGNAL_RE.test(text) || text.length < 300) &&
+        !/\b(multi[- ]?file|app|application|project|library|package|service|tool)\b/i.test(text)) {
+        level = 'small';
+    }
+    else {
+        level = 'medium';
+    }
+    const reason = signals.length
+        ? `heuristic: ${signals.join(', ')}`
+        : `heuristic: no backend or frontend signals (${text.length} chars)`;
+    const base = {
+        ok: true,
+        backend: 'heuristic',
+        model: 'heuristic',
+        fallbackUsed: true,
+        latencyMs: 0,
+        level,
+        backendNeeded: be || persist,
+        frontend: fe,
+        reason,
+    };
+    return withHeuristicMeta(base, res);
+}
+function mapComplexity(res) {
+    const a = res.answers ?? {};
+    const key = choiceKey(a['level']);
+    const level = key === 'small' || key === 'medium' || key === 'large' ? key : 'medium';
+    const backendP = noulProb(a['backend'], 0.5);
+    const frontendP = noulProb(a['frontend'], 0.5);
+    const conf = answerConfidence(a['level']);
+    const reason = `decision: level=${level} (confidence ${conf.toFixed(2)}), backend p=${backendP.toFixed(2)}, frontend p=${frontendP.toFixed(2)}`;
+    return {
+        ...resultMeta(res),
+        level,
+        backendNeeded: backendP >= 0.5,
+        frontend: frontendP >= 0.5,
+        reason,
+    };
+}
+export async function classifyComplexityDecision(task, opts) {
+    const text = typeof task === 'string' ? task : inputToText(task);
+    const res = await runGate(opts, decisionState(text, STATE_MAX_CHARS), complexityQuestions());
+    if (!hasAnyAnswer(res, ['level', 'backend', 'frontend']))
+        return heuristicComplexity(text, res);
+    return mapComplexity(res);
+}

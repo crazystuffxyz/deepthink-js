@@ -30,3 +30,4 @@ export { evalMathExpr, evalSymbolicMatch, numEval } from './thinking/safeMath.js
 export { getSearchResults } from './internet/interactWithInternet.js';
 export { getOllamaSearchResults } from './internet/ollamaSearch.js';
 export { default as chromeAxios } from './internet/axios.js';
+export * from './decision/index.js';

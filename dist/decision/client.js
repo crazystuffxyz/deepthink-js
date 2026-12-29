@@ -1,0 +1,1165 @@
+// decision/client.ts
+// System One decision client: provider resolution, caching, calibration, retries and heuristic fallback.
+import { createHash } from 'node:crypto';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { estimateTokens, normalizeAnswers, normalizeQuestions, validateQuestion, validateState, } from './schemas.js';
+function isObj(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+function putKey(obj, key, value) {
+    Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+function clamp01(n) {
+    if (!Number.isFinite(n))
+        return 0;
+    return n < 0 ? 0 : n > 1 ? 1 : n;
+}
+function errMsg(err) {
+    if (err instanceof Error && err.message)
+        return err.message;
+    if (typeof err === 'string')
+        return err;
+    try {
+        return JSON.stringify(err);
+    }
+    catch {
+        return String(err);
+    }
+}
+function safeJson(v) {
+    try {
+        return JSON.stringify(v) ?? '';
+    }
+    catch {
+        return String(v);
+    }
+}
+function envStr(key) {
+    const v = process.env[key];
+    return typeof v === 'string' ? v.trim() : '';
+}
+function envNum(key) {
+    const v = envStr(key);
+    if (!v)
+        return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
+function pickPositive(supplied, fromEnv, fallback) {
+    if (typeof supplied === 'number' && Number.isFinite(supplied) && supplied > 0)
+        return supplied;
+    if (fromEnv !== null && fromEnv > 0)
+        return fromEnv;
+    return fallback;
+}
+export function appendCalibration(path, rec) {
+    if (!path)
+        throw new Error('appendCalibration: path required');
+    const dir = dirname(path);
+    if (dir && dir !== '.')
+        mkdirSync(dir, { recursive: true });
+    appendFileSync(path, JSON.stringify(rec) + '\n', 'utf8');
+}
+export function readCalibration(path) {
+    let text;
+    try {
+        text = readFileSync(path, 'utf8');
+    }
+    catch {
+        return [];
+    }
+    const out = [];
+    for (const line of text.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t)
+            continue;
+        try {
+            const rec = JSON.parse(t);
+            if (isObj(rec))
+                out.push(rec);
+        }
+        catch {
+            // one bad line should not hide the rest
+        }
+    }
+    return out;
+}
+export function brierScore(preds) {
+    if (!Array.isArray(preds))
+        return 0;
+    let n = 0;
+    let sum = 0;
+    for (const it of preds) {
+        if (!it || typeof it !== 'object')
+            continue;
+        const p = Number(it.p);
+        const y = Number(it.y);
+        if (!Number.isFinite(p) || !Number.isFinite(y))
+            continue;
+        const d = p - y;
+        sum += d * d;
+        n++;
+    }
+    return n ? sum / n : 0;
+}
+export function calibrationSummary(records) {
+    const list = Array.isArray(records) ? records : [];
+    const preds = [];
+    let confSum = 0;
+    let confN = 0;
+    let outcomesFilled = 0;
+    for (const r of list) {
+        if (!isObj(r))
+            continue;
+        if (typeof r.confidence === 'number' && Number.isFinite(r.confidence)) {
+            confSum += r.confidence;
+            confN++;
+        }
+        const y = typeof r.actualOutcome === 'number' && Number.isFinite(r.actualOutcome) ? r.actualOutcome : null;
+        if (y !== null)
+            outcomesFilled++;
+        const p = typeof r.predictedProb === 'number' && Number.isFinite(r.predictedProb) ? r.predictedProb : null;
+        if (p !== null && y !== null)
+            preds.push({ p, y });
+    }
+    return {
+        n: list.length,
+        meanBrier: preds.length ? brierScore(preds) : null,
+        meanConfidence: confN ? confSum / confN : null,
+        outcomesFilled,
+    };
+}
+function buildCalibrationRecord(result) {
+    const entries = Object.values(result.answers || {});
+    let confSum = 0;
+    let confN = 0;
+    let choiceProb;
+    let noulProb;
+    for (const a of entries) {
+        if (!a)
+            continue;
+        if (a.type === 'noul') {
+            const p = clamp01(a.noul);
+            confSum += Math.max(p, 1 - p);
+            confN++;
+            if (noulProb === undefined)
+                noulProb = p;
+        }
+        else if (a.type === 'choice') {
+            confSum += clamp01(typeof a.confidence === 'number' ? a.confidence : 0);
+            confN++;
+            if (choiceProb === undefined && a.probabilities && typeof a.probabilities[a.choice] === 'number') {
+                choiceProb = clamp01(a.probabilities[a.choice]);
+            }
+        }
+        else if (a.type === 'score') {
+            confSum += clamp01(typeof a.confidence === 'number' ? a.confidence : 0);
+            confN++;
+        }
+    }
+    const predicted = choiceProb !== undefined ? choiceProb : noulProb;
+    const rec = {
+        ts: Date.now(),
+        backend: result.backend,
+        model: result.model,
+        latencyMs: result.latencyMs,
+        confidence: confN ? confSum / confN : 0,
+        chosenConfig: safeJson(result.answers || {}),
+        actualOutcome: null,
+    };
+    if (predicted !== undefined && Number.isFinite(predicted))
+        rec.predictedProb = predicted;
+    return rec;
+}
+function recordCalibration(opts, result) {
+    try {
+        const rec = buildCalibrationRecord(result);
+        if (typeof opts?.onCalibration === 'function') {
+            try {
+                opts.onCalibration(rec);
+            }
+            catch {
+                // callback errors stay local
+            }
+        }
+        const path = (typeof opts?.calibrationPath === 'string' && opts.calibrationPath.trim()) || envStr('DEEPTHINK_DECISION_CALIBRATION');
+        if (path) {
+            try {
+                appendCalibration(path, rec);
+            }
+            catch {
+                // calibration is best effort
+            }
+        }
+    }
+    catch {
+        // never let calibration break a decision
+    }
+}
+const DEFAULT_CACHE_TTL_MS = 300_000;
+const DEFAULT_CACHE_MAX = 256;
+function canonicalJson(v) {
+    if (v === null)
+        return 'null';
+    const t = typeof v;
+    if (t === 'number')
+        return Number.isFinite(v) ? String(v) : 'null';
+    if (t === 'boolean')
+        return v ? 'true' : 'false';
+    if (t === 'string')
+        return JSON.stringify(v);
+    if (t === 'bigint')
+        return JSON.stringify(String(v));
+    if (t !== 'object')
+        return 'null';
+    if (Array.isArray(v))
+        return '[' + v.map((x) => (x === undefined ? 'null' : canonicalJson(x))).join(',') + ']';
+    const obj = v;
+    const keys = Object.keys(obj)
+        .filter((k) => obj[k] !== undefined && typeof obj[k] !== 'function' && typeof obj[k] !== 'symbol')
+        .sort();
+    return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(obj[k])).join(',') + '}';
+}
+export function decisionCacheKey(input) {
+    let qMap = {};
+    try {
+        qMap = normalizeQuestions(input.questions);
+    }
+    catch {
+        if (isObj(input.questions) && !Array.isArray(input.questions))
+            qMap = input.questions;
+    }
+    const ids = Object.keys(qMap).sort();
+    const questions = ids.map((id) => [id, qMap[id]]);
+    const payload = {
+        state: input.state,
+        questions,
+        model: input.model ?? '',
+        provider: input.provider ?? '',
+    };
+    if (Array.isArray(input.images) && input.images.length)
+        payload.images = input.images;
+    let text;
+    try {
+        text = canonicalJson(payload);
+    }
+    catch {
+        text = String(payload.state) + ids.join(',');
+    }
+    return createHash('sha256').update(text).digest('hex');
+}
+export class DecisionCache {
+    store = new Map();
+    ttlOverride;
+    maxEntries;
+    constructor(opts = {}) {
+        this.ttlOverride = typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0 ? opts.ttlMs : null;
+        this.maxEntries = typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries > 0
+            ? Math.floor(opts.maxEntries)
+            : DEFAULT_CACHE_MAX;
+    }
+    get ttlMs() {
+        if (this.ttlOverride !== null)
+            return this.ttlOverride;
+        const raw = process.env.DEEPTHINK_DECISION_CACHE_TTL_MS;
+        if (raw != null && raw.trim() !== '') {
+            const n = Number(raw);
+            if (Number.isFinite(n) && n >= 0)
+                return n;
+        }
+        return DEFAULT_CACHE_TTL_MS;
+    }
+    get size() {
+        return this.store.size;
+    }
+    get(key) {
+        const hit = this.store.get(key);
+        if (!hit)
+            return null;
+        if (Date.now() >= hit.expiresAt) {
+            this.store.delete(key);
+            return null;
+        }
+        this.store.delete(key);
+        this.store.set(key, hit);
+        return hit.value;
+    }
+    set(key, value) {
+        if (this.ttlMs <= 0)
+            return;
+        this.store.delete(key);
+        const copy = { ...value, answers: { ...value.answers } };
+        this.store.set(key, { value: copy, expiresAt: Date.now() + this.ttlMs });
+        while (this.store.size > this.maxEntries) {
+            const oldest = this.store.keys().next();
+            if (oldest.done)
+                break;
+            this.store.delete(oldest.value);
+        }
+    }
+    delete(key) {
+        return this.store.delete(key);
+    }
+    clear() {
+        this.store.clear();
+    }
+}
+export const decisionCache = new DecisionCache();
+export function resetDecisionCache() {
+    decisionCache.clear();
+}
+class DecisionError extends Error {
+    status;
+    retryable;
+    timeout;
+    aborted;
+    constructor(message, opts = {}) {
+        super(message);
+        this.name = 'DecisionError';
+        this.status = opts.status ?? null;
+        this.retryable = opts.retryable ?? false;
+        this.timeout = opts.timeout ?? false;
+        this.aborted = opts.aborted ?? false;
+    }
+}
+function extractErrorMessage(text) {
+    const t = (text || '').trim();
+    if (!t)
+        return 'empty response';
+    try {
+        const j = JSON.parse(t);
+        if (isObj(j)) {
+            if (typeof j.error === 'string' && j.error)
+                return j.error;
+            if (isObj(j.error) && typeof j.error.message === 'string' && j.error.message)
+                return j.error.message;
+            if (typeof j.message === 'string' && j.message)
+                return j.message;
+            if (Array.isArray(j.errors) && j.errors.length) {
+                return j.errors
+                    .map((e) => {
+                    if (typeof e === 'string')
+                        return e;
+                    if (isObj(e) && typeof e.message === 'string')
+                        return e.code != null ? `${e.code}: ${e.message}` : e.message;
+                    return safeJson(e);
+                })
+                    .join('; ');
+            }
+        }
+    }
+    catch {
+        // plain text body
+    }
+    return t.slice(0, 300);
+}
+async function postOnce(url, bodyText, headers, timeoutMs, outer) {
+    if (outer?.aborted)
+        throw new DecisionError('aborted by caller', { aborted: true });
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+    }, Math.max(1, timeoutMs));
+    const onAbort = () => ctrl.abort();
+    if (outer)
+        outer.addEventListener('abort', onAbort, { once: true });
+    try {
+        const res = await fetch(url, { method: 'POST', headers, body: bodyText, signal: ctrl.signal });
+        const text = await res.text();
+        return { status: res.status, text };
+    }
+    catch (err) {
+        if (err instanceof DecisionError)
+            throw err;
+        if (outer?.aborted)
+            throw new DecisionError('aborted by caller', { aborted: true });
+        if (timedOut)
+            throw new DecisionError(`timeout after ${timeoutMs}ms`, { timeout: true, retryable: true });
+        throw new DecisionError(`network error: ${errMsg(err)}`, { retryable: true });
+    }
+    finally {
+        clearTimeout(timer);
+        if (outer)
+            outer.removeEventListener('abort', onAbort);
+    }
+}
+async function postJson(url, bodyText, headers, timeoutMs, maxRetries, outer, label) {
+    const attempts = 1 + Math.max(0, Math.floor(maxRetries));
+    let last = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+        try {
+            const res = await postOnce(url, bodyText, headers, timeoutMs, outer);
+            if (res.status >= 200 && res.status < 300) {
+                try {
+                    return JSON.parse(res.text);
+                }
+                catch {
+                    throw new DecisionError(`${label}: malformed response (invalid JSON)`, { status: res.status, retryable: false });
+                }
+            }
+            const detail = extractErrorMessage(res.text);
+            const retryable = res.status >= 500;
+            throw new DecisionError(`${label} HTTP ${res.status}: ${detail}`, { status: res.status, retryable });
+        }
+        catch (err) {
+            const de = err instanceof DecisionError ? err : new DecisionError(errMsg(err), { retryable: true });
+            last = de;
+            if (!de.retryable || de.aborted || outer?.aborted || attempt === attempts - 1)
+                throw de;
+        }
+    }
+    throw last ?? new DecisionError(`${label}: request failed`, { retryable: false });
+}
+const discoveryCache = new Map();
+const DISCOVERY_TTL_MS = 60_000;
+const DISCOVERY_PREFERRED = ['clef-2:cloud', 'clef:cloud'];
+async function discoverOllama(host, timeoutMs, outer) {
+    const hit = discoveryCache.get(host);
+    if (hit && Date.now() - hit.at < DISCOVERY_TTL_MS) {
+        discoveryCache.delete(host);
+        discoveryCache.set(host, hit);
+        return { ok: true, models: hit.models, model: hit.model };
+    }
+    if (outer?.aborted)
+        return { ok: false, models: [], model: null };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutMs));
+    const onAbort = () => ctrl.abort();
+    outer?.addEventListener('abort', onAbort, { once: true });
+    try {
+        const res = await fetch(`${host}/api/tags`, { method: 'GET', signal: ctrl.signal });
+        const text = await res.text();
+        if (res.status < 200 || res.status >= 300)
+            return { ok: false, models: [], model: null };
+        const json = JSON.parse(text);
+        const list = isObj(json) && Array.isArray(json.models) ? json.models : [];
+        const names = [];
+        for (const m of list) {
+            if (!isObj(m))
+                continue;
+            const name = typeof m.name === 'string' && m.name ? m.name : typeof m.model === 'string' && m.model ? m.model : '';
+            if (!name)
+                continue;
+            const caps = Array.isArray(m.capabilities) ? m.capabilities : [];
+            if (caps.includes('decision'))
+                names.push(name);
+        }
+        let model = null;
+        for (const pref of DISCOVERY_PREFERRED) {
+            if (names.includes(pref)) {
+                model = pref;
+                break;
+            }
+        }
+        if (!model && names.length)
+            model = names[0];
+        discoveryCache.delete(host);
+        discoveryCache.set(host, { at: Date.now(), models: names, model });
+        while (discoveryCache.size > 8) {
+            const oldest = discoveryCache.keys().next();
+            if (oldest.done)
+                break;
+            discoveryCache.delete(oldest.value);
+        }
+        return { ok: true, models: names, model };
+    }
+    catch {
+        return { ok: false, models: [], model: null };
+    }
+    finally {
+        clearTimeout(timer);
+        outer?.removeEventListener('abort', onAbort);
+    }
+}
+export function resetDecisionDiscoveryCache() {
+    discoveryCache.clear();
+}
+const PROVIDER_NAMES = ['ollama', 'cloudflare', 'openrouter', 'typesafe', 'compat', 'heuristic'];
+function ollamaHost(baseUrl) {
+    const raw = (typeof baseUrl === 'string' && baseUrl.trim()) || envStr('OLLAMA_HOST') || 'http://localhost:11434';
+    let h = raw;
+    if (!/^https?:\/\//i.test(h))
+        h = `http://${h}`;
+    return h.replace(/\/api\/?$/i, '').replace(/\/+$/, '');
+}
+function stripBase(raw) {
+    return String(raw || '').trim().replace(/\/+$/, '');
+}
+function isLocalBase(base) {
+    const raw = String(base || '').trim();
+    const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+    try {
+        const host = new URL(candidate).hostname.toLowerCase();
+        return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === '0.0.0.0';
+    }
+    catch {
+        return false;
+    }
+}
+function shortCloudflareModel(model) {
+    let m = String(model || '').trim();
+    m = m.replace(/^@cf\/cloudflare\//i, '');
+    m = m.replace(/:cloud$/i, '').replace(/-cloud$/i, '');
+    return m || 'clef-2';
+}
+async function resolveTarget(opts, timeoutMs, signal) {
+    const explicitModel = (typeof opts.model === 'string' && opts.model.trim()) || envStr('DEEPTHINK_DECISION_MODEL');
+    const rawProvider = (typeof opts.provider === 'string' && opts.provider.trim()) || envStr('DEEPTHINK_DECISION_PROVIDER');
+    if (rawProvider) {
+        const p = rawProvider.trim().toLowerCase();
+        if (!PROVIDER_NAMES.includes(p))
+            return { error: `unknown decision provider: ${rawProvider}` };
+        const provider = p;
+        if (provider === 'heuristic')
+            return { provider, model: 'heuristic' };
+        if (provider === 'ollama') {
+            if (explicitModel)
+                return { provider, model: explicitModel };
+            const host = ollamaHost(opts.baseUrl);
+            const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal);
+            if (disc.model)
+                return { provider, model: disc.model };
+            return { error: disc.ok ? `ollama: no decision-capable model on daemon at ${host}` : `ollama: daemon unreachable at ${host}` };
+        }
+        if (provider === 'cloudflare')
+            return { provider, model: explicitModel || 'clef-2' };
+        if (provider === 'openrouter')
+            return { provider, model: explicitModel || 'cloudflare/clef-2' };
+        return { provider, model: explicitModel || 'clef-2:cloud' };
+    }
+    const host = ollamaHost(opts.baseUrl);
+    const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal);
+    if (disc.ok && (disc.model || explicitModel))
+        return { provider: 'ollama', model: explicitModel || disc.model };
+    const optKey = typeof opts.apiKey === 'string' ? opts.apiKey.trim() : '';
+    const optAccount = typeof opts.accountId === 'string' ? opts.accountId.trim() : '';
+    if ((optAccount || envStr('CLOUDFLARE_ACCOUNT_ID')) && (optKey || envStr('CLOUDFLARE_API_TOKEN'))) {
+        return { provider: 'cloudflare', model: explicitModel || 'clef-2' };
+    }
+    if (optKey || envStr('OPENROUTER_API_KEY'))
+        return { provider: 'openrouter', model: explicitModel || 'cloudflare/clef-2' };
+    return { error: 'no decision provider available (no ollama decision model, cloudflare, or openrouter credentials)' };
+}
+const POSITIVE_RE = /\b(yes|true|correct|valid|safe|healthy|good|works|working|success|successful|pass|passed|ok|clean|present|supports?|contains?)\b/gi;
+const NEGATIVE_RE = /\b(no|not|false|incorrect|invalid|unsafe|unhealthy|bad|broken|wrong|fail|fails|failed|failure|error|errors|crash|crashes|crashed|missing|absent)\b/gi;
+function heuristicNoul(instructions) {
+    const pos = (instructions.match(POSITIVE_RE) || []).length;
+    const neg = (instructions.match(NEGATIVE_RE) || []).length;
+    if (pos > neg)
+        return 0.7;
+    if (neg > pos)
+        return 0.3;
+    return 0.5;
+}
+export function heuristicAnswers(state, questions) {
+    let map;
+    try {
+        map = normalizeQuestions(questions);
+    }
+    catch {
+        return null;
+    }
+    const out = {};
+    for (const [id, q] of Object.entries(map)) {
+        if (!isObj(q))
+            return null;
+        const text = typeof q.instructions === 'string' ? q.instructions : '';
+        if (q.type === 'noul') {
+            const ans = { type: 'noul', noul: heuristicNoul(text) };
+            putKey(out, id, ans);
+        }
+        else if (q.type === 'choice') {
+            const keys = isObj(q.criteria) ? Object.keys(q.criteria) : [];
+            if (!keys.length)
+                return null;
+            const p = 1 / keys.length;
+            const probs = {};
+            for (const k of keys)
+                putKey(probs, k, p);
+            const ans = { type: 'choice', choice: keys[0], probabilities: probs, confidence: keys.length > 1 ? 0 : 1 };
+            putKey(out, id, ans);
+        }
+        else if (q.type === 'score') {
+            const crit = Array.isArray(q.criteria) ? q.criteria : [];
+            if (!crit.length)
+                return null;
+            const n = crit.length;
+            const p = 1 / n;
+            const legend = {};
+            const probs = {};
+            for (let i = 0; i < n; i++) {
+                putKey(legend, String(i), String(crit[i]));
+                putKey(probs, String(i), p);
+            }
+            const ans = { type: 'score', score: (n - 1) / 2, legend, probabilities: probs, confidence: n > 1 ? 0 : 1 };
+            putKey(out, id, ans);
+        }
+        else {
+            return null;
+        }
+    }
+    return out;
+}
+function computeHeuristicAnswers(opts, state, questionsMap) {
+    if (opts && typeof opts.heuristic === 'function') {
+        try {
+            const raw = opts.heuristic(state, questionsMap);
+            if (raw && typeof raw === 'object') {
+                const norm = normalizeAnswers(raw, questionsMap);
+                if (norm)
+                    return norm;
+            }
+        }
+        catch {
+            // custom heuristic failed; use generic below
+        }
+    }
+    try {
+        return heuristicAnswers(state, questionsMap);
+    }
+    catch {
+        return null;
+    }
+}
+function toWireQuestion(q) {
+    const w = { type: q.type, instructions: q.instructions };
+    if (q.type === 'noul') {
+        if (q.criteria && typeof q.criteria === 'object')
+            w.criteria = q.criteria;
+    }
+    else {
+        w.criteria = q.criteria;
+    }
+    return w;
+}
+function prepareForModel(model, questions, quirks) {
+    const isNimble = quirks && /nimble/i.test(model);
+    const isTev = quirks && !isNimble && /tev1/i.test(model);
+    const out = {
+        mode: isNimble ? 'nimble' : isTev ? 'tev1' : 'default',
+        wireQuestions: {},
+        scoreSources: new Map(),
+    };
+    for (const [id, q] of Object.entries(questions)) {
+        if (isNimble || isTev) {
+            if (q.type === 'choice' && isObj(q.criteria) && Object.keys(q.criteria).length > 26) {
+                const n = Object.keys(q.criteria).length;
+                throw new DecisionError(`question "${id}": choice criteria has ${n} options (max 26 for ${isNimble ? 'nimble' : 'tev1'})`, { retryable: false });
+            }
+        }
+        if (isTev && q.type === 'score') {
+            const crit = {};
+            q.criteria.forEach((c, i) => putKey(crit, `l${i}`, c));
+            putKey(out.wireQuestions, id, { type: 'choice', instructions: q.instructions, criteria: crit });
+            out.scoreSources.set(id, q);
+        }
+        else {
+            putKey(out.wireQuestions, id, toWireQuestion(q));
+        }
+    }
+    return out;
+}
+function choiceToScore(raw, q) {
+    if (!isObj(raw))
+        return raw;
+    if (raw.type === 'score')
+        return raw;
+    const n = q.criteria.length;
+    const src = isObj(raw.probabilities) ? raw.probabilities : {};
+    const probs = {};
+    let score = 0;
+    for (let i = 0; i < n; i++) {
+        const v = src[`l${i}`];
+        const p = typeof v === 'number' && Number.isFinite(v) ? clamp01(v) : 0;
+        putKey(probs, String(i), p);
+        score += i * p;
+    }
+    if (Object.values(probs).every((p) => p === 0)) {
+        const m = typeof raw.choice === 'string' ? /^l(\d+)$/.exec(raw.choice) : null;
+        const idx = m ? Math.max(0, Math.min(n - 1, Number(m[1]))) : 0;
+        putKey(probs, String(idx), 1);
+        score = idx;
+    }
+    const legend = {};
+    q.criteria.forEach((c, i) => putKey(legend, String(i), c));
+    const out = { type: 'score', score, legend, probabilities: probs };
+    if (typeof raw.confidence === 'number' && Number.isFinite(raw.confidence))
+        out.confidence = clamp01(raw.confidence);
+    return out;
+}
+function chunkQuestionMaps(entries, makeBody, maxPayloadBytes, maxPerChunk) {
+    const chunks = [];
+    let ids = [];
+    let subset = {};
+    const flush = () => {
+        if (!ids.length)
+            return;
+        chunks.push({ ids, text: JSON.stringify(makeBody(subset)) });
+        ids = [];
+        subset = {};
+    };
+    for (const [id, q] of entries) {
+        const next = { ...subset };
+        putKey(next, id, q);
+        const trialText = JSON.stringify(makeBody(next));
+        const trialBytes = Buffer.byteLength(trialText, 'utf8');
+        if (trialBytes > maxPayloadBytes) {
+            if (!ids.length)
+                throw new DecisionError(`payload_too_large: ${trialBytes} bytes > ${maxPayloadBytes} bytes`, { retryable: false });
+            flush();
+            const solo = {};
+            putKey(solo, id, q);
+            const soloText = JSON.stringify(makeBody(solo));
+            const soloBytes = Buffer.byteLength(soloText, 'utf8');
+            if (soloBytes > maxPayloadBytes)
+                throw new DecisionError(`payload_too_large: ${soloBytes} bytes > ${maxPayloadBytes} bytes`, { retryable: false });
+            ids = [id];
+            subset = solo;
+            if (ids.length >= maxPerChunk)
+                flush();
+            continue;
+        }
+        ids.push(id);
+        subset = next;
+        if (ids.length >= maxPerChunk)
+            flush();
+    }
+    flush();
+    return chunks;
+}
+function numOrNull(v) {
+    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+function parseSystemOneEnvelope(json, label) {
+    if (!isObj(json))
+        throw new DecisionError(`${label}: malformed response (not an object)`, { retryable: false });
+    let answers = json.answers;
+    let inner = null;
+    if (!isObj(answers) && isObj(json.response)) {
+        inner = json.response;
+        if (isObj(inner.answers))
+            answers = inner.answers;
+    }
+    if (!isObj(answers))
+        throw new DecisionError(`${label}: malformed response (missing answers)`, { retryable: false });
+    const model = typeof json.model === 'string' && json.model
+        ? json.model
+        : inner && typeof inner.model === 'string' && inner.model
+            ? inner.model
+            : null;
+    const usage = isObj(json.usage) ? json.usage : inner && isObj(inner.usage) ? inner.usage : null;
+    const inputTokens = usage ? numOrNull(usage.input_tokens) ?? numOrNull(usage.prompt_tokens) : null;
+    return { answers, model, inputTokens };
+}
+function parseCloudflareEnvelope(json) {
+    if (!isObj(json))
+        throw new DecisionError('cloudflare: malformed response (not an object)', { retryable: false });
+    if (json.success === false) {
+        throw new DecisionError(`cloudflare: ${extractErrorMessage(JSON.stringify(json))}`, { retryable: false });
+    }
+    const result = isObj(json.result) ? json.result : json;
+    let answers = result.answers;
+    let inner = null;
+    let model = typeof result.model === 'string' && result.model ? result.model : typeof json.model === 'string' && json.model ? json.model : null;
+    if (!isObj(answers) && result.response !== undefined) {
+        let resp = result.response;
+        if (typeof resp === 'string') {
+            try {
+                resp = JSON.parse(resp);
+            }
+            catch {
+                throw new DecisionError('cloudflare: malformed response (unparseable response string)', { retryable: false });
+            }
+        }
+        if (isObj(resp)) {
+            inner = resp;
+            answers = isObj(resp.answers) ? resp.answers : resp;
+            if (!model && typeof resp.model === 'string' && resp.model)
+                model = resp.model;
+        }
+    }
+    if (!isObj(answers))
+        throw new DecisionError('cloudflare: malformed response (missing answers)', { retryable: false });
+    const usage = isObj(result.usage) ? result.usage : isObj(json.usage) ? json.usage : inner && isObj(inner.usage) ? inner.usage : null;
+    const inputTokens = usage ? numOrNull(usage.input_tokens) ?? numOrNull(usage.prompt_tokens) : null;
+    return { answers, model, inputTokens };
+}
+async function sendQuestions(ctx, cfg) {
+    const entries = Object.entries(ctx.prepared.wireQuestions);
+    const chunks = chunkQuestionMaps(entries, cfg.makeBody, ctx.maxPayloadBytes, cfg.maxPerChunk);
+    const results = await Promise.allSettled(chunks.map((c) => postJson(cfg.url, c.text, cfg.headers, ctx.timeoutMs, ctx.maxRetries, ctx.signal, cfg.label)));
+    let firstErr = null;
+    const parsed = [];
+    for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (r.status === 'rejected') {
+            if (firstErr === null)
+                firstErr = r.reason;
+            continue;
+        }
+        try {
+            parsed.push({ chunk: chunks[i], env: cfg.parse(r.value) });
+        }
+        catch (er) {
+            if (firstErr === null)
+                firstErr = er;
+        }
+    }
+    if (firstErr !== null)
+        throw firstErr;
+    const merged = {};
+    let model = cfg.defaultModel;
+    let tokens = null;
+    for (const { chunk, env } of parsed) {
+        if (env.model)
+            model = env.model;
+        if (typeof env.inputTokens === 'number')
+            tokens = (tokens ?? 0) + env.inputTokens;
+        for (const id of chunk.ids) {
+            if (env.answers && hasOwn(env.answers, id))
+                putKey(merged, id, env.answers[id]);
+        }
+    }
+    return { model, answers: merged, inputTokens: tokens };
+}
+function makeWireBody(ctx, subset, opts) {
+    const body = { model: ctx.model, state: ctx.state, questions: subset };
+    if (opts.keepAlive)
+        body.keep_alive = '5m';
+    if (opts.images && Array.isArray(ctx.images) && ctx.images.length)
+        body.images = ctx.images;
+    return body;
+}
+async function callBackend(ctx) {
+    const provider = ctx.provider;
+    if (provider === 'cloudflare') {
+        const accountId = (typeof ctx.accountId === 'string' && ctx.accountId.trim()) || envStr('CLOUDFLARE_ACCOUNT_ID');
+        const token = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || envStr('CLOUDFLARE_API_TOKEN');
+        if (!accountId || !token) {
+            throw new DecisionError('cloudflare: missing account id or api token (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN)', { retryable: false });
+        }
+        const base = stripBase(ctx.baseUrl || 'https://api.cloudflare.com/client/v4');
+        const short = shortCloudflareModel(ctx.model);
+        const url = `${base}/accounts/${encodeURIComponent(accountId)}/ai/run/@cf/cloudflare/${encodeURIComponent(short)}`;
+        return sendQuestions(ctx, {
+            label: 'cloudflare',
+            url,
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            maxPerChunk: 64,
+            defaultModel: short,
+            makeBody: (subset) => {
+                const body = { model: short, state: ctx.state, questions: subset };
+                if (Array.isArray(ctx.images) && ctx.images.length)
+                    body.images = ctx.images;
+                return body;
+            },
+            parse: parseCloudflareEnvelope,
+        });
+    }
+    if (provider === 'ollama' || provider === 'openrouter' || provider === 'typesafe' || provider === 'compat') {
+        const headers = { 'content-type': 'application/json' };
+        let url;
+        let keepAlive = false;
+        let sendImages = false;
+        if (provider === 'ollama') {
+            url = `${ollamaHost(ctx.baseUrl)}/v1/systemone`;
+            keepAlive = true;
+        }
+        else if (provider === 'openrouter') {
+            const key = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || envStr('OPENROUTER_API_KEY');
+            if (!key)
+                throw new DecisionError('openrouter: missing OPENROUTER_API_KEY', { retryable: false });
+            // openrouter documents /api/v1/decisions; /api/v1/systemone is the typesafe-compatible alias, unverified
+            url = `${stripBase(ctx.baseUrl || 'https://openrouter.ai/api')}/v1/systemone`;
+            headers.authorization = `Bearer ${key}`;
+            sendImages = true;
+        }
+        else {
+            const base = stripBase((typeof ctx.baseUrl === 'string' && ctx.baseUrl.trim()) || envStr('DEEPTHINK_DECISION_BASE_URL') || envStr('TYPESAFE_BASE_URL'));
+            if (!base) {
+                throw new DecisionError(`${provider}: missing baseUrl (opts.baseUrl, DEEPTHINK_DECISION_BASE_URL or TYPESAFE_BASE_URL)`, { retryable: false });
+            }
+            const key = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || (provider === 'typesafe' ? envStr('TYPESAFE_API_KEY') : '');
+            if (provider === 'typesafe' && !key && !isLocalBase(base)) {
+                throw new DecisionError('typesafe: missing api key (TYPESAFE_API_KEY or opts.apiKey)', { retryable: false });
+            }
+            if (key)
+                headers.authorization = `Bearer ${key}`;
+            url = `${base}/v1/systemone`;
+        }
+        const outcome = await sendQuestions(ctx, {
+            label: provider,
+            url,
+            headers,
+            maxPerChunk: ctx.prepared.mode === 'nimble' ? 1 : 64,
+            defaultModel: ctx.model,
+            makeBody: (subset) => makeWireBody(ctx, subset, { keepAlive, images: sendImages }),
+            parse: (json) => parseSystemOneEnvelope(json, provider),
+        });
+        if (ctx.prepared.mode === 'tev1' && ctx.prepared.scoreSources.size) {
+            for (const [id, orig] of ctx.prepared.scoreSources) {
+                if (hasOwn(outcome.answers, id))
+                    putKey(outcome.answers, id, choiceToScore(outcome.answers[id], orig));
+            }
+        }
+        return outcome;
+    }
+    throw new DecisionError(`${provider}: unsupported provider`, { retryable: false });
+}
+function traceOf(trace) {
+    if (!isObj(trace))
+        return null;
+    return typeof trace.begin === 'function' && typeof trace.end === 'function' ? trace : null;
+}
+function traceBegin(trace, model, prompt) {
+    const t = traceOf(trace);
+    if (!t)
+        return undefined;
+    try {
+        return t.begin({ phase: 'decision', model, prompt: prompt.slice(0, 2000), concurrency: 1 });
+    }
+    catch {
+        return undefined;
+    }
+}
+function traceEnd(trace, id, patch) {
+    if (id === undefined)
+        return;
+    const t = traceOf(trace);
+    if (!t)
+        return;
+    try {
+        t.end(id, patch);
+    }
+    catch {
+        // trace must never break a decision
+    }
+}
+function buildPromptSummary(provider, model, state, questions) {
+    let stateText;
+    if (typeof state === 'string') {
+        stateText = state.slice(0, 1000);
+    }
+    else {
+        stateText = safeJson(state).slice(0, 1000);
+    }
+    const preview = {};
+    for (const [id, q] of Object.entries(questions)) {
+        putKey(preview, id, {
+            type: q.type,
+            instructions: typeof q.instructions === 'string' ? q.instructions.slice(0, 200) : q.instructions,
+        });
+    }
+    const text = safeJson({ provider, model, state: stateText, questions: preview });
+    return text.slice(0, 2000);
+}
+function failedResult(backend, model, latencyMs, error) {
+    return { ok: false, backend, model, answers: {}, latencyMs, inputTokens: null, fallbackUsed: true, cached: false, error };
+}
+function fallbackResult(opts, t0, reason, questionsMap) {
+    let map = questionsMap ?? null;
+    if (!map) {
+        try {
+            map = normalizeQuestions(opts.questions);
+        }
+        catch {
+            map = null;
+        }
+    }
+    let answers = null;
+    if (map && opts && typeof opts === 'object') {
+        answers = computeHeuristicAnswers(opts, opts.state, map);
+    }
+    const latencyMs = Date.now() - t0;
+    if (answers) {
+        const res = {
+            ok: true,
+            backend: 'heuristic',
+            model: 'heuristic',
+            answers,
+            latencyMs,
+            inputTokens: null,
+            fallbackUsed: true,
+            cached: false,
+            error: reason,
+        };
+        recordCalibration(opts, res);
+        return res;
+    }
+    return failedResult('heuristic', 'heuristic', latencyMs, reason);
+}
+async function decideInner(opts, t0) {
+    if (!opts || typeof opts !== 'object') {
+        return failedResult('heuristic', 'heuristic', Date.now() - t0, 'decide: options object required');
+    }
+    let questionsMap;
+    try {
+        questionsMap = normalizeQuestions(opts.questions);
+    }
+    catch (err) {
+        return fallbackResult(opts, t0, `invalid questions: ${errMsg(err)}`);
+    }
+    const ids = Object.keys(questionsMap);
+    if (!ids.length) {
+        return failedResult('heuristic', 'heuristic', Date.now() - t0, 'no questions provided');
+    }
+    const stateErr = validateState(opts.state);
+    if (stateErr)
+        return fallbackResult(opts, t0, stateErr, questionsMap);
+    for (const id of ids) {
+        const qErr = validateQuestion({ ...questionsMap[id], id });
+        if (qErr)
+            return fallbackResult(opts, t0, qErr, questionsMap);
+    }
+    const timeoutMs = pickPositive(opts.timeoutMs, envNum('DEEPTHINK_DECISION_TIMEOUT_MS'), 8000);
+    const maxPayloadBytes = pickPositive(opts.maxPayloadBytes, envNum('DEEPTHINK_DECISION_MAX_BYTES'), 65536);
+    const maxRetries = typeof opts.maxRetries === 'number' && Number.isFinite(opts.maxRetries) && opts.maxRetries >= 0
+        ? Math.floor(opts.maxRetries)
+        : 1;
+    if (opts.signal?.aborted)
+        return fallbackResult(opts, t0, 'aborted by caller', questionsMap);
+    const target = await resolveTarget(opts, timeoutMs, opts.signal);
+    if ('error' in target)
+        return fallbackResult(opts, t0, target.error, questionsMap);
+    const provider = target.provider;
+    const model = target.model;
+    if (provider === 'heuristic') {
+        const answers = computeHeuristicAnswers(opts, opts.state, questionsMap);
+        if (!answers)
+            return failedResult('heuristic', 'heuristic', Date.now() - t0, 'heuristic could not answer all questions');
+        const res = {
+            ok: true,
+            backend: 'heuristic',
+            model: 'heuristic',
+            answers,
+            latencyMs: Date.now() - t0,
+            inputTokens: null,
+            fallbackUsed: false,
+            cached: false,
+        };
+        recordCalibration(opts, res);
+        return res;
+    }
+    const cacheKey = decisionCacheKey({ state: opts.state, questions: questionsMap, model, provider, images: opts.images });
+    if (!opts.bypassCache) {
+        const hit = decisionCache.get(cacheKey);
+        if (hit) {
+            return { ...hit, answers: { ...hit.answers }, cached: true, latencyMs: Date.now() - t0 };
+        }
+    }
+    if (opts.signal?.aborted)
+        return fallbackResult(opts, t0, 'aborted by caller', questionsMap);
+    const quirks = provider === 'ollama' || provider === 'typesafe' || provider === 'compat';
+    let prepared;
+    try {
+        prepared = prepareForModel(model, questionsMap, quirks);
+    }
+    catch (err) {
+        return fallbackResult(opts, t0, errMsg(err), questionsMap);
+    }
+    if (prepared.mode === 'tev1' && estimateTokens(opts.state, prepared.wireQuestions) > 2050) {
+        return {
+            ok: false,
+            backend: provider,
+            model,
+            answers: {},
+            latencyMs: Date.now() - t0,
+            inputTokens: null,
+            fallbackUsed: true,
+            cached: false,
+            error: 'tev1_input_limit',
+        };
+    }
+    const ctx = {
+        provider,
+        model,
+        state: opts.state,
+        questionsMap,
+        prepared,
+        images: opts.images,
+        timeoutMs,
+        maxRetries,
+        maxPayloadBytes,
+        signal: opts.signal,
+        baseUrl: opts.baseUrl,
+        apiKey: opts.apiKey,
+        accountId: opts.accountId,
+    };
+    const promptSummary = buildPromptSummary(provider, model, opts.state, questionsMap);
+    const traceId = traceBegin(opts.trace, model, promptSummary);
+    let outcome;
+    try {
+        outcome = await callBackend(ctx);
+    }
+    catch (err) {
+        const de = err instanceof DecisionError ? err : new DecisionError(errMsg(err), { retryable: false });
+        let reason = de.message;
+        if (provider === 'openrouter' && de.status === 404) {
+            reason += ' (openrouter /v1/systemone is unverified; documented route is /api/v1/decisions)';
+        }
+        traceEnd(opts.trace, traceId, {
+            latencyMs: Date.now() - t0,
+            status: de.aborted ? 'aborted' : de.timeout ? 'timeout' : 'error',
+            error: reason,
+            response: '',
+            promptTokens: null,
+            responseTokens: 0,
+        });
+        return fallbackResult(opts, t0, reason, questionsMap);
+    }
+    const answers = normalizeAnswers(outcome.answers, questionsMap);
+    if (!answers) {
+        const msg = `${provider}: malformed response (incomplete or invalid answers)`;
+        traceEnd(opts.trace, traceId, {
+            latencyMs: Date.now() - t0,
+            status: 'error',
+            error: msg,
+            response: '',
+            promptTokens: outcome.inputTokens ?? null,
+            responseTokens: 0,
+        });
+        return fallbackResult(opts, t0, msg, questionsMap);
+    }
+    const result = {
+        ok: true,
+        backend: provider,
+        model: outcome.model || model,
+        answers,
+        latencyMs: Date.now() - t0,
+        inputTokens: outcome.inputTokens ?? null,
+        fallbackUsed: false,
+        cached: false,
+    };
+    traceEnd(opts.trace, traceId, {
+        latencyMs: result.latencyMs,
+        status: 'ok',
+        error: null,
+        response: safeJson(answers).slice(0, 2000),
+        promptTokens: result.inputTokens,
+        responseTokens: 0,
+    });
+    if (!opts.bypassCache)
+        decisionCache.set(cacheKey, result);
+    recordCalibration(opts, result);
+    return result;
+}
+export async function decide(opts) {
+    const t0 = Date.now();
+    try {
+        return await decideInner(opts, t0);
+    }
+    catch (err) {
+        try {
+            return fallbackResult(opts, t0, `decision error: ${errMsg(err)}`);
+        }
+        catch {
+            return failedResult('heuristic', 'heuristic', Date.now() - t0, `decision error: ${errMsg(err)}`);
+        }
+    }
+}

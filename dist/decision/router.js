@@ -428,6 +428,7 @@ async function runGate(opts, state, questions) {
         model: opts?.model,
         provider: opts?.provider,
         timeoutMs: opts?.timeoutMs,
+        maxRetries: opts?.maxRetries,
         signal: opts?.signal,
         trace: opts?.trace,
         bypassCache: opts?.bypassCache,
@@ -547,6 +548,7 @@ export async function planEffortConfig(input, opts) {
         model: opts?.decisionModel ?? opts?.model,
         provider: opts?.decisionProvider ?? opts?.provider,
         timeoutMs: opts?.timeoutMs,
+        maxRetries: opts?.maxRetries,
         signal: opts?.signal,
         trace: opts?.trace,
         bypassCache: opts?.bypassCache,
@@ -742,6 +744,7 @@ function mapResearch(res, hasSnippet) {
         aboutTarget: aboutP >= 0.5,
         claimSupported: hasSnippet ? claimP >= 0.5 : true,
         probability: aboutP,
+        claimProbability: claimP,
     };
 }
 const CLAIM_STOPWORDS = new Set([
@@ -782,6 +785,7 @@ function heuristicResearch(input, res) {
         aboutTarget,
         claimSupported,
         probability: aboutTarget ? 0.7 : 0.3,
+        claimProbability: hasSnippet ? (claimSupported ? 0.7 : 0.3) : 1,
     };
     return withHeuristicMeta(base, res);
 }

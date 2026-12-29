@@ -19,7 +19,7 @@
 // is what actually lets it finish with the ANSWER line (tested).
 
 import type { Message } from './types.js';
-import { analyzeTrajectory } from './confidenceDynamics.js';
+import { analyzeTrajectory, combineFallbackSignals } from './confidenceDynamics.js';
 import type { ConfidenceMetrics, TokenLogprob } from './confidenceDynamics.js';
 import {
   canonicalAnswer,
@@ -246,11 +246,28 @@ function clamp01(x: number): number {
   return Math.min(1, Math.max(0, x));
 }
 
-// verbal confidence down-weighted by trajectory shape and worst group
-function voteWeight(conf: number, metrics: ConfidenceMetrics | null): number {
-  if (!metrics) return conf;
-  return conf * (0.5 + 0.5 * clamp01(metrics.consilience)) * (0.5 + 0.5 * clamp01(metrics.lowestGroupConf));
+// per-probe metric multiplier: trajectory shape times worst group; 1 without logprobs
+function metricFactor(metrics: ConfidenceMetrics | null): number {
+  if (!metrics) return 1;
+  return (0.5 + 0.5 * clamp01(metrics.consilience)) * (0.5 + 0.5 * clamp01(metrics.lowestGroupConf));
 }
+
+// divide by the wave's mean multiplier so vote totals stay on the verbal
+// confidence scale: three agreeing 0.9s still total 2.7 with or without logprobs
+function waveMeanFactor(items: WaveItem[]): number {
+  if (!items.length) return 1;
+  let sum = 0;
+  for (const w of items) sum += metricFactor(w.metrics);
+  const mean = sum / items.length;
+  return mean > 0 ? mean : 1;
+}
+
+// logprob-less weight: decision-model soundness blended with verbal confidence
+function fallbackWeight(conf: number, soundness: number | null): number {
+  return combineFallbackSignals({ soundness, verbalConfidence: conf }).score;
+}
+
+type SandboxCheck = (cand: { tag: string; answer: string | null; text: string }) => Promise<boolean | null> | boolean | null;
 
 function wantsLogprobs(opts: Record<string, unknown>): boolean {
   const o = (opts.options || {}) as Record<string, unknown>;
@@ -395,8 +412,12 @@ export async function runThink(
   // reasoning moves, exactly what a probe should try. it's system-content,
   // so the KV-cache sharing across probes is preserved.
   const guide = (opts.evolvedGuide as string) || '';
+  const domainList = Array.isArray(opts.probeDomains)
+    ? (opts.probeDomains as unknown[]).filter((d): d is string => typeof d === 'string' && d.trim().length > 0).slice(0, 4)
+    : [];
+  const domainHint = domainList.length ? `\n\nLikely domain: ${domainList.join(', ')}. Lean on techniques built for it.` : '';
   const probeSys = (p: { body: string }) =>
-    `${THINK_SYS}\n${p.body}\n\n${ANSWER_LINE}` + (guide ? `\n\nAlso apply these techniques to your reasoning:\n${guide}` : '');
+    `${THINK_SYS}\n${p.body}\n\n${ANSWER_LINE}` + domainHint + (guide ? `\n\nAlso apply these techniques to your reasoning:\n${guide}` : '');
 
   const probeCountRaw = Number(opts.probeCount);
   const probeCount = Number.isFinite(probeCountRaw) && probeCountRaw > 0 ? Math.floor(probeCountRaw) : 0;
@@ -409,6 +430,12 @@ export async function runThink(
   const userOnChunk = typeof opts.onChunk === 'function' ? (opts.onChunk as OnChunk) : null;
   const nativeHint = opts.nativeThinking === true;
   const analyzeOpts = typeof opts.difficulty === 'number' && Number.isFinite(opts.difficulty) ? { difficulty: opts.difficulty } : {};
+  const probeSoundness = typeof opts.probeSoundness === 'number' && Number.isFinite(opts.probeSoundness)
+    ? opts.probeSoundness
+    : (typeof opts.soundness === 'number' && Number.isFinite(opts.soundness) ? opts.soundness : null);
+  const sandboxCheck = typeof opts.sandboxCheck === 'function' ? (opts.sandboxCheck as SandboxCheck) : null;
+  const baseWeight = (conf: number, metrics: ConfidenceMetrics | null): number =>
+    metrics ? conf : fallbackWeight(conf, probeSoundness);
 
   const baseOpts: Record<string, unknown> = collectLogprobs
     ? { ...opts, options: { ...((opts.options as Record<string, unknown> | undefined) || {}), logprobs: true, top_logprobs: 5 } }
@@ -467,32 +494,71 @@ export async function runThink(
   let setsReason: string | null = null;
   let setsWinner: string | null = null;
   let setsSettled = false;
+  let analysisText: string | null = null;
 
   if (setsActive && wave.length) {
     const cands: SetsCandidate[] = [];
     const verbal = new Map<SetsCandidate, number>();
+    const baseByCand = new Map<SetsCandidate, number>();
+    const factorByCand = new Map<SetsCandidate, number>();
+    const reweigh = (): void => {
+      const mean = waveMeanFactor(wave);
+      for (const c of cands) {
+        c.confidence = (baseByCand.get(c) ?? c.confidence) * ((factorByCand.get(c) ?? 1) / mean);
+      }
+    };
     const pushCand = (w: WaveItem): SetsCandidate => {
       const conf = extractConfidence(w.text);
-      const weight = voteWeight(conf, w.metrics);
+      const base = baseWeight(conf, w.metrics);
       const c: SetsCandidate = {
         index: cands.length,
         paradigm: w.tag,
         temperature: w.temperature,
         text: w.text,
         answer: extractAnswer(w.text) ?? extractFinalAnswer(w.text),
-        confidence: weight,
+        confidence: base,
         metrics: w.metrics,
         verified: undefined,
         feedback: null
       };
       verbal.set(c, conf);
+      baseByCand.set(c, base);
+      factorByCand.set(c, metricFactor(w.metrics));
       cands.push(c);
+      reweigh();
       return c;
     };
     for (const w of wave) pushCand(w);
 
+    if (sandboxCheck) {
+      // ground-truth stamp on the top distinct answers only; two runs max
+      const ranked = cands.filter((c) => c.answer).sort((a, b) => b.confidence - a.confidence);
+      const seen = new Set<string>();
+      let runs = 0;
+      for (const c of ranked) {
+        if (runs >= 2) break;
+        const key = canonicalAnswer(c.answer);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        runs++;
+        let ok: boolean | null = null;
+        try {
+          const r = await sandboxCheck({ tag: c.paradigm, answer: c.answer, text: c.text });
+          ok = typeof r === 'boolean' ? r : null;
+        } catch (err) {
+          if (aborted()) throw err;
+          ok = null;
+        }
+        c.sandboxOk = ok;
+      }
+      if (aborted()) return results;
+    }
+
     const select = () => {
-      const pool = vgSearchSelect(cands, { discardBottomFraction: 0.25 });
+      let pool = vgSearchSelect(cands, { discardBottomFraction: 0.25 });
+      // grounded candidates outrank verbal confidence; never let pruning drop one
+      const grounded = cands.filter((c) => c.sandboxOk === true);
+      if (grounded.length && !grounded.some((c) => pool.includes(c))) pool = [...pool, ...grounded];
       return pool.length ? selectWinner(pool) : null;
     };
     let sel = select();
@@ -585,13 +651,14 @@ export async function runThink(
     // three 0.7s); a lone confident probe does NOT outvote a pair.
     type Ballot = ThinkAnswer;
     const tally = (texts: WaveItem[]) => {
+      const mean = waveMeanFactor(texts);
       const votes: Ballot[] = texts.map((w) => {
         const conf = extractConfidence(w.text);
         return {
           tag: w.tag,
           answer: extractAnswer(w.text),
           conf,
-          weight: voteWeight(conf, w.metrics),
+          weight: baseWeight(conf, w.metrics) * (metricFactor(w.metrics) / mean),
           metrics: w.metrics,
           temperature: w.temperature
         };
@@ -657,6 +724,7 @@ export async function runThink(
       );
       const synth = synthRes.text;
       if (synth) {
+        chunks.push(`CONSOLIDATED:\n${synth}`);
         const sAns = extractAnswer(synth);
         if (sAns) {
           // synthesis is the coordinator; it votes with full weight (it saw
@@ -683,6 +751,7 @@ export async function runThink(
       const winTexts = wave.filter(w => winTags.includes(w.tag)).map(w => w.text).filter(Boolean);
       if (winTexts.length) consensusText = winTexts.join('\n\n---\n\n');
     }
+    analysisText = chunks.join('\n\n');
   }
 
   if (!wave.length || aborted()) return results;
@@ -701,7 +770,7 @@ export async function runThink(
     });
   });
 
-  results.analysis = wave.map((w) => `${w.tag.toUpperCase()}:\n${w.text}`).join('\n\n');
+  results.analysis = analysisText ?? wave.map((w) => `${w.tag.toUpperCase()}:\n${w.text}`).join('\n\n');
   results.answers = answers;
   results.consensus = consensus;
   results.agreement = agreement;
@@ -709,7 +778,7 @@ export async function runThink(
   results.probeMetrics = probeMetrics;
   results.signalSource = probeMetrics.length
     ? 'logprobs'
-    : (typeof opts.probeSoundness === 'number' || typeof opts.soundness === 'number' ? 'decision_model' : 'heuristic');
+    : (probeSoundness !== null ? 'decision_model' : 'heuristic');
   if (setsReason !== null) results.setsReason = setsReason;
   if (setsWinner !== null) results.setsWinner = setsWinner;
   return results;

@@ -80,8 +80,10 @@ export function attachReflexion(callChat, input, opts = {}) {
         async learn(failure, proof) {
             const hasProof = proof !== undefined && proof !== null;
             const verified = typeof proof === 'boolean' ? proof : proof?.verified === true;
-            // grounded lessons never persist without a verifier's confirmation
-            if ((opts.groundedOnly === true || hasProof) && !verified) {
+            // grounded by default: no lesson persists without a verified proof;
+            // groundedOnly:false restores unverified writes for legacy callers
+            const grounded = opts.groundedOnly !== false;
+            if (!verified && (grounded || hasProof)) {
                 return { input: text, lesson: '', key, at: Date.now(), verified: false, skipped: true };
             }
             const lesson = await writeLesson(callChat, input, failure, opts);

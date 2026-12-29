@@ -282,6 +282,183 @@ function numKey(v) {
     const rounded = Number(v.toPrecision(6));
     return `num:${Object.is(rounded, -0) ? 0 : rounded}`;
 }
+const RAT_LIMIT = 10n ** 300n;
+const RAT_EXPR = /^[\d\s+\-*/^().%]+$/;
+function ratBounded(r) {
+    if (!r)
+        return null;
+    const a = r.n < 0n ? -r.n : r.n;
+    return a < RAT_LIMIT && r.d < RAT_LIMIT ? r : null;
+}
+function ratPow(a, e) {
+    if (e < 0n) {
+        if (a.n === 0n)
+            return null;
+        const p = ratPow(a, -e);
+        return p ? ratBounded(normRat(p.d, p.n)) : null;
+    }
+    if (e > 4000n)
+        return null;
+    let out = { n: 1n, d: 1n };
+    let b = a;
+    let k = e;
+    while (k > 0n) {
+        if (k & 1n) {
+            const next = ratBounded(normRat(out.n * b.n, out.d * b.d));
+            if (!next)
+                return null;
+            out = next;
+        }
+        k >>= 1n;
+        if (k > 0n) {
+            const sq = ratBounded(normRat(b.n * b.n, b.d * b.d));
+            if (!sq)
+                return null;
+            b = sq;
+        }
+    }
+    return out;
+}
+// exact BigInt rational arithmetic so 2+3 and 5 land on the same key
+function evalRatExpr(src) {
+    let i = 0;
+    function fail() {
+        throw new Error('rat');
+    }
+    function within(r) {
+        const v = ratBounded(r);
+        if (!v)
+            fail();
+        return v;
+    }
+    function skip() {
+        while (i < src.length && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r'))
+            i++;
+    }
+    function primary() {
+        skip();
+        const c = src[i];
+        let v;
+        if (c === '(') {
+            i++;
+            v = sum();
+            skip();
+            if (src[i] !== ')')
+                fail();
+            i++;
+        }
+        else if (c !== undefined && ((c >= '0' && c <= '9') || c === '.')) {
+            const start = i;
+            while (i < src.length && (src[i] === '.' || (src[i] >= '0' && src[i] <= '9')))
+                i++;
+            const m = /^(\d+)(?:\.(\d*))?$/.exec(src.slice(start, i)) || /^(\d*)\.(\d+)$/.exec(src.slice(start, i));
+            if (!m)
+                fail();
+            const intPart = m[1] || '0';
+            const fracPart = m[2] || '';
+            if (intPart.length + fracPart.length > 300)
+                fail();
+            const digits = (intPart + fracPart).replace(/^0+(?=\d)/, '');
+            const r = normRat(BigInt(digits || '0'), 10n ** BigInt(fracPart.length));
+            if (!r)
+                fail();
+            v = r;
+        }
+        else {
+            fail();
+        }
+        skip();
+        if (src[i] === '%') {
+            i++;
+            v = within(normRat(v.n, v.d * 100n));
+        }
+        return v;
+    }
+    function power() {
+        const base = primary();
+        skip();
+        if (src[i] === '^' || (src[i] === '*' && src[i + 1] === '*')) {
+            i += src[i] === '^' ? 1 : 2;
+            const ex = unary();
+            // non-integer exponents are irrational, leave them to the symbolic path
+            if (ex.d !== 1n)
+                fail();
+            return within(ratPow(base, ex.n));
+        }
+        return base;
+    }
+    function unary() {
+        skip();
+        const c = src[i];
+        if (c === '+') {
+            i++;
+            return unary();
+        }
+        if (c === '-') {
+            i++;
+            const v = unary();
+            return { n: -v.n, d: v.d };
+        }
+        return power();
+    }
+    function term() {
+        let v = unary();
+        for (;;) {
+            skip();
+            const c = src[i];
+            if (c === '*' && src[i + 1] !== '*') {
+                i++;
+                const b = unary();
+                v = within(normRat(v.n * b.n, v.d * b.d));
+                continue;
+            }
+            if (c === '/') {
+                i++;
+                const b = unary();
+                if (b.n === 0n)
+                    fail();
+                v = within(normRat(v.n * b.d, v.d * b.n));
+                continue;
+            }
+            if (c === '(') {
+                const b = unary();
+                v = within(normRat(v.n * b.n, v.d * b.d));
+                continue;
+            }
+            return v;
+        }
+    }
+    function sum() {
+        let v = term();
+        for (;;) {
+            skip();
+            const c = src[i];
+            if (c === '+') {
+                i++;
+                const b = term();
+                v = within(normRat(v.n * b.d + b.n * v.d, v.d * b.d));
+                continue;
+            }
+            if (c === '-') {
+                i++;
+                const b = term();
+                v = within(normRat(v.n * b.d - b.n * v.d, v.d * b.d));
+                continue;
+            }
+            return v;
+        }
+    }
+    try {
+        const v = sum();
+        skip();
+        if (i !== src.length)
+            return null;
+        return within(v);
+    }
+    catch {
+        return null;
+    }
+}
 function evalNumeric(latex, plain) {
     for (const candidate of [latex, plain]) {
         const v = evalMathExpr(candidate);
@@ -317,6 +494,11 @@ export function canonicalAnswer(text) {
         const r = parseRat(latex);
         if (r)
             return formatRat(r);
+        if (RAT_EXPR.test(latex)) {
+            const exact = evalRatExpr(latex);
+            if (exact)
+                return formatRat(exact);
+        }
         const v = evalNumeric(latex, raw);
         if (v !== null)
             return numKey(v);
@@ -415,7 +597,6 @@ function statsOf(groups, posOf) {
     });
 }
 export function selectWinner(cands, opts) {
-    void opts; // sandbox status rides on candidate.sandboxOk
     if (!Array.isArray(cands) || cands.length === 0) {
         throw new Error('selectWinner: candidates must be a non-empty array');
     }
@@ -424,7 +605,9 @@ export function selectWinner(cands, opts) {
     const allStats = statsOf(groupByAnswer(cands), posOf);
     allStats.sort((a, b) => (b.weight - a.weight) || (a.minIndex - b.minIndex));
     const summary = allStats.map((g) => ({ answer: g.answer, weight: g.weight, count: g.count }));
-    const sandboxPool = cands.filter((c) => c.sandboxOk === true);
+    // cross-validated callers treat untagged candidates as sandbox-verified
+    const cross = opts?.sandboxCrossValidated === true;
+    const sandboxPool = cands.filter((c) => (cross ? c.sandboxOk !== false : c.sandboxOk === true));
     if (sandboxPool.length) {
         const sg = statsOf(groupByAnswer(sandboxPool), posOf);
         sg.sort((a, b) => (b.weight - a.weight) || (b.maxConf - a.maxConf) || (a.minIndex - b.minIndex));

@@ -180,9 +180,70 @@ test('canonicalAnswer: symbolic expressions map to num:<6 sig figs>', () => {
   assert.equal(canonicalAnswer('pi'), 'num:3.14159');
   assert.equal(canonicalAnswer('\u03c0'), 'num:3.14159');
   assert.equal(canonicalAnswer('\\pi'), 'num:3.14159');
-  assert.equal(canonicalAnswer('2+2'), 'num:4');
-  assert.equal(canonicalAnswer('2*3'), 'num:6');
-  assert.equal(canonicalAnswer('3/2 + 1/2'), 'num:2');
+  assert.equal(canonicalAnswer('2^0.5'), 'num:1.41421');
+  assert.equal(canonicalAnswer('3^(1/2)'), 'num:1.73205');
+});
+
+test('canonicalAnswer: integer arithmetic unifies with plain integers', () => {
+  assert.equal(canonicalAnswer('2+3'), '5');
+  assert.equal(canonicalAnswer('2+3'), canonicalAnswer('5'));
+  assert.equal(canonicalAnswer('2+2'), '4');
+  assert.equal(canonicalAnswer('2*3'), '6');
+  assert.equal(canonicalAnswer('10-4'), '6');
+  assert.equal(canonicalAnswer('7^2'), '49');
+  assert.equal(canonicalAnswer('2**3'), '8');
+  assert.equal(canonicalAnswer('3/2 + 1/2'), '2');
+  assert.equal(canonicalAnswer('(1+2)*(3+4)'), '21');
+  assert.equal(canonicalAnswer('2(3+4)'), '14');
+  assert.equal(canonicalAnswer('-2+5'), '3');
+  assert.equal(canonicalAnswer('\\boxed{2+3}'), '5');
+});
+
+test('canonicalAnswer: rational arithmetic lands on the reduced p/q form', () => {
+  assert.equal(canonicalAnswer('1/2+1/2'), '1');
+  assert.equal(canonicalAnswer('1/2+1/2'), canonicalAnswer('1'));
+  assert.equal(canonicalAnswer('\\frac{1}{2}+\\frac{1}{2}'), '1');
+  assert.equal(canonicalAnswer('\\frac{1}{3}+\\frac{2}{3}'), '1');
+  assert.equal(canonicalAnswer('0.5+0.25'), '3/4');
+  assert.equal(canonicalAnswer('0.5+0.25'), canonicalAnswer('3/4'));
+  assert.equal(canonicalAnswer('0.5+0.25'), canonicalAnswer('0.75'));
+  assert.equal(canonicalAnswer('1/3+1/6'), '1/2');
+  assert.equal(canonicalAnswer('2/3 - 1/6'), '1/2');
+  assert.equal(canonicalAnswer('1/2 * 2/3'), '1/3');
+  assert.equal(canonicalAnswer('(1/2)/(3/4)'), '2/3');
+  assert.equal(canonicalAnswer('1/3 + 1/7'), '10/21');
+  assert.equal(canonicalAnswer('2^-1'), '1/2');
+});
+
+test('canonicalAnswer: decimal arithmetic absorbs float noise', () => {
+  assert.equal(canonicalAnswer('0.1+0.2'), '3/10');
+  assert.equal(canonicalAnswer('0.1+0.2'), canonicalAnswer('0.3'));
+  assert.equal(canonicalAnswer('1.5*2'), '3');
+  assert.equal(canonicalAnswer('0.25+0.5'), '3/4');
+  assert.equal(canonicalAnswer('0.75+0.25'), '1');
+  assert.equal(canonicalAnswer('1.05-0.05'), '1');
+});
+
+test('canonicalAnswer: percent arithmetic unifies with rationals', () => {
+  assert.equal(canonicalAnswer('50%+25%'), '3/4');
+  assert.equal(canonicalAnswer('50%+25%'), canonicalAnswer('0.75'));
+  assert.equal(canonicalAnswer('25%*2'), '1/2');
+  assert.equal(canonicalAnswer('50%+50%'), '1');
+  assert.equal(canonicalAnswer('100%-25%'), '3/4');
+  assert.equal(canonicalAnswer('10%+10%+10%'), '3/10');
+  assert.equal(canonicalAnswer('1/2+50%'), '1');
+  assert.equal(canonicalAnswer('0.5+25%'), '3/4');
+});
+
+test('canonicalAnswer: irrational values stay non-colliding with rationals', () => {
+  assert.ok(canonicalAnswer('sqrt(2)').startsWith('num:'));
+  assert.notEqual(canonicalAnswer('sqrt(2)'), canonicalAnswer('1.41421'));
+  assert.notEqual(canonicalAnswer('sqrt(2)'), canonicalAnswer('1.41421356'));
+  assert.notEqual(canonicalAnswer('pi'), canonicalAnswer('3.14159'));
+  assert.notEqual(canonicalAnswer('pi'), canonicalAnswer('22/7'));
+  assert.equal(canonicalAnswer('2^0.5'), canonicalAnswer('sqrt(2)'));
+  assert.equal(canonicalAnswer('sqrt(8)/2'), canonicalAnswer('sqrt(2)'));
+  assert.notEqual(canonicalAnswer('sqrt(3)'), canonicalAnswer('sqrt(2)'));
 });
 
 test('canonicalAnswer: non-equivalences stay distinct', () => {
@@ -410,6 +471,58 @@ test('selectWinner: sandbox outranks an unanimous group', () => {
   const r = selectWinner([sb, u1, u2]);
   assert.equal(r.winner, sb);
   assert.equal(r.reason, 'sandbox');
+});
+
+test('selectWinner: sandboxCrossValidated treats untagged candidates as sandbox-verified', () => {
+  const a = cand({ index: 0, answer: '1', confidence: 0.4 });
+  const b = cand({ index: 1, answer: '2', confidence: 0.9 });
+  const r = selectWinner([a, b], { sandboxCrossValidated: true });
+  assert.equal(r.reason, 'sandbox');
+  assert.equal(r.winner, b);
+});
+
+test('selectWinner: sandboxCrossValidated still excludes sandboxOk:false', () => {
+  const bad = cand({ index: 0, answer: '1', confidence: 0.9, sandboxOk: false });
+  const ok = cand({ index: 1, answer: '2', confidence: 0.3 });
+  const r = selectWinner([bad, ok], { sandboxCrossValidated: true });
+  assert.equal(r.reason, 'sandbox');
+  assert.equal(r.winner, ok);
+});
+
+test('selectWinner: sandboxCrossValidated false or absent ignores untagged candidates', () => {
+  const a = cand({ index: 0, answer: '1', confidence: 0.4 });
+  const b = cand({ index: 1, answer: '2', confidence: 0.9 });
+  for (const opts of [undefined, {}, { sandboxCrossValidated: false }]) {
+    const r = selectWinner([a, b], opts);
+    assert.equal(r.reason, 'weighted');
+    assert.equal(r.winner, b);
+  }
+});
+
+test('selectWinner: sandboxCrossValidated falls through when every candidate is sandboxOk:false', () => {
+  const a = cand({ index: 0, answer: '1', confidence: 0.4, sandboxOk: false });
+  const b = cand({ index: 1, answer: '2', confidence: 0.9, sandboxOk: false });
+  const r = selectWinner([a, b], { sandboxCrossValidated: true });
+  assert.equal(r.reason, 'weighted');
+  assert.equal(r.winner, b);
+});
+
+test('selectWinner: sandboxCrossValidated groups equivalent answers and picks the heaviest', () => {
+  const a1 = cand({ index: 0, answer: '3/4', confidence: 0.4 });
+  const a2 = cand({ index: 1, answer: '0.75', confidence: 0.35 });
+  const b = cand({ index: 2, answer: '1/2', confidence: 0.6 });
+  const r = selectWinner([a1, a2, b], { sandboxCrossValidated: true });
+  assert.equal(r.reason, 'sandbox');
+  assert.equal(r.winner, a1);
+});
+
+test('selectWinner: sandboxCrossValidated pools explicit sandboxOk:true with untagged', () => {
+  const tagged = cand({ index: 0, answer: '9', confidence: 0.2, sandboxOk: true });
+  const loose = cand({ index: 1, answer: '8', confidence: 0.8 });
+  const rejected = cand({ index: 2, answer: '7', confidence: 0.95, sandboxOk: false });
+  const r = selectWinner([tagged, loose, rejected], { sandboxCrossValidated: true });
+  assert.equal(r.reason, 'sandbox');
+  assert.equal(r.winner, loose);
 });
 
 test('selectWinner: unanimous verified group beats a higher-confidence outlier', () => {

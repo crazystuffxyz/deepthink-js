@@ -694,7 +694,7 @@ When the task is complete, verify your work and respond with:
         const mod = await import('../../dist/decision/router.js');
         decideRisk = await mod.assessToolRisk(
           { tool: toolCall.tool, params: toolCall.params || {}, context: task?.description },
-          { timeoutMs: 1500 },
+          { timeoutMs: 1500, maxRetries: 0 },
         );
       } catch {}
       if (

@@ -13,6 +13,16 @@ function hasOwn(obj, key) {
 function putKey(obj, key, value) {
     Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 }
+function cloneDeep(v) {
+    if (v === null || typeof v !== 'object')
+        return v;
+    if (Array.isArray(v))
+        return v.map((x) => cloneDeep(x));
+    const out = {};
+    for (const [k, x] of Object.entries(v))
+        putKey(out, k, cloneDeep(x));
+    return out;
+}
 function clamp01(n) {
     if (!Number.isFinite(n))
         return 0;
@@ -286,14 +296,13 @@ export class DecisionCache {
         }
         this.store.delete(key);
         this.store.set(key, hit);
-        return hit.value;
+        return cloneDeep(hit.value);
     }
     set(key, value) {
         if (this.ttlMs <= 0)
             return;
         this.store.delete(key);
-        const copy = { ...value, answers: { ...value.answers } };
-        this.store.set(key, { value: copy, expiresAt: Date.now() + this.ttlMs });
+        this.store.set(key, { value: cloneDeep(value), expiresAt: Date.now() + this.ttlMs });
         while (this.store.size > this.maxEntries) {
             const oldest = this.store.keys().next();
             if (oldest.done)
@@ -504,11 +513,29 @@ function isLocalBase(base) {
         return false;
     }
 }
+const CLOUDFLARE_DEFAULT_MODEL = 'clef-2';
+const OPENROUTER_DEFAULT_MODEL = 'cloudflare/clef-flash';
 function shortCloudflareModel(model) {
     let m = String(model || '').trim();
     m = m.replace(/^@cf\/cloudflare\//i, '');
     m = m.replace(/:cloud$/i, '').replace(/-cloud$/i, '');
-    return m || 'clef-2';
+    return m || CLOUDFLARE_DEFAULT_MODEL;
+}
+// model id shape names the provider when none was given
+function inferProvider(model) {
+    const m = model.trim();
+    if (/^@cf\//i.test(m))
+        return 'cloudflare';
+    if (m.includes('/'))
+        return 'openrouter';
+    if (m.includes(':'))
+        return 'ollama';
+    return null;
+}
+function hasCloudflareCreds(opts) {
+    const optKey = typeof opts.apiKey === 'string' ? opts.apiKey.trim() : '';
+    const optAccount = typeof opts.accountId === 'string' ? opts.accountId.trim() : '';
+    return !!(optAccount || envStr('CLOUDFLARE_ACCOUNT_ID')) && !!(optKey || envStr('CLOUDFLARE_API_TOKEN'));
 }
 async function resolveTarget(opts, timeoutMs, signal) {
     const explicitModel = (typeof opts.model === 'string' && opts.model.trim()) || envStr('DEEPTHINK_DECISION_MODEL');
@@ -530,22 +557,26 @@ async function resolveTarget(opts, timeoutMs, signal) {
             return { error: disc.ok ? `ollama: no decision-capable model on daemon at ${host}` : `ollama: daemon unreachable at ${host}` };
         }
         if (provider === 'cloudflare')
-            return { provider, model: explicitModel || 'clef-2' };
+            return { provider, model: explicitModel || CLOUDFLARE_DEFAULT_MODEL };
         if (provider === 'openrouter')
-            return { provider, model: explicitModel || 'cloudflare/clef-2' };
+            return { provider, model: explicitModel || OPENROUTER_DEFAULT_MODEL };
         return { provider, model: explicitModel || 'clef-2:cloud' };
+    }
+    if (explicitModel) {
+        const inferred = inferProvider(explicitModel);
+        if (inferred)
+            return { provider: inferred, model: explicitModel };
+        return { provider: hasCloudflareCreds(opts) ? 'cloudflare' : 'ollama', model: explicitModel };
     }
     const host = ollamaHost(opts.baseUrl);
     const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal);
-    if (disc.ok && (disc.model || explicitModel))
-        return { provider: 'ollama', model: explicitModel || disc.model };
-    const optKey = typeof opts.apiKey === 'string' ? opts.apiKey.trim() : '';
-    const optAccount = typeof opts.accountId === 'string' ? opts.accountId.trim() : '';
-    if ((optAccount || envStr('CLOUDFLARE_ACCOUNT_ID')) && (optKey || envStr('CLOUDFLARE_API_TOKEN'))) {
-        return { provider: 'cloudflare', model: explicitModel || 'clef-2' };
+    if (disc.ok && disc.model)
+        return { provider: 'ollama', model: disc.model };
+    if (hasCloudflareCreds(opts))
+        return { provider: 'cloudflare', model: CLOUDFLARE_DEFAULT_MODEL };
+    if ((typeof opts.apiKey === 'string' && opts.apiKey.trim()) || envStr('OPENROUTER_API_KEY')) {
+        return { provider: 'openrouter', model: OPENROUTER_DEFAULT_MODEL };
     }
-    if (optKey || envStr('OPENROUTER_API_KEY'))
-        return { provider: 'openrouter', model: explicitModel || 'cloudflare/clef-2' };
     return { error: 'no decision provider available (no ollama decision model, cloudflare, or openrouter credentials)' };
 }
 const POSITIVE_RE = /\b(yes|true|correct|valid|safe|healthy|good|works|working|success|successful|pass|passed|ok|clean|present|supports?|contains?)\b/gi;
@@ -1062,7 +1093,7 @@ async function decideInner(opts, t0) {
     if (!opts.bypassCache) {
         const hit = decisionCache.get(cacheKey);
         if (hit) {
-            return { ...hit, answers: { ...hit.answers }, cached: true, latencyMs: Date.now() - t0 };
+            return { ...hit, cached: true, latencyMs: Date.now() - t0 };
         }
     }
     if (opts.signal?.aborted)

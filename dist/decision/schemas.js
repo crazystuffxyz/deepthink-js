@@ -193,9 +193,13 @@ function normalizeOneAnswer(raw, q) {
         return { type: 'noul', noul: clamp01(p) };
     }
     if (type === 'choice') {
+        const hasProbField = raw.probabilities !== undefined && raw.probabilities !== null;
         let probs = clampProbMap(raw.probabilities);
         let choice = typeof raw.choice === 'string' && raw.choice ? raw.choice : '';
         if (Object.keys(probs).length === 0) {
+            // unusable probability map is malformed, not a certain pick
+            if (hasProbField)
+                return null;
             if (!choice)
                 return null;
             probs = {};

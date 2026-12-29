@@ -241,6 +241,17 @@ await test('schemas: withOther, validation, normalization, tokens and entropy', 
   assert.equal(filled.q2.confidence, 0.25);
   assert.equal(normalizeAnswers({ q2: filled.q2 }, { q2: cq('q2'), q3: nq('q3') }), null);
 
+  // supplied probabilities that hold no usable number are malformed, not a certain pick
+  assert.equal(
+    normalizeAnswers({ q2: { type: 'choice', choice: 'a', probabilities: { a: null, b: 'x' } } }, { q2: cq('q2') }),
+    null
+  );
+  assert.equal(normalizeAnswers({ q2: { type: 'choice', choice: 'a', probabilities: {} } }, { q2: cq('q2') }), null);
+  assert.equal(normalizeAnswers({ q2: { type: 'choice', choice: 'a', probabilities: 'nope' } }, { q2: cq('q2') }), null);
+  const sparse = normalizeAnswers({ q2: { type: 'choice', choice: 'a' } }, { q2: cq('q2') });
+  assert.deepEqual(sparse.q2.probabilities, { a: 1 });
+  assert.equal(sparse.q2.confidence, 1);
+
   const payload = { state: 'abcd', questions: [] };
   assert.equal(estimateTokens('abcd', []), Math.ceil(JSON.stringify(payload).length / 4));
   assert.equal(entropyOf({ a: 1 }), 0);
@@ -330,6 +341,83 @@ await test('ollama discovery picks clef-2:cloud from /api/tags when model and pr
     assert.equal(result.backend, 'ollama');
     assert.equal(result.model, 'clef-2');
   });
+});
+
+await test('explicit model: shape picks the provider, no /api/tags discovery, no reroute on discovery failure', async () => {
+  process.env.OPENROUTER_API_KEY = 'sk-or-env';
+  try {
+    await withMock((rec) => {
+      if (rec.method === 'GET' && rec.url === '/api/tags') return { status: 404, body: { error: 'no tags here' } };
+      if (rec.url === '/v1/decisions') {
+        return { status: 200, body: { model: rec.body.model, answers: answersFor(rec.body.questions) } };
+      }
+      if (rec.url.startsWith('/accounts/')) {
+        return { status: 200, body: { success: true, result: { model: 'clef-2', answers: answersFor(rec.body.questions) } } };
+      }
+      return { status: 200, body: { model: rec.body.model, answers: answersFor(rec.body.questions) } };
+    }, async (mock) => {
+      const ollama = await decide({
+        state: 'explicit ollama state',
+        questions: [nq('q1')],
+        model: 'clef-2:cloud',
+        baseUrl: mock.url,
+        bypassCache: true,
+      });
+      assert.equal(mock.requests.length, 1);
+      assert.equal(mock.requests[0].method, 'POST');
+      assert.equal(mock.requests[0].url, '/v1/systemone');
+      assert.equal(mock.requests[0].body.model, 'clef-2:cloud');
+      assert.equal(ollama.ok, true);
+      assert.equal(ollama.backend, 'ollama');
+      assert.equal(ollama.fallbackUsed, false);
+
+      const openrouter = await decide({
+        state: 'explicit openrouter state',
+        questions: [nq('q1')],
+        model: 'cloudflare/clef-flash',
+        apiKey: 'sk-or-opt',
+        baseUrl: mock.url,
+        bypassCache: true,
+      });
+      assert.equal(mock.requests.length, 2);
+      assert.equal(mock.requests[1].url, '/v1/decisions');
+      assert.equal(mock.requests[1].headers.authorization, 'Bearer sk-or-opt');
+      assert.equal(mock.requests[1].body.model, 'cloudflare/clef-flash');
+      assert.equal(openrouter.backend, 'openrouter');
+      assert.equal(openrouter.fallbackUsed, false);
+
+      const cloudflare = await decide({
+        state: 'explicit cloudflare state',
+        questions: [nq('q1')],
+        model: '@cf/cloudflare/clef-2',
+        accountId: 'acc',
+        apiKey: 'cf-token',
+        baseUrl: mock.url,
+        bypassCache: true,
+      });
+      assert.equal(mock.requests.length, 3);
+      assert.equal(mock.requests[2].url, '/accounts/acc/ai/run/@cf/cloudflare/clef-2');
+      assert.equal(mock.requests[2].body.model, 'clef-2');
+      assert.equal(cloudflare.backend, 'cloudflare');
+      assert.equal(cloudflare.fallbackUsed, false);
+
+      const bare = await decide({
+        state: 'explicit bare state',
+        questions: [nq('q1')],
+        model: 'clef-2',
+        baseUrl: mock.url,
+        bypassCache: true,
+      });
+      assert.equal(mock.requests.length, 4);
+      assert.equal(mock.requests[3].url, '/v1/systemone');
+      assert.equal(mock.requests[3].body.model, 'clef-2');
+      assert.equal(bare.backend, 'ollama');
+
+      assert.equal(mock.requests.filter((r) => r.method === 'GET').length, 0);
+    });
+  } finally {
+    delete process.env.OPENROUTER_API_KEY;
+  }
 });
 
 await test('cloudflare: URL shape, model in body, bearer auth, result and response-string envelopes', async () => {
@@ -613,7 +701,7 @@ await test('openrouter: documented /api/v1/decisions, bearer auth, answers envel
   });
 });
 
-await test('openrouter: env key resolves provider with default cloudflare/clef-2; images ride state parts', async () => {
+await test('openrouter: env key resolves provider with documented default cloudflare/clef-flash; images ride state parts', async () => {
   process.env.OPENROUTER_API_KEY = 'sk-or-env';
   try {
     await withMock((rec) => {
@@ -630,11 +718,11 @@ await test('openrouter: env key resolves provider with default cloudflare/clef-2
       const req = mock.requests[1];
       assert.equal(req.url, '/v1/decisions');
       assert.equal(req.headers.authorization, 'Bearer sk-or-env');
-      assert.equal(req.body.model, 'cloudflare/clef-2');
+      assert.equal(req.body.model, 'cloudflare/clef-flash');
       assert.equal(req.body.state, 'env key state');
       assert.equal(plain.ok, true);
       assert.equal(plain.backend, 'openrouter');
-      assert.equal(plain.model, 'cloudflare/clef-2');
+      assert.equal(plain.model, 'cloudflare/clef-flash');
       assert.equal(plain.fallbackUsed, false);
       assert.equal(plain.inputTokens, 44);
 
@@ -1313,6 +1401,7 @@ await test('assessResearchInput: mock answers, snippet gating and dead-baseUrl h
     assert.equal(withSnippet.aboutTarget, true);
     assert.equal(withSnippet.claimSupported, false);
     assert.equal(withSnippet.probability, 0.9);
+    assert.equal(withSnippet.claimProbability, 0.2);
     assert.deepEqual(Object.keys(mock.requests[0].body.questions).sort(), ['claim_supported', 'is_about_target_company']);
     assert.ok(mock.requests[0].body.state.includes('Snippet:'));
 
@@ -1322,6 +1411,7 @@ await test('assessResearchInput: mock answers, snippet gating and dead-baseUrl h
     assert.equal(noSnippet.aboutTarget, false);
     assert.equal(noSnippet.claimSupported, true);
     assert.equal(noSnippet.probability, 0.2);
+    assert.equal(noSnippet.claimProbability, 1);
   });
 
   const dead = await deadUrl();
@@ -1336,6 +1426,7 @@ await test('assessResearchInput: mock answers, snippet gating and dead-baseUrl h
   assert.equal(hit.aboutTarget, true);
   assert.equal(hit.claimSupported, true);
   assert.equal(hit.probability, 0.7);
+  assert.equal(hit.claimProbability, 0.7);
 
   const off = await assessResearchInput(
     { query: 'apple iphone launch', targetCompany: 'NVIDIA', ticker: 'NVDA', snippet: 'Apple announced the new iPhone' },
@@ -1344,6 +1435,7 @@ await test('assessResearchInput: mock answers, snippet gating and dead-baseUrl h
   assert.equal(off.aboutTarget, false);
   assert.equal(off.probability, 0.3);
   assert.equal(off.claimSupported, true);
+  assert.equal(off.claimProbability, 0.7);
 
   const ticker = await assessResearchInput(
     { query: 'nvda earnings report', ticker: 'NVDA', snippet: 'NVDA beat earnings estimates' },
@@ -1363,6 +1455,77 @@ await test('assessResearchInput: mock answers, snippet gating and dead-baseUrl h
   assert.equal(untargeted.aboutTarget, true);
   assert.equal(untargeted.claimSupported, true);
   assert.equal(untargeted.probability, 0.7);
+  assert.equal(untargeted.claimProbability, 1);
+});
+
+await test('assessResearchInput: claimProbability tracks claim_supported separately from about-target probability', async () => {
+  await withMock((rec) => {
+    const state = rec.body.state;
+    if (state.includes('off target confident')) {
+      return {
+        status: 200,
+        body: {
+          model: 'clef-2',
+          answers: {
+            is_about_target_company: { type: 'noul', noul: 0.2 },
+            claim_supported: { type: 'noul', noul: 0.1 },
+          },
+        },
+      };
+    }
+    if (state.includes('about target unsure')) {
+      return {
+        status: 200,
+        body: {
+          model: 'clef-2',
+          answers: {
+            is_about_target_company: { type: 'noul', noul: 0.95 },
+            claim_supported: { type: 'noul', noul: 0.49 },
+          },
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        model: 'clef-2',
+        answers: {
+          is_about_target_company: { type: 'noul', noul: 0.95 },
+          claim_supported: { type: 'noul', noul: 0.91 },
+        },
+      },
+    };
+  }, async (mock) => {
+    const opts = { provider: 'ollama', model: 'clef-2:cloud', baseUrl: mock.url, bypassCache: true };
+    const off = await assessResearchInput(
+      { query: 'off target confident', targetCompany: 'NVIDIA', ticker: 'NVDA', snippet: 'NVIDIA snippet' },
+      opts
+    );
+    assert.equal(off.backend, 'ollama');
+    assert.equal(off.fallbackUsed, false);
+    assert.equal(off.aboutTarget, false);
+    assert.equal(off.claimSupported, false);
+    assert.equal(off.probability, 0.2);
+    assert.equal(off.claimProbability, 0.1);
+
+    const unsure = await assessResearchInput(
+      { query: 'about target unsure', targetCompany: 'NVIDIA', snippet: 'NVIDIA snippet' },
+      opts
+    );
+    assert.equal(unsure.aboutTarget, true);
+    assert.equal(unsure.claimSupported, false);
+    assert.equal(unsure.probability, 0.95);
+    assert.equal(unsure.claimProbability, 0.49);
+
+    const yes = await assessResearchInput(
+      { query: 'about target supported', targetCompany: 'NVIDIA', snippet: 'NVIDIA snippet' },
+      opts
+    );
+    assert.equal(yes.aboutTarget, true);
+    assert.equal(yes.claimSupported, true);
+    assert.equal(yes.probability, 0.95);
+    assert.equal(yes.claimProbability, 0.91);
+  });
 });
 
 await test('selectProbeDomains: mock threshold/sort/count and all 12 dom questions', async () => {
@@ -1514,6 +1677,79 @@ await test('cache: second decide hits with zero extra requests, bypassCache forc
   });
 });
 
+await test('cache: answers are deep-cloned on set and get so caller mutations never poison later hits', async () => {
+  await withMock((rec) => ({
+    status: 200,
+    body: { model: 'clef-2', answers: answersFor(rec.body.questions) },
+  }), async (mock) => {
+    const opts = {
+      state: 'clone isolation state',
+      questions: [nq('q1'), cq('q2', { a: 'Alpha', b: 'Beta' })],
+      provider: 'ollama',
+      model: 'clef-2:cloud',
+      baseUrl: mock.url,
+    };
+    const first = await decide(opts);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(first.answers.q2.probabilities.a, 1);
+    first.answers.q2.probabilities.a = 0.42;
+    first.answers.q1.noul = 0.99;
+
+    const second = await decide(opts);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(second.cached, true);
+    assert.equal(second.answers.q2.probabilities.a, 1);
+    assert.equal(second.answers.q1.noul, 0.4);
+
+    second.answers.q2.probabilities.a = 0.13;
+    second.answers.q2.extra = 7;
+    const third = await decide(opts);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(third.answers.q2.probabilities.a, 1);
+    assert.equal('extra' in third.answers.q2, false);
+    assert.equal(third.answers.q1.noul, 0.4);
+  });
+
+  const nested = {
+    ok: true,
+    backend: 'ollama',
+    model: 'clef-2',
+    answers: { q2: { type: 'choice', choice: 'a', probabilities: { a: 0.8, b: 0.2 }, confidence: 0.8 } },
+    latencyMs: 1,
+    inputTokens: 1,
+    fallbackUsed: false,
+    cached: false,
+  };
+  const cache = new DecisionCache({ ttlMs: 1000 });
+  cache.set('nested', nested);
+  nested.answers.q2.probabilities.a = 0.01;
+  const got = cache.get('nested');
+  assert.equal(got.answers.q2.probabilities.a, 0.8);
+  got.answers.q2.probabilities.a = 0.33;
+  const again = cache.get('nested');
+  assert.equal(again.answers.q2.probabilities.a, 0.8);
+  assert.notEqual(again, got);
+  assert.notEqual(again.answers.q2, got.answers.q2);
+
+  await withMock((rec) => ({
+    status: 200,
+    body: { model: 'clef-2', answers: answersFor(rec.body.questions) },
+  }), async (mock) => {
+    const opts = { provider: 'ollama', model: 'clef-2:cloud', baseUrl: mock.url };
+    const p1 = await planEffortConfig('plan clone isolation input', opts);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(p1.answers.task_kind.probabilities.factual_qa, 1);
+    assert.equal(p1.answers.difficulty.score, 1);
+    p1.answers.task_kind.probabilities.factual_qa = 0;
+    p1.answers.difficulty.score = 4;
+    const p2 = await planEffortConfig('plan clone isolation input', opts);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(p2.cached, true);
+    assert.equal(p2.answers.task_kind.probabilities.factual_qa, 1);
+    assert.equal(p2.answers.difficulty.score, 1);
+  });
+});
+
 await test('DecisionCache: TTL expiry via constructor and env, LRU cap and clear', async () => {
   const sample = {
     ok: true,
@@ -1567,6 +1803,44 @@ await test('DecisionCache: TTL expiry via constructor and env, LRU cap and clear
   capped.clear();
   assert.equal(capped.size, 0);
   assert.equal(capped.get('b'), null);
+});
+
+await test('invalid choice probabilities fall back to heuristic instead of claiming success', async () => {
+  await withMock((rec) => {
+    if (rec.body.state === 'invalid prob state') {
+      return {
+        status: 200,
+        body: {
+          model: 'clef-2',
+          answers: {
+            q1: { type: 'noul', noul: 0.4 },
+            q2: { type: 'choice', choice: 'a', probabilities: { a: null, b: 'x' } },
+          },
+        },
+      };
+    }
+    return { status: 200, body: { model: 'clef-2', answers: answersFor(rec.body.questions) } };
+  }, async (mock) => {
+    const base = {
+      questions: [nq('q1'), cq('q2', { a: 'Alpha', b: 'Beta' })],
+      provider: 'ollama',
+      model: 'clef-2:cloud',
+      baseUrl: mock.url,
+      bypassCache: true,
+      maxRetries: 3,
+    };
+    const bad = await decide({ ...base, state: 'invalid prob state' });
+    assert.equal(mock.requests.length, 1);
+    assert.equal(bad.ok, true);
+    assert.equal(bad.backend, 'heuristic');
+    assert.equal(bad.fallbackUsed, true);
+    assert.ok(bad.error.includes('incomplete or invalid answers'));
+    assert.equal(bad.answers.q2.type, 'choice');
+    assert.equal(bad.answers.q2.choice, 'a');
+    assert.equal(bad.answers.q2.probabilities.a, 0.5);
+    assert.equal(bad.answers.q2.probabilities.b, 0.5);
+    assert.equal(bad.answers.q2.confidence, 0);
+  });
 });
 
 await test('timeout falls back to heuristic with complete answers', async () => {
@@ -1683,6 +1957,39 @@ await test('retries: 5xx retried up to maxRetries and a recovered attempt succee
     assert.equal(flaky.backend, 'ollama');
     assert.equal(flaky.fallbackUsed, false);
     assert.equal(flaky.answers.q1.type, 'noul');
+  });
+});
+
+await test('maxRetries forwards from gate options to decide for every gate call', async () => {
+  const captured = [];
+  const spy = async (args) => {
+    captured.push(args);
+    return craftedResult({});
+  };
+  await planEffortConfig('retry forward plan', { maxRetries: 0, _decide: spy });
+  await planEffortConfig('retry forward plan two', { maxRetries: 2, _decide: spy });
+  await assessToolRisk({ tool: 'read_file', params: { path: 'a' } }, { maxRetries: 0, _decide: spy });
+  await triageCandidate({ problem: 'p', candidate: 'c' }, { maxRetries: 0, _decide: spy });
+  await assessResearchInput({ query: 'q', snippet: 's' }, { maxRetries: 0, _decide: spy });
+  await selectProbeDomains('probe problem', { maxRetries: 0, _decide: spy });
+  await classifyComplexityDecision('build something', { maxRetries: 0, _decide: spy });
+  assert.equal(captured.length, 7);
+  assert.equal(captured[0].maxRetries, 0);
+  assert.equal(captured[1].maxRetries, 2);
+  for (const args of captured.slice(2)) assert.equal(args.maxRetries, 0);
+
+  await withMock(() => new Promise((resolve) => {
+    const t = setTimeout(() => resolve({ status: 200, body: { model: 'clef-2', answers: {} } }), 300);
+    t.unref?.();
+  }), async (mock) => {
+    const base = { provider: 'ollama', model: 'clef-2:cloud', baseUrl: mock.url, timeoutMs: 40, bypassCache: true };
+    const zero = await assessToolRisk({ tool: 'read_file', params: { path: 'x' } }, { ...base, maxRetries: 0 });
+    assert.equal(mock.requests.length, 1);
+    assert.equal(zero.fallbackUsed, true);
+
+    const one = await triageCandidate({ problem: 'p', candidate: 'c' }, { ...base, maxRetries: 1 });
+    assert.equal(mock.requests.length, 3);
+    assert.equal(one.fallbackUsed, true);
   });
 });
 

@@ -52,6 +52,7 @@ interface BaseDecisionOptions {
   model?: string;
   provider?: DecisionProviderName;
   timeoutMs?: number;
+  maxRetries?: number;
   signal?: AbortSignal;
   trace?: TraceStore;
   bypassCache?: boolean;
@@ -169,6 +170,7 @@ export interface RelevanceAssessment {
   aboutTarget: boolean;
   claimSupported: boolean;
   probability: number;
+  claimProbability: number;
 }
 
 export interface DomainSelection {
@@ -573,6 +575,7 @@ async function runGate(
     model: opts?.model,
     provider: opts?.provider,
     timeoutMs: opts?.timeoutMs,
+    maxRetries: opts?.maxRetries,
     signal: opts?.signal,
     trace: opts?.trace,
     bypassCache: opts?.bypassCache,
@@ -701,6 +704,7 @@ export async function planEffortConfig(input: unknown, opts?: PlanOptions): Prom
     model: opts?.decisionModel ?? opts?.model,
     provider: opts?.decisionProvider ?? opts?.provider,
     timeoutMs: opts?.timeoutMs,
+    maxRetries: opts?.maxRetries,
     signal: opts?.signal,
     trace: opts?.trace,
     bypassCache: opts?.bypassCache,
@@ -935,6 +939,7 @@ function mapResearch(res: DecisionResult, hasSnippet: boolean): RelevanceAssessm
     aboutTarget: aboutP >= 0.5,
     claimSupported: hasSnippet ? claimP >= 0.5 : true,
     probability: aboutP,
+    claimProbability: claimP,
   };
 }
 
@@ -980,6 +985,7 @@ function heuristicResearch(
     aboutTarget,
     claimSupported,
     probability: aboutTarget ? 0.7 : 0.3,
+    claimProbability: hasSnippet ? (claimSupported ? 0.7 : 0.3) : 1,
   };
   return withHeuristicMeta(base, res);
 }

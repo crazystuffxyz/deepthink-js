@@ -257,6 +257,7 @@ export declare class Deepthink extends EventEmitter {
     _lastTrace: TraceStore | null;
     _lastPlan: EffortPlan | null;
     _lastTriage: CheckTriage | null;
+    _lastSoundness: number | null;
     _activeCalls: number;
     _batch: BatchStats;
     static BrainMemory: typeof Brain;

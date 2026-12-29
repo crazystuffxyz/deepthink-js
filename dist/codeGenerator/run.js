@@ -631,27 +631,31 @@ async function oracleFixLoop(callChat, files, oracleTrace, opts) {
 // one cheap call that decides how deep the pipeline goes. a single-file
 // "hello world" must not pay for package docs + architecture + PM + UX +
 // security + deployment agents (6-8 wasted LLM calls). only "large" tasks
-// get the full 12-step treatment.
+// get the full 12-step treatment. the decision model answers first for every
+// level; the LLM classifier only runs on heuristic/fallback/error. packages
+// stay empty here because project setup calls extractPackageList on its own.
 export async function classifyTaskComplexity(callChat, task, opts = {}) {
     try {
         const decision = await classifyComplexityDecision(task, {
             model: opts.decisionModel,
             provider: opts.decisionProvider,
             signal: opts.signal,
+            timeoutMs: 1500,
+            maxRetries: 0,
         });
         if (decision &&
             decision.ok === true &&
             decision.backend !== 'heuristic' &&
-            decision.fallbackUsed === false &&
-            decision.level === 'small' &&
-            decision.backendNeeded === false &&
-            decision.frontend === false) {
+            decision.fallbackUsed === false) {
+            const level = decision.level === 'small' || decision.level === 'medium' || decision.level === 'large'
+                ? decision.level
+                : 'medium';
             return {
-                level: 'small',
-                backend: false,
-                frontend: false,
+                level,
+                backend: !!decision.backendNeeded,
+                frontend: !!decision.frontend,
                 packages: [],
-                reason: String(decision.reason || '').slice(0, 120) || 'decision model: small task',
+                reason: String(decision.reason || '').slice(0, 120) || `decision model: ${level} task`,
             };
         }
     }

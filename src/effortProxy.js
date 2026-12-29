@@ -180,7 +180,7 @@ function tierName(raw) {
 
 // scan every place a client might park an effort parameter
 function extractEffort(body, headers) {
-  if (!body || typeof body !== 'object') return null;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const deep = body.deepthink?.effort;
   if (typeof deep === 'string') return tierName(deep);
   const h = headers?.['x-deepthink-effort'];
@@ -210,7 +210,7 @@ function extractEffort(body, headers) {
 
 // any effort knob present, valid or not, means the caller chose explicitly
 function hasEffortField(body, headers) {
-  if (!body || typeof body !== 'object') return false;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
   if (body.deepthink?.effort !== undefined && body.deepthink?.effort !== null) return true;
   if (headers?.['x-deepthink-effort'] !== undefined) return true;
   if (body.reasoning_effort !== undefined) return true;
@@ -226,10 +226,14 @@ function hasEffortField(body, headers) {
 }
 
 const AUTO_BUDGET_MS = Number(process.env.DEEPTHINK_AUTO_EFFORT_MS || 1500);
-const AUTO_TEXT_MAX = 4000;
+const AUTO_TEXT_MAX = 16000;
 const AUTO_CACHE_MAX = 100;
+const AUTO_CACHE_TTL_MS = Number(process.env.DEEPTHINK_AUTO_CACHE_TTL_MS || 10 * 60 * 1000);
+const AUTO_NEG_TTL_MS = Number(process.env.DEEPTHINK_AUTO_NEG_TTL_MS || 60 * 1000);
 const AUTO_LADDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const autoCache = new Map();
+const autoNeg = new Map();
+const autoFlight = new Map();
 const DECISION_NONE = {
   'x-deepthink-decision-model': 'none',
   'x-deepthink-decision-backend': 'local',
@@ -245,19 +249,37 @@ function decisionHeaders(decision) {
 
 // prompt always survives the cap; system prompt takes whatever room is left
 function autoText(body, pathModel) {
-  const norm = normalizeRequest(body, pathModel);
-  if (!norm) return '';
-  const prompt = String(norm.prompt || '').trim();
-  const sys = String(norm.system || '').trim();
-  if (!sys) return prompt.slice(0, AUTO_TEXT_MAX);
-  const room = Math.max(0, AUTO_TEXT_MAX - prompt.length - 2);
-  return [sys.slice(0, room), prompt].filter(Boolean).join('\n\n').slice(0, AUTO_TEXT_MAX);
+  try {
+    const norm = normalizeRequest(body, pathModel);
+    if (!norm) return '';
+    const prompt = String(norm.prompt || '').trim();
+    const sys = String(norm.system || '').trim();
+    if (!sys) return prompt.slice(0, AUTO_TEXT_MAX);
+    const room = Math.max(0, AUTO_TEXT_MAX - prompt.length - 2);
+    return [sys.slice(0, room), prompt].filter(Boolean).join('\n\n').slice(0, AUTO_TEXT_MAX);
+  } catch {
+    return '';
+  }
+}
+
+// smallest ladder tier whose own depth/checks cover the plan's recommendation
+function tierIndexFor(field, value) {
+  const need = Math.max(0, Math.round(Number(value) || 0));
+  for (let i = 0; i < AUTO_LADDER.length; i++) {
+    if (TIERS[AUTO_LADDER[i]][field] >= need) return i;
+  }
+  return AUTO_LADDER.length - 1;
 }
 
 function planTier(plan) {
   const d = Number(plan?.difficulty);
   const diff = Number.isFinite(d) ? Math.max(0, Math.min(4, Math.round(d))) : 0;
-  const idx = Math.min(AUTO_LADDER.length - 1, diff + (plan?.isProof ? 1 : 0));
+  const base = Math.max(
+    diff,
+    tierIndexFor('depth', plan?.recommendedDepth),
+    tierIndexFor('checks', plan?.recommendedChecks)
+  );
+  const idx = Math.min(AUTO_LADDER.length - 1, base + (plan?.isProof ? 1 : 0));
   const tier = AUTO_LADDER[idx];
   return Object.hasOwn(TIERS, tier) ? tier : null;
 }
@@ -267,20 +289,17 @@ function isRealPlan(plan) {
   return !!plan && plan.ok === true && plan.backend !== 'heuristic' && plan.fallbackUsed === false;
 }
 
-async function planAutoEffort(text) {
-  if (!text) return null;
-  const key = createHash('sha1').update(text).digest('hex');
-  const hit = autoCache.get(key);
-  if (hit) {
-    autoCache.delete(key);
-    autoCache.set(key, hit);
-    return hit;
-  }
+function markAutoNeg(key) {
+  autoNeg.set(key, Date.now());
+  while (autoNeg.size > AUTO_CACHE_MAX) autoNeg.delete(autoNeg.keys().next().value);
+}
+
+async function resolveAutoPlan(key, text) {
   const ac = new AbortController();
   let timer;
   const run = (async () => {
     const mod = await import('../dist/decision/router.js');
-    return mod.planEffortConfig(text, { signal: ac.signal, timeoutMs: AUTO_BUDGET_MS });
+    return mod.planEffortConfig(text, { signal: ac.signal, timeoutMs: AUTO_BUDGET_MS, maxRetries: 0 });
   })();
   const cutoff = new Promise((resolve) => {
     timer = setTimeout(() => { ac.abort(); resolve(null); }, AUTO_BUDGET_MS);
@@ -293,13 +312,38 @@ async function planAutoEffort(text) {
   } finally {
     clearTimeout(timer);
   }
-  if (!isRealPlan(plan)) return null;
+  if (!isRealPlan(plan)) { markAutoNeg(key); return null; }
   const tier = planTier(plan);
-  if (!tier) return null;
-  const entry = { tier, model: plan.model, backend: plan.backend };
+  if (!tier) { markAutoNeg(key); return null; }
+  const entry = { tier, model: plan.model, backend: plan.backend, ts: Date.now() };
   autoCache.set(key, entry);
   while (autoCache.size > AUTO_CACHE_MAX) autoCache.delete(autoCache.keys().next().value);
+  autoNeg.delete(key);
   return entry;
+}
+
+async function planAutoEffort(text) {
+  if (!text) return null;
+  const key = createHash('sha1').update(text).digest('hex');
+  const hit = autoCache.get(key);
+  if (hit) {
+    if (Date.now() - hit.ts <= AUTO_CACHE_TTL_MS) {
+      autoCache.delete(key);
+      autoCache.set(key, hit);
+      return hit;
+    }
+    autoCache.delete(key);
+  }
+  const negAt = autoNeg.get(key);
+  if (negAt !== undefined) {
+    if (Date.now() - negAt <= AUTO_NEG_TTL_MS) return null;
+    autoNeg.delete(key);
+  }
+  const pending = autoFlight.get(key);
+  if (pending) return pending;
+  const job = resolveAutoPlan(key, text).finally(() => autoFlight.delete(key));
+  autoFlight.set(key, job);
+  return job;
 }
 
 // ---------- request normalization ----------
@@ -311,11 +355,14 @@ function textOf(content) {
 }
 
 function normalizeRequest(body, pathModel) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   if (Array.isArray(body.messages)) { // ollama chat, openai, anthropic
+    const msgs = body.messages.filter((m) => m && typeof m === 'object');
+    if (!msgs.length) return null;
     const system = typeof body.system === 'string'
       ? body.system
-      : (Array.isArray(body.system) ? body.system.map((b) => b.text || '').join('\n') : '');
-    const parts = body.messages.map((m) => {
+      : (Array.isArray(body.system) ? body.system.map((b) => b?.text || '').join('\n') : '');
+    const parts = msgs.map((m) => {
       const role = m.role === 'tool' ? 'tool' : m.role;
       return `<${role === 'assistant' ? 'assistant' : role}>\n${textOf(m.content)}\n</${role === 'assistant' ? 'assistant' : role}>`;
     });
@@ -332,11 +379,14 @@ function normalizeRequest(body, pathModel) {
     return { prompt: parts.join('\n\n'), system: body.instructions || '', model: body.model, stream: body.stream === true };
   }
   if (Array.isArray(body.contents)) { // gemini
-    const sys = body.systemInstruction?.parts?.map((p) => p.text).join('\n')
-      || body.system_instruction?.parts?.map((p) => p.text).join('\n') || '';
-    const prompt = body.contents.map((c) => {
+    const contents = body.contents.filter((c) => c && typeof c === 'object');
+    if (!contents.length) return null;
+    const sysOf = (si) => (Array.isArray(si?.parts) ? si.parts.map((p) => p?.text || '').join('\n') : '');
+    const sys = sysOf(body.systemInstruction) || sysOf(body.system_instruction);
+    const prompt = contents.map((c) => {
       const role = c.role === 'model' ? 'assistant' : (c.role || 'user');
-      return `<${role}>\n${(c.parts || []).map((p) => p.text || '').join('')}\n</${role}>`;
+      const parts = Array.isArray(c.parts) ? c.parts : [];
+      return `<${role}>\n${parts.map((p) => p?.text || '').join('')}\n</${role}>`;
     }).join('\n\n');
     // gemini puts the model in the URL path, not the body
     return { prompt, system: sys, model: String(body.model || pathModel || '').replace(/^models\//, '').replace(/:.*$/, ''), stream: false };
@@ -818,10 +868,13 @@ async function gate(req, reply, framing, pathModel) {
   const body = req.body;
   if (req.method !== 'POST' || body === undefined || Buffer.isBuffer(body)) return passthrough(req, reply);
   capture(req, body); // ring + optional disk capture: see where effort hides
+  const deep = body && typeof body === 'object' && !Array.isArray(body) && body.deepthink && typeof body.deepthink === 'object'
+    ? body.deepthink
+    : null;
   let effort = extractEffort(body, req.headers);
   let decision = null;
-  const wantsAuto = body.deepthink?.autoEffort === true
-    || (body.deepthink?.autoEffort !== false && !hasEffortField(body, req.headers));
+  const wantsAuto = deep?.autoEffort === true
+    || (deep?.autoEffort !== false && !hasEffortField(body, req.headers));
   if (wantsAuto) {
     const pick = await planAutoEffort(autoText(body, pathModel));
     if (pick) {

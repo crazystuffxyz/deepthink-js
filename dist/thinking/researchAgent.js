@@ -400,6 +400,8 @@ async function assessResearchGate(input, opts) {
             model: opts?.decisionModel,
             provider: opts?.decisionProvider,
             signal: opts?.signal,
+            timeoutMs: 1500,
+            maxRetries: 0,
         };
         if (typeof opts?.decisionBaseUrl === 'string' && opts.decisionBaseUrl)
             gateOpts.baseUrl = opts.decisionBaseUrl;
@@ -438,13 +440,17 @@ async function filterOffTopicSummaries(summaries, topic, opts) {
 }
 // claim pre-triage: a confident real unsupported verdict discards the claim
 // before the verifier runs; anything else leaves the verifier untouched.
+// needs a configured target: without one the about-target question is moot.
+// claimProbability is P(claim_supported), so unsupported confidence is 1 - it.
 async function claimRejectedByDecision(claim, source, opts) {
     const snippet = String(source?.summary || '');
     if (!snippet.trim())
         return false;
-    const target = decisionTarget(opts) || {};
+    const target = decisionTarget(opts);
+    if (!target)
+        return false;
     const verdict = await assessResearchGate({ query: claim, ...target, snippet }, opts);
-    return !!verdict && verdict.claimSupported === false && verdict.probability >= 0.8;
+    return !!verdict && verdict.claimSupported === false && (1 - Number(verdict.claimProbability)) >= 0.8;
 }
 async function extractWithFallback(callChat, primarySources, fallbackPool, topic, answerSpec, opts) {
     const maxToFetch = opts.maxSummaries ?? 20;

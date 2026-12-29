@@ -177,6 +177,8 @@ async function decisionDomains(task: string, inputText: string, count: number, o
       model: opts.decisionModel,
       provider: opts.decisionProvider,
       signal: opts.signal,
+      timeoutMs: 1500,
+      maxRetries: 0,
     });
     if (!res || res.ok !== true || res.backend === 'heuristic' || res.fallbackUsed) return null;
     const picked = Array.isArray(res.domains)

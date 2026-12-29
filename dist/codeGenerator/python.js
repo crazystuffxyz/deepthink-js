@@ -163,6 +163,8 @@ async function decisionDomains(task, inputText, count, opts) {
             model: opts.decisionModel,
             provider: opts.decisionProvider,
             signal: opts.signal,
+            timeoutMs: 1500,
+            maxRetries: 0,
         });
         if (!res || res.ok !== true || res.backend === 'heuristic' || res.fallbackUsed)
             return null;

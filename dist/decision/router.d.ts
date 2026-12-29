@@ -28,6 +28,7 @@ interface BaseDecisionOptions {
     model?: string;
     provider?: DecisionProviderName;
     timeoutMs?: number;
+    maxRetries?: number;
     signal?: AbortSignal;
     trace?: TraceStore;
     bypassCache?: boolean;
@@ -74,6 +75,7 @@ export interface RelevanceAssessment {
     aboutTarget: boolean;
     claimSupported: boolean;
     probability: number;
+    claimProbability: number;
 }
 export interface DomainSelection {
     ok: boolean;

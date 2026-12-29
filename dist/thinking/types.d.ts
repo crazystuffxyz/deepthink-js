@@ -81,6 +81,12 @@ export interface DeepthinkOptions {
     effort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
     decisionModel?: string;
     decisionProvider?: DecisionProviderName;
+    collectLogprobs?: boolean;
+    sets?: boolean;
+    refineRounds?: number;
+    probeCount?: number;
+    probeNumPredict?: number;
+    groundedOnly?: boolean;
     [k: string]: unknown;
 }
 export interface ResearchOptions extends DeepthinkOptions {

@@ -65,12 +65,21 @@ type ChatParams = {
     ollamaOutput?: boolean;
     signal?: AbortSignal;
 };
+type LogprobEntry = {
+    token: string;
+    logprob: number;
+    top_logprobs?: Array<{
+        token: string;
+        logprob: number;
+    }>;
+};
 type ChatResult = {
     content: string;
     thinking?: string;
     promptTokens?: number | null;
     responseTokens?: number | null;
     latencyMs?: number | null;
+    logprobs?: LogprobEntry[] | null;
 };
 type ProviderClient = {
     chat: (p: ChatParams) => Promise<ChatResult>;
@@ -213,6 +222,23 @@ declare class Metacognitive {
     interrupt(current: string): string;
     reset(): void;
 }
+export type EffortTier = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export interface EffortProfile {
+    depth: number;
+    checks: number;
+    probeCount: number;
+    probeNumPredict: number;
+    refineRounds: number;
+    num_predict: number;
+    useSets: boolean;
+    useSandbox: boolean;
+}
+export declare const EFFORT_PROFILES: Record<EffortTier, EffortProfile>;
+/** ollama /api/show capability probe; null when the probe cannot answer */
+export declare function modelSupportsThinking(model: string, opts?: string | {
+    host?: string;
+    provider?: string;
+}): Promise<boolean | null>;
 export declare class Deepthink extends EventEmitter {
     model: string;
     auditModel: string;

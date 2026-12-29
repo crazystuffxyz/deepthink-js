@@ -31,3 +31,16 @@ export { getSearchResults } from './internet/interactWithInternet.js';
 export { getOllamaSearchResults } from './internet/ollamaSearch.js';
 export { default as chromeAxios } from './internet/axios.js';
 export * from './decision/index.js';
+export { EFFORT_PROFILES, modelSupportsThinking } from './thinking/deepthink.js';
+export type { EffortProfile, EffortTier } from './thinking/deepthink.js';
+export * from './thinking/confidenceDynamics.js';
+export {
+  setsBudgetForEffort,
+  canonicalAnswer,
+  extractFinalAnswer,
+  groupByAnswer,
+  vgSearchSelect,
+  coRefineAction,
+  selectWinner
+} from './thinking/sets.js';
+export type { CoRefineAction, SetsCandidate, SetsBudget, SetsEffort } from './thinking/sets.js';

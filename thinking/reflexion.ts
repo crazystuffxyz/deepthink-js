@@ -69,6 +69,13 @@ export interface Lesson {
   lesson: string;
   key?: string;
   at?: number;
+  verified?: boolean;
+  skipped?: boolean;
+}
+
+export interface LearnProof {
+  verified?: boolean;
+  kind?: string;
 }
 
 export interface ReflexionStore {
@@ -101,28 +108,38 @@ export function makeReflexionStore(initial: Lesson[] = []): ReflexionStore {
 export interface Reflexion {
   store: ReflexionStore;
   getHint(): Promise<string>;
-  learn(failure: string): Promise<Lesson>;
+  learn(failure: string, proof?: boolean | LearnProof): Promise<Lesson>;
 }
 
 export function attachReflexion(
   callChat: CallChat,
   input: unknown,
-  opts: { lessons?: Lesson[]; memory?: ReflexionStore; topK?: number; [k: string]: unknown } = {}
+  opts: { lessons?: Lesson[]; memory?: ReflexionStore; topK?: number; groundedOnly?: boolean; [k: string]: unknown } = {}
 ): Reflexion {
   const store: ReflexionStore =
     opts.memory && typeof opts.memory.list === 'function'
       ? opts.memory
       : makeReflexionStore(opts.lessons || []);
+  const text = messagesToText(input);
+  const key = keyFor(text);
   return {
     store,
     async getHint() {
-      const relevant = store.recall(messagesToText(input), opts.topK || 3);
+      const relevant = store.recall(text, opts.topK || 3);
       if (!relevant.length) return '';
       return 'PAST LESSONS — apply these if relevant:\n' + relevant.map((l, i) => `${i + 1}. ${l.lesson}`).join('\n');
     },
-    async learn(failure: string) {
+    async learn(failure: string, proof?: boolean | LearnProof) {
+      const hasProof = proof !== undefined && proof !== null;
+      const verified = typeof proof === 'boolean' ? proof : proof?.verified === true;
+      // grounded lessons never persist without a verifier's confirmation
+      if ((opts.groundedOnly === true || hasProof) && !verified) {
+        return { input: text, lesson: '', key, at: Date.now(), verified: false, skipped: true };
+      }
       const lesson = await writeLesson(callChat, input, failure, opts);
-      return store.add({ input: messagesToText(input), lesson, key: keyFor(messagesToText(input)) });
+      const entry: Lesson = { input: text, lesson, key };
+      if (hasProof) entry.verified = true;
+      return store.add(entry);
     }
   };
 }

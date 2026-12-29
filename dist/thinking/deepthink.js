@@ -313,6 +313,92 @@ function coRefineHint(action) {
         return ALTERNATIVE_HINT;
     return '';
 }
+export const EFFORT_PROFILES = {
+    off: { depth: 0, checks: 0, probeCount: 0, probeNumPredict: 0, refineRounds: 0, num_predict: 0, useSets: false, useSandbox: false },
+    minimal: { depth: 1, checks: 0, probeCount: 1, probeNumPredict: 600, refineRounds: 0, num_predict: 1000, useSets: false, useSandbox: false },
+    low: { depth: 1, checks: 1, probeCount: 3, probeNumPredict: 800, refineRounds: 0, num_predict: 1400, useSets: false, useSandbox: false },
+    medium: { depth: 2, checks: 2, probeCount: 5, probeNumPredict: 1000, refineRounds: 1, num_predict: 2000, useSets: true, useSandbox: true },
+    high: { depth: 2, checks: 3, probeCount: 8, probeNumPredict: 1200, refineRounds: 1, num_predict: 2600, useSets: true, useSandbox: true },
+    xhigh: { depth: 3, checks: 4, probeCount: 9, probeNumPredict: 1500, refineRounds: 2, num_predict: 3200, useSets: true, useSandbox: true },
+    max: { depth: 3, checks: 5, probeCount: 10, probeNumPredict: 1800, refineRounds: 3, num_predict: 4000, useSets: true, useSandbox: true }
+};
+const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+// think results keys that are telemetry, not reasoning text
+const THINK_META_KEYS = new Set(['consensusText', 'probeMetrics', 'signalSource', 'setsReason', 'setsWinner']);
+function isEffortTier(v) {
+    return typeof v === 'string' && EFFORT_ORDER.includes(v);
+}
+function effortTierForPlan(plan) {
+    const difficulty = Math.max(0, Math.min(4, Math.round(Number(plan.difficulty) || 0)));
+    let idx = 1 + difficulty;
+    if (plan.isProof)
+        idx = Math.min(EFFORT_ORDER.length - 1, idx + 1);
+    return EFFORT_ORDER[idx];
+}
+const THINK_CAP_TTL_MS = 5 * 60 * 1000;
+const thinkCapCache = new Map();
+const thinkCapPending = new Map();
+/** ollama /api/show capability probe; null when the probe cannot answer */
+export async function modelSupportsThinking(model, opts = {}) {
+    const name = String(model || '').trim();
+    if (!name)
+        return null;
+    const o = typeof opts === 'string' ? { host: opts } : (opts || {});
+    const provider = typeof o.provider === 'string' ? o.provider.toLowerCase() : '';
+    if (provider && provider !== 'ollama')
+        return null;
+    let host = (typeof o.host === 'string' && o.host.trim()) || process.env.OLLAMA_HOST || 'http://localhost:11434';
+    host = host.trim();
+    if (!/^https?:\/\//i.test(host))
+        host = `http://${host}`;
+    host = host.replace(/\/api\/?$/i, '').replace(/\/+$/, '');
+    const key = `${host}|${name}`;
+    const hit = thinkCapCache.get(key);
+    if (hit && hit.expires > Date.now())
+        return hit.supported;
+    const pending = thinkCapPending.get(key);
+    if (pending)
+        return pending;
+    const task = (async () => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 2000);
+        try {
+            const res = await fetch(`${host}/api/show`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: name }),
+                signal: ctrl.signal
+            });
+            if (!res || !res.ok)
+                return null;
+            const data = (await res.json());
+            const caps = Array.isArray(data?.capabilities) ? data.capabilities : [];
+            const supported = caps.some((c) => String(c).toLowerCase() === 'thinking');
+            thinkCapCache.set(key, { supported, expires: Date.now() + THINK_CAP_TTL_MS });
+            while (thinkCapCache.size > 200) {
+                const oldest = thinkCapCache.keys().next();
+                if (oldest.done)
+                    break;
+                thinkCapCache.delete(oldest.value);
+            }
+            return supported;
+        }
+        catch {
+            return null;
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    })();
+    thinkCapPending.set(key, task);
+    try {
+        return await task;
+    }
+    finally {
+        if (thinkCapPending.get(key) === task)
+            thinkCapPending.delete(key);
+    }
+}
 /** probe dumps are verbose LaTeX — the final call only needs the reasoning
  *  flavor + every probe's ANSWER line (which sits at the block tail). cut
  *  each block to head+tail so the re-sent thinkCtx shrinks ~3x without
@@ -724,6 +810,20 @@ export class Deepthink extends EventEmitter {
         const callId = trace
             ? trace.begin({ phase, model: (opts.model || this.model), prompt: tracePrompt(messages), concurrency: this._activeCalls, parentCallId: opts._parentCallId ?? trace.parentCallId, depth: opts._depth ?? trace.depth })
             : null;
+        let thinkOpt = opts.think;
+        if (thinkOpt) {
+            const activeProvider = String(this.clientOptions?.provider || 'ollama').toLowerCase();
+            if (activeProvider === 'ollama') {
+                const hostOpt = typeof this.clientOptions?.host === 'string'
+                    ? this.clientOptions.host
+                    : typeof this.clientOptions?.baseUrl === 'string'
+                        ? this.clientOptions.baseUrl
+                        : undefined;
+                const supported = await modelSupportsThinking(String(opts.model || this.model), { host: hostOpt, provider: 'ollama' });
+                if (supported === false)
+                    thinkOpt = false;
+            }
+        }
         const maxAttempts = 3;
         let useStream = opts.forceStream !== false;
         let lastErr;
@@ -748,7 +848,7 @@ export class Deepthink extends EventEmitter {
                         messages: consolidateSystemMessages(messages),
                         stream: useStream,
                         options: mergedOptions,
-                        think: opts.think,
+                        think: thinkOpt,
                         format: opts.format,
                         keep_alive: opts.keep_alive,
                         max_tokens: opts.max_tokens,
@@ -1044,6 +1144,7 @@ export class Deepthink extends EventEmitter {
             let checks = opts.checks ?? 0;
             let profile;
             let probeDomains;
+            let tier = null;
             if (opts.effort === 'auto') {
                 const plan = await this._planEffort(input, opts, trace);
                 this._lastPlan = plan;
@@ -1054,8 +1155,18 @@ export class Deepthink extends EventEmitter {
                         profile = plan.samplingProfile;
                     if (Array.isArray(plan.probeDomains) && plan.probeDomains.length && opts.probeDomains === undefined && opts.mctsDomains === undefined && opts.domains === undefined)
                         probeDomains = plan.probeDomains;
+                    tier = effortTierForPlan(plan);
+                    const tp = EFFORT_PROFILES[tier];
+                    depth = Math.max(depth, tp.depth);
+                    checks = Math.max(checks, tp.checks);
                 }
                 this._traceNote(trace, 'plan', plan?.model ?? 'heuristic', `effort=auto backend=${plan?.backend ?? 'none'} difficulty=${plan?.difficulty ?? '-'} depth=${plan?.recommendedDepth ?? '-'} checks=${plan?.recommendedChecks ?? '-'}`, plan ? JSON.stringify({ difficulty: plan.difficulty, recommendedDepth: plan.recommendedDepth, recommendedChecks: plan.recommendedChecks, samplingProfile: plan.samplingProfile, probeDomains: plan.probeDomains, backend: plan.backend, fallbackUsed: plan.fallbackUsed }) : '');
+            }
+            else if (isEffortTier(opts.effort)) {
+                tier = opts.effort;
+                const tp = EFFORT_PROFILES[tier];
+                depth = tp.depth;
+                checks = tp.checks;
             }
             const mergedOpts = {
                 ...opts,
@@ -1064,6 +1175,24 @@ export class Deepthink extends EventEmitter {
                 ...(profile ? { samplingProfile: profile } : {}),
                 ...(probeDomains ? { probeDomains } : {})
             };
+            if (tier) {
+                const tp = EFFORT_PROFILES[tier];
+                mergedOpts._effortTier = tier;
+                if (tp.probeCount > 0)
+                    mergedOpts._probeCount = tp.probeCount;
+                if (tp.probeNumPredict > 0)
+                    mergedOpts._probeNumPredict = tp.probeNumPredict;
+                mergedOpts._refineRounds = tp.refineRounds;
+                mergedOpts._useSets = tp.useSets;
+                mergedOpts._useSandbox = tp.useSandbox;
+                const callerNumPredict = opts.num_predict !== undefined || opts.max_tokens !== undefined || (opts.options && opts.options.num_predict !== undefined);
+                if (tp.num_predict > 0 && !callerNumPredict) {
+                    mergedOpts.options = { ...(opts.options || {}), num_predict: tp.num_predict };
+                }
+                if (!tp.useSandbox)
+                    mergedOpts.enableCode = false;
+                this._traceNote(trace, 'effort', 'profile', `effort=${tier} depth=${tp.depth} checks=${tp.checks} probes=${tp.probeCount} sets=${tp.useSets}`, '');
+            }
             mergedOpts._batchStats = batch;
             mergedOpts._trace = trace;
             const brain = mergedOpts.humanBrain ? (mergedOpts._brain instanceof Brain ? mergedOpts._brain : new Brain()) : null;
@@ -1142,7 +1271,7 @@ export class Deepthink extends EventEmitter {
         let reflexionCtx = null;
         let reflexionHint = '';
         if (mergedOpts.reflexion) {
-            reflexionCtx = attachReflexion(this._looseCallChat(), input, mergedOpts);
+            reflexionCtx = attachReflexion(this._looseCallChat(), input, { ...mergedOpts, groundedOnly: true });
             reflexionHint = await reflexionCtx.getHint();
         }
         const calibrator = mergedOpts.calibrate ? makeCalibrator(mergedOpts._calibration || {}) : null;
@@ -1247,6 +1376,8 @@ export class Deepthink extends EventEmitter {
             const thinkOpts = { ...mergedOpts, _phase: 'think', _depth: 2 };
             if (evolvedGuide)
                 thinkOpts.evolvedGuide = evolvedGuide;
+            if (thinkOpts.provider === undefined && typeof this.clientOptions?.provider === 'string')
+                thinkOpts.provider = this.clientOptions.provider;
             // conditional probes: code when computational, constraint/analogy when
             // hard — the difficulty router also drives budget forcing below.
             // code probe only at depth 3: at depth 2 the sandbox path already
@@ -1254,6 +1385,19 @@ export class Deepthink extends EventEmitter {
             // guess probe is redundant (and its text is the longest in the dump).
             thinkOpts.codeProbe = looksComputational(inputText) && (depth >= 3);
             thinkOpts.hard = estimateDifficulty(inputText, depth);
+            const tierName = typeof mergedOpts._effortTier === 'string' ? mergedOpts._effortTier : '';
+            if (tierName && isEffortTier(tierName)) {
+                const tp = EFFORT_PROFILES[tierName];
+                if (typeof mergedOpts._probeCount === 'number' && mergedOpts._probeCount > 0)
+                    thinkOpts.probeCount = mergedOpts._probeCount;
+                if (tp.probeNumPredict > 0)
+                    thinkOpts.probeNumPredict = tp.probeNumPredict;
+                if (tp.useSets) {
+                    thinkOpts.sets = true;
+                    thinkOpts.refineRounds = tp.refineRounds;
+                }
+                thinkOpts.useSandbox = tp.useSandbox;
+            }
             // probe wave and sandbox chain are fully independent — run them
             // concurrently (runThink fires 3-10 probe calls while detectComputeNeeds
             // + codegen fire 2-8 more; the old code ran all of those serially).
@@ -1390,8 +1534,8 @@ export class Deepthink extends EventEmitter {
                 try {
                     mergedOpts.onChunk('[pipeline] stages below ran before the final answer\n', { kind: 'thinking' });
                     for (const [k, v] of Object.entries(thinkResults)) {
-                        if (k === 'consensusText')
-                            continue; // duplicates the winning probe
+                        if (THINK_META_KEYS.has(k))
+                            continue;
                         if (typeof v === 'string' && v)
                             mergedOpts.onChunk(`[${k}]\n${v}\n\n`, { kind: 'thinking' });
                     }
@@ -1404,9 +1548,8 @@ export class Deepthink extends EventEmitter {
             }
             let thinkCtx = 'BACKGROUND THINKING PROCESS (do not repeat this in your answer):\n';
             for (const [k, v] of Object.entries(thinkResults)) {
-                // consensusText duplicates the winning probe already in analysis —
-                // sending both is pure token waste
-                if (k === 'consensusText')
+                // consensusText duplicates the winning probe already in analysis
+                if (THINK_META_KEYS.has(k))
                     continue;
                 if (v && typeof v === 'string')
                     thinkCtx += `\n[${k.toUpperCase()}]\n${compressProbeDump(v)}\n`;
@@ -1441,6 +1584,7 @@ export class Deepthink extends EventEmitter {
         if (evolvedGuide)
             finalMessages = insertSystemPrompt(finalMessages, evolvedGuide);
         let codeExec = null;
+        let verifiedBy = null;
         let sandboxPrefix = [];
         if (codeRes) {
             codeExec = codeRes.codeExec;
@@ -1527,8 +1671,11 @@ export class Deepthink extends EventEmitter {
                 const passed = checkResults.filter(r => r.correct).length;
                 monitor.updateBest(rawText, passed);
                 const failed = checkResults.filter(r => !r.correct);
-                if (!failed.length)
+                if (!failed.length) {
+                    if (checkResults.length > 0)
+                        verifiedBy = 'checks';
                     break;
+                }
                 // verdict-pattern escape: same Y/N pattern twice in a row = the
                 // revision isn't converging (feedback wording churns, verdicts
                 // don't). stop burning tokens, return the best-scoring draft.
@@ -1629,6 +1776,8 @@ export class Deepthink extends EventEmitter {
                         }
                         const recheck = await this.runChecks(input, rawText, checks, mergedOpts, gt, sandboxPrefix, checkRoster);
                         const passed2 = recheck.filter(r => r.correct).length;
+                        if (checkerCount > 0 && passed2 === checkerCount)
+                            verifiedBy = 'checks';
                         this.emit('log', { level: 'info', msg: `[SELF-CONSISTENCY] reconciled answer passed ${passed2}/${checkerCount} checks`, source: 'checks', ts: Date.now() });
                     }
                     else {
@@ -1661,10 +1810,18 @@ export class Deepthink extends EventEmitter {
             }
         }
         if (reflexionCtx && mergedOpts._lastResultFailed) {
-            try {
-                await reflexionCtx.learn(mergedOpts._lastResultFailed);
+            const truthMatched = mergedOpts._groundTruth !== undefined
+                && String(parseDataType(rawText, type !== 'string' ? type : 'string')) === String(mergedOpts._groundTruth);
+            const verifier = codeExec?.sandboxValidated ? 'sandbox' : verifiedBy || (truthMatched ? 'groundtruth' : null);
+            if (verifier) {
+                try {
+                    await reflexionCtx.learn(mergedOpts._lastResultFailed, { verified: true, kind: verifier });
+                }
+                catch { /* swallow */ }
             }
-            catch { /* swallow */ }
+            else {
+                this._log('info', 'reflexion', 'lesson skipped: no objective verifier confirmed the repair');
+            }
         }
         let finalOutput = parseDataType(rawText, type !== 'string' ? type : 'string');
         if (mergedOpts.ollamaOutput && typeof finalOutput === 'string') {

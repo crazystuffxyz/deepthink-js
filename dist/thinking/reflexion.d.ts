@@ -11,6 +11,12 @@ export interface Lesson {
     lesson: string;
     key?: string;
     at?: number;
+    verified?: boolean;
+    skipped?: boolean;
+}
+export interface LearnProof {
+    verified?: boolean;
+    kind?: string;
 }
 export interface ReflexionStore {
     list(): Lesson[];
@@ -22,12 +28,13 @@ export declare function makeReflexionStore(initial?: Lesson[]): ReflexionStore;
 export interface Reflexion {
     store: ReflexionStore;
     getHint(): Promise<string>;
-    learn(failure: string): Promise<Lesson>;
+    learn(failure: string, proof?: boolean | LearnProof): Promise<Lesson>;
 }
 export declare function attachReflexion(callChat: CallChat, input: unknown, opts?: {
     lessons?: Lesson[];
     memory?: ReflexionStore;
     topK?: number;
+    groundedOnly?: boolean;
     [k: string]: unknown;
 }): Reflexion;
 export {};

@@ -67,17 +67,28 @@ export function attachReflexion(callChat, input, opts = {}) {
     const store = opts.memory && typeof opts.memory.list === 'function'
         ? opts.memory
         : makeReflexionStore(opts.lessons || []);
+    const text = messagesToText(input);
+    const key = keyFor(text);
     return {
         store,
         async getHint() {
-            const relevant = store.recall(messagesToText(input), opts.topK || 3);
+            const relevant = store.recall(text, opts.topK || 3);
             if (!relevant.length)
                 return '';
             return 'PAST LESSONS — apply these if relevant:\n' + relevant.map((l, i) => `${i + 1}. ${l.lesson}`).join('\n');
         },
-        async learn(failure) {
+        async learn(failure, proof) {
+            const hasProof = proof !== undefined && proof !== null;
+            const verified = typeof proof === 'boolean' ? proof : proof?.verified === true;
+            // grounded lessons never persist without a verifier's confirmation
+            if ((opts.groundedOnly === true || hasProof) && !verified) {
+                return { input: text, lesson: '', key, at: Date.now(), verified: false, skipped: true };
+            }
             const lesson = await writeLesson(callChat, input, failure, opts);
-            return store.add({ input: messagesToText(input), lesson, key: keyFor(messagesToText(input)) });
+            const entry = { input: text, lesson, key };
+            if (hasProof)
+                entry.verified = true;
+            return store.add(entry);
         }
     };
 }

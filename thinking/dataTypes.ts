@@ -9,6 +9,8 @@ export function stripCodeFences(t: string | null | undefined): string {
 
 export type DataType = 'integer' | 'double' | 'boolean' | 'string' | string;
 
+export function parseDataType(text: string, dataType: 'json'): unknown;
+export function parseDataType(text: string, dataType: DataType): number | boolean | string;
 export function parseDataType(text: string, dataType: DataType): unknown {
   const t = stripThinkBlocks(text);
   switch (String(dataType).toLowerCase()) {

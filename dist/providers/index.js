@@ -7,22 +7,26 @@ const def = {
 };
 // cloud-tier calls can hang forever with no timeout — wrap fetch so the abort
 // timer lives until the response body is fully consumed, not just the headers
-function makeTimeoutFetch(timeoutMs) {
+function makeTimeoutFetch(timeoutMs, outerSignal) {
     return (async (input, init) => {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        const signal = init?.signal;
+        const signals = [];
+        if (init?.signal)
+            signals.push(init.signal);
+        if (outerSignal)
+            signals.push(outerSignal);
         const relayAbort = () => ctrl.abort();
-        if (signal) {
-            if (signal.aborted)
+        for (const s of signals) {
+            if (s.aborted)
                 ctrl.abort();
             else
-                signal.addEventListener('abort', relayAbort, { once: true });
+                s.addEventListener('abort', relayAbort, { once: true });
         }
         const cleanup = () => {
             clearTimeout(timer);
-            if (signal)
-                signal.removeEventListener('abort', relayAbort);
+            for (const s of signals)
+                s.removeEventListener('abort', relayAbort);
         };
         let response;
         try {
@@ -102,11 +106,12 @@ function buildOllamaClient(opts, apiKey) {
         cfg.host = host;
     if (Object.keys(hdrs).length)
         cfg.headers = hdrs;
-    cfg.fetch = makeTimeoutFetch(Number(process.env.OLLAMA_TIMEOUT_MS) || 900_000);
+    const timeoutMs = Number(process.env.OLLAMA_TIMEOUT_MS) || 900_000;
+    cfg.fetch = makeTimeoutFetch(timeoutMs);
     const ollamaClient = new Ollama(cfg);
     const client = {
         async chat(params) {
-            const { model, messages, stream, options, think, format, keep_alive: keep, onChunk, ollamaOutput, logprobs, top_logprobs } = params;
+            const { model, messages, stream, options, think, format, keep_alive: keep, onChunk, ollamaOutput, logprobs, top_logprobs, signal } = params;
             const t0 = Date.now();
             // ollama's API wants raw base64 in images[], not data URIs — strip the
             // prefix so vision models accept the payload
@@ -135,8 +140,12 @@ function buildOllamaClient(opts, apiKey) {
                 keep_alive: keep ?? (/[-:]cloud$/i.test(String(model)) ? undefined : '30m')
             };
             _stripUndefined(chatOpts);
+            // signal calls get a throwaway client so the cached one stays signal-free
+            const activeClient = signal
+                ? new Ollama({ ...cfg, fetch: makeTimeoutFetch(timeoutMs, signal) })
+                : ollamaClient;
             if (stream && typeof onChunk === 'function') {
-                const response = await ollamaClient.chat({ ...chatOpts, stream: true });
+                const response = await activeClient.chat({ ...chatOpts, stream: true });
                 let text = '', thinking = '';
                 let thinkingStarted = false, thinkingEnded = false;
                 let promptTokens = null, responseTokens = null, latencyMs = null;
@@ -159,7 +168,7 @@ function buildOllamaClient(opts, apiKey) {
                     }
                     if (ollamaOutput) {
                         if (th && !thinkingStarted) {
-                            onChunk(' thinking\n', { kind: 'content' });
+                            onChunk('<think>\n', { kind: 'content' });
                             thinkingStarted = true;
                         }
                         if (th)
@@ -187,13 +196,13 @@ function buildOllamaClient(opts, apiKey) {
                 return { content: _stripThink(text), thinking: _stripThink(thinking), promptTokens: promptTokens ?? null, responseTokens: responseTokens ?? null, latencyMs: latencyMs ?? (Date.now() - t0), logprobs: streamLogprobs.length ? streamLogprobs : null };
             }
             else {
-                const r = await ollamaClient.chat({ ...chatOpts, stream: false });
+                const r = await activeClient.chat({ ...chatOpts, stream: false });
                 const ct = r?.message?.content || '';
                 const th = r?.message?.thinking || '';
                 if (stream && typeof onChunk === 'function') {
                     if (ollamaOutput) {
                         if (th)
-                            onChunk(` thinking\n${th}\n</think>\n\n`, { kind: 'content' });
+                            onChunk(`<think>\n${th}\n</think>\n\n`, { kind: 'content' });
                         if (ct)
                             onChunk(ct, { kind: 'content' });
                     }
@@ -217,7 +226,7 @@ function buildOpenAICompatClient(opts, apiKey) {
     const streamUsage = opts.streamUsage !== false;
     return {
         async chat(params) {
-            const { model, messages, stream, options, max_tokens: max, onChunk, logprobs, top_logprobs } = params;
+            const { model, messages, stream, options, max_tokens: max, onChunk, logprobs, top_logprobs, signal } = params;
             const t0 = Date.now();
             const topLp = top_logprobs ?? (typeof options?.top_logprobs === 'number' ? options.top_logprobs : undefined);
             const wantLogprobs = (logprobs ?? options?.logprobs) ?? (topLp != null ? true : undefined);
@@ -236,7 +245,7 @@ function buildOpenAICompatClient(opts, apiKey) {
             const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}`, ...(opts.headers || {}) };
             if (stream && typeof onChunk === 'function') {
                 const streamBody = { ...body, stream: true, ...(streamUsage && { stream_options: { include_usage: true } }) };
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(streamBody) });
+                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(streamBody), signal });
                 if (!response.ok) {
                     const txt = await response.text();
                     throw new Error(`${response.status} ${response.statusText}: ${txt}`);
@@ -244,7 +253,7 @@ function buildOpenAICompatClient(opts, apiKey) {
                 return _readOpenAIStream(response, onChunk, t0);
             }
             else {
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) });
+                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
                 if (!response.ok) {
                     const txt = await response.text();
                     throw new Error(`${response.status} ${response.statusText}: ${txt}`);
@@ -273,7 +282,7 @@ function buildCustomClient(opts, apiKey) {
     const streamUsage = opts.streamUsage !== false;
     return {
         async chat(params) {
-            const { model, messages, stream, options, max_tokens: max, think, onChunk, logprobs, top_logprobs } = params;
+            const { model, messages, stream, options, max_tokens: max, think, onChunk, logprobs, top_logprobs, signal } = params;
             const t0 = Date.now();
             const topLp = top_logprobs ?? (typeof options?.top_logprobs === 'number' ? options.top_logprobs : undefined);
             const wantLogprobs = (logprobs ?? options?.logprobs) ?? (topLp != null ? true : undefined);
@@ -294,7 +303,7 @@ function buildCustomClient(opts, apiKey) {
             const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}`, ...(opts.headers || {}) };
             if (stream && typeof onChunk === 'function') {
                 const streamBody = { ...body, stream: true, ...(streamUsage && { stream_options: { include_usage: true } }) };
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(streamBody) });
+                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(streamBody), signal });
                 if (!response.ok) {
                     const txt = await response.text();
                     throw new Error(`${response.status} ${response.statusText}: ${txt}`);
@@ -302,7 +311,7 @@ function buildCustomClient(opts, apiKey) {
                 return _readCustomStream(response, onChunk, t0);
             }
             else {
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) });
+                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
                 if (!response.ok) {
                     const txt = await response.text();
                     throw new Error(`${response.status} ${response.statusText}: ${txt}`);
@@ -348,7 +357,7 @@ function buildClaudeClient(opts, apiKey) {
     const version = opts.anthropicVersion || '2023-06-01';
     return {
         async chat(params) {
-            const { model, messages, stream, options, max_tokens: max, think, onChunk } = params;
+            const { model, messages, stream, options, max_tokens: max, think, onChunk, signal } = params;
             const t0 = Date.now();
             const systemMsgs = messages.filter(m => m.role === 'system');
             const conversationMsgs = messages.filter(m => m.role !== 'system');
@@ -369,7 +378,7 @@ function buildClaudeClient(opts, apiKey) {
             _stripUndefined(body);
             const headers = { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': version, ...(opts.headers || {}) };
             if (stream && typeof onChunk === 'function') {
-                const response = await httpFetch(`${baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: true }) });
+                const response = await httpFetch(`${baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: true }), signal });
                 if (!response.ok) {
                     const txt = await response.text();
                     throw new Error(`${response.status} ${response.statusText}: ${txt}`);
@@ -377,7 +386,7 @@ function buildClaudeClient(opts, apiKey) {
                 return _readClaudeStream(response, onChunk, t0);
             }
             else {
-                const response = await httpFetch(`${baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }) });
+                const response = await httpFetch(`${baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
                 if (!response.ok) {
                     const txt = await response.text();
                     throw new Error(`${response.status} ${response.statusText}: ${txt}`);

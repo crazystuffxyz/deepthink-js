@@ -75,6 +75,8 @@ export interface DeepthinkOptions {
     onLog?: (e: LogEvent) => void;
     onStep?: (e: StepEvent) => void;
     onToken?: (e: TokenEvent) => void;
+    signal?: AbortSignal;
+    allowLocalFiles?: boolean;
     [k: string]: unknown;
 }
 export interface ResearchOptions extends DeepthinkOptions {

@@ -61,6 +61,7 @@ type ChatParams = {
         kind: 'content' | 'thinking';
     }) => void) | null;
     ollamaOutput?: boolean;
+    signal?: AbortSignal;
 };
 type ChatResult = {
     content: string;
@@ -158,6 +159,8 @@ type DeepthinkOptions = {
     _phase?: string;
     _depth?: number;
     _parentCallId?: number | null;
+    signal?: AbortSignal;
+    allowLocalFiles?: boolean;
     [k: string]: unknown;
 };
 declare class Brain {

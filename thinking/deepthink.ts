@@ -47,7 +47,7 @@ type Check = { correct: boolean; feedback: string | null };
 type CheckResult = Check;
 
 type ChatMessage = { role: string; content: string; images?: string[]; name?: string };
-type ChatParams = { model?: string; messages: ChatMessage[]; stream?: boolean; options?: Record<string, unknown>; think?: boolean | string; format?: string | object; keep_alive?: string; max_tokens?: number; onChunk?: ((chunk: string, meta: { kind: 'content' | 'thinking' }) => void) | null; ollamaOutput?: boolean };
+type ChatParams = { model?: string; messages: ChatMessage[]; stream?: boolean; options?: Record<string, unknown>; think?: boolean | string; format?: string | object; keep_alive?: string; max_tokens?: number; onChunk?: ((chunk: string, meta: { kind: 'content' | 'thinking' }) => void) | null; ollamaOutput?: boolean; signal?: AbortSignal };
 type ChatResult = { content: string; thinking?: string; promptTokens?: number | null; responseTokens?: number | null; latencyMs?: number | null };
 
 type ProviderClient = { chat: (p: ChatParams) => Promise<ChatResult> };
@@ -125,6 +125,8 @@ type DeepthinkOptions = {
   _phase?: string;
   _depth?: number;
   _parentCallId?: number | null;
+  signal?: AbortSignal;
+  allowLocalFiles?: boolean;
   [k: string]: unknown;
 };
 
@@ -495,9 +497,30 @@ function looksTruncated(text: string): boolean {
   if ((t.match(/\{/g) || []).length > (t.match(/\}/g) || []).length) return true; // unclosed brace group
   if (/[{(\\[]\s*$/.test(t)) return true;                // ends mid-expression
   // long text ending on a bare lowercase word = no terminal punctuation; a
-  // trailing value ("= 42", "ANSWER: 42") is a finished answer
-  if (t.length > 400 && /[a-z]$/.test(t)) return true;
+  // trailing value ("= 42", "ANSWER: 42") or conclusion word is a finished answer
+  if (t.length > 400 && /[a-z]$/.test(t)) {
+    const tail = t.slice(-80);
+    if (/ANSWER\s*:|verified answer|final answer|[=:]\s*[-+]?\d/i.test(tail)) return false;
+    const last = t.match(/([A-Za-z]+)$/)?.[1].toLowerCase() ?? '';
+    if (/^(proof|solution|answer|result|done|true|false|zero|one|total)$/.test(last)) return false;
+    return true;
+  }
   return false;
+}
+
+function makeAbortError(): Error {
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err: unknown): boolean {
+  return !!err && (err as Error).name === 'AbortError';
+}
+
+/** caller-cancelled: fail fast at stage boundaries, never issue more calls */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw makeAbortError();
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -709,7 +732,8 @@ export class Deepthink extends EventEmitter {
             validSettings = { temperature: temp, top_p: p, top_k: k };
           }
         }
-      } catch {
+      } catch (e) {
+        if (opts.signal?.aborted) throw makeAbortError();
         // retry, then fall through to defaults
       }
     }
@@ -717,6 +741,7 @@ export class Deepthink extends EventEmitter {
   }
 
   async callChat(messages: ChatMessage[], stream: boolean = false, onChunk: ((chunk: string, meta: { kind: 'content' | 'thinking' }) => void) | null = null, opts: DeepthinkOptions = {}): Promise<ChatResult> {
+    throwIfAborted(opts.signal);
     if (opts.autoChoose) {
       // direct callers still get tuned; generate() resolves autoChoose once
       const picked = await this._chooseSampling(messages, opts);
@@ -754,6 +779,7 @@ export class Deepthink extends EventEmitter {
 
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        throwIfAborted(opts.signal);
         // gate on the scaler's backoff window if we just got throttled
         if (this.concurrencyScaler) await this.concurrencyScaler.waitForDispatch();
         const key = (await this.getNextApiKey()) || process.env.OLLAMA_API_KEY || null;
@@ -776,7 +802,8 @@ export class Deepthink extends EventEmitter {
             keep_alive: opts.keep_alive,
             max_tokens: opts.max_tokens,
             onChunk: stream && typeof onChunk === 'function' ? onChunk : null,
-            ollamaOutput: opts.ollamaOutput
+            ollamaOutput: opts.ollamaOutput,
+            signal: opts.signal
           }));
           this._markKeySuccess(key);
           if (trace) trace.end(callId as number, {
@@ -789,6 +816,10 @@ export class Deepthink extends EventEmitter {
           this._recordBatchCall(true, false, false, Date.now() - t0, batch);
           return result;
         } catch (err: unknown) {
+          if (opts.signal?.aborted) {
+            // caller cancelled: not a provider failure, never retried
+            throw isAbortError(err) ? err : makeAbortError();
+          }
           lastErr = err as Error;
           this._markKeyFailure(key);
           const rateLimited = isRateLimitError(err);
@@ -813,7 +844,7 @@ export class Deepthink extends EventEmitter {
     } catch (err: unknown) {
       if (trace) trace.end(callId as number, {
         latencyMs: Date.now() - t0,
-        status: isTimeoutError(err) ? 'timeout' : 'error',
+        status: opts.signal?.aborted ? 'aborted' : isTimeoutError(err) ? 'timeout' : 'error',
         error: (err as Error).message
       });
       throw err;
@@ -917,6 +948,7 @@ export class Deepthink extends EventEmitter {
   }
 
   async runChecks(input: unknown, response: string, checksCount: number, opts: DeepthinkOptions = {}, groundTruth: { value: unknown; sandboxValidated?: boolean } | null = null, sandboxPrefix: ChatMessage[] = [], roster?: CheckerPersona[]): Promise<CheckResult[]> {
+    throwIfAborted(opts.signal);
     const inputText = messagesToText(input);
     // checkStyle: 'full' = checker audits the whole draft; 'blind' (DEFAULT)
     // = checker sees ONLY the claimed answer and must re-derive it
@@ -973,6 +1005,7 @@ export class Deepthink extends EventEmitter {
       }, { role: 'user', content: JSON.stringify(evicted, null, 2) }], false, null, { ...opts, think: false, samplingProfile: 'reasoning', _phase: 'memory', _depth: 2 });
       brain.appendToSemantic((r.content || '').trim());
     } catch (err: unknown) {
+      if (opts.signal?.aborted) throw makeAbortError();
       this._log('warn', 'brain', `Consolidation failed: ${(err as Error).message}`);
       for (const item of evicted) {
         if (((item as { _failCount?: number })._failCount || 0) < 1) {
@@ -988,6 +1021,7 @@ export class Deepthink extends EventEmitter {
     const checks = opts.checks ?? 0;
     const onChunk = opts.onChunk ?? null;
     const mergedOpts: DeepthinkOptions = { ...opts, type, depth };
+    throwIfAborted(mergedOpts.signal);
     // per-generate batch stats so concurrent generate() calls never share a flush
     const batch = this._newBatch();
     mergedOpts._batchStats = batch;
@@ -1019,6 +1053,7 @@ export class Deepthink extends EventEmitter {
   }
 
   private async _generateInner(input: unknown, type: string, depth: number, checks: number, onChunk: ((chunk: string, meta: { kind: 'content' | 'thinking' }) => void) | null, mergedOpts: DeepthinkOptions, brain: Brain | null, trace: TraceStore): Promise<unknown> {
+    throwIfAborted(mergedOpts.signal);
     if (Array.isArray(mergedOpts.mixtureModels) && mergedOpts.mixtureModels.length >= 2) {
       const loose = this._looseCallChat();
       const bound = mergedOpts.mixtureModels.map(m => ({
@@ -1074,6 +1109,7 @@ export class Deepthink extends EventEmitter {
       return parseDataType(r.answer, type !== 'string' ? type : 'string');
     }
 
+    throwIfAborted(mergedOpts.signal);
     let reflexionCtx: ReturnType<typeof attachReflexion> | null = null;
     let reflexionHint = '';
     if (mergedOpts.reflexion) {
@@ -1145,9 +1181,14 @@ export class Deepthink extends EventEmitter {
         this._log('warn', 'evolved', `evolvedApply failed: ${(e as Error).message}`);
       }
     }
+    throwIfAborted(mergedOpts.signal);
     if (mergedOpts.images && Array.isArray(mergedOpts.images)) {
       const lastUserMsg = finalMessages.slice().reverse().find(m => m.role === 'user');
-      const images = await loadImages(mergedOpts.images);
+      // local string paths stay in cwd/tmp unless allowLocalFiles is set
+      const images = await loadImages(mergedOpts.images, {
+        allowLocalFiles: mergedOpts.allowLocalFiles === true,
+        onReject: (reason: string) => this._log('warn', 'images', `image rejected: ${reason}`)
+      });
       // text-only model fallback: describe with a vision model, inject as text
       const wantDescribe = mergedOpts.describeImages === true
         || (mergedOpts.visionModel && !looksVisionCapable(this.model));
@@ -1174,6 +1215,7 @@ export class Deepthink extends EventEmitter {
     // consistency sample — double blind spot.
     let probeConsensusTrusted = false;
     let codeRes: { codeExec: any; sandboxPrefix: ChatMessage[]; failInsert: string | null } | null = null;
+    throwIfAborted(mergedOpts.signal);
     if (depth > 0) {
       // the trained prompt ALSO rides into the probes themselves: they are
       // the deep-think engine, and the evolved techniques (poincare-incubate,
@@ -1223,6 +1265,7 @@ export class Deepthink extends EventEmitter {
             this._log('info', 'probe_verdict', `consensus [${probeConsensus}] → ${sound ? `SOUND (${total.toFixed(2)})` : `FLAWED (${total.toFixed(2)})${flaw ? ' — ' + flaw : ''}`}`);
             if (brain) brain.add('probe_verdict', `${sound ? 'SOUND' : 'FLAWED'} ${total.toFixed(2)}`, 8);
           } catch (e) {
+            if (mergedOpts.signal?.aborted) throw makeAbortError();
             // grader error proves nothing about the consensus → stay untrusted
             probeConsensusTrusted = false;
             this._log('warn', 'probe_verdict', `grader failed: ${(e as Error).message}`);
@@ -1256,6 +1299,7 @@ export class Deepthink extends EventEmitter {
               failInsert: null
             };
           } catch (e: unknown) {
+            if (mergedOpts.signal?.aborted) throw makeAbortError();
             return { codeExec: null, sandboxPrefix: [], failInsert: `PARALLEL CODE FAILED: ${(e as Error).message}. Use reasoning.` };
           }
         }
@@ -1299,6 +1343,7 @@ export class Deepthink extends EventEmitter {
               failInsert: null
             };
           } catch (e: unknown) {
+            if (mergedOpts.signal?.aborted) throw makeAbortError();
             return { codeExec: null, sandboxPrefix: [], failInsert: `CODE FAILED: ${(e as Error).message}. Use reasoning.` };
           }
         }
@@ -1387,6 +1432,7 @@ export class Deepthink extends EventEmitter {
     }
     const isStream = typeof onChunk === 'function';
     const finalSamplingProfile = mergedOpts.samplingProfile || (type !== 'string' ? 'verify' : 'creative');
+    throwIfAborted(mergedOpts.signal);
     let result = await this.callChat([...sandboxPrefix, ...preFinal], isStream, onChunk, { ...mergedOpts, samplingProfile: finalSamplingProfile, _phase: 'final', _depth: 2 });
     let rawText = stripThinkBlocks(result.content || '');
     // truncation recovery: a cut-off proof is worse than no answer. retry
@@ -1430,6 +1476,7 @@ export class Deepthink extends EventEmitter {
       // revision produces the same value, the answer has stabilized.
       let prevAnswer = normAnswer(extractAnswerValue(rawText));
       for (let iter = 0; iter < maxIter; iter++) {
+        throwIfAborted(mergedOpts.signal);
         const checkResults = await this.runChecks(input, rawText, checks, mergedOpts, gt, sandboxPrefix, checkRoster);
         const passed = checkResults.filter(r => r.correct).length;
         monitor.updateBest(rawText, passed);
@@ -1505,6 +1552,7 @@ export class Deepthink extends EventEmitter {
       // winner's reasoning (agreement IS the consistency signal — a second
       // sample adds nothing). an unverified or flawed consensus does NOT
       // skip the sample.
+      throwIfAborted(mergedOpts.signal);
       if (mergedOpts.finalConsistency !== false && !codeExec?.sandboxValidated && !probeConsensusTrusted) {
         const fmtDir = buildFormatDirective(mergedOpts, type);
         const mine = consistencyAnswer(rawText, type);
@@ -1535,6 +1583,7 @@ export class Deepthink extends EventEmitter {
             this.emit('log', { level: 'info', msg: `[SELF-CONSISTENCY] independent re-derivation confirmed [${theirs}]`, source: 'checks', ts: Date.now() });
           }
         } catch (e) {
+          if (mergedOpts.signal?.aborted) throw makeAbortError();
           this.emit('log', { level: 'warn', msg: `[SELF-CONSISTENCY] sample failed: ${(e as Error).message}`, source: 'checks', ts: Date.now() });
         }
       }

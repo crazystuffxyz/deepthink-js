@@ -1,7 +1,8 @@
 // codeGenerator/sandbox.ts
 // isolated-vm for JS, subprocess fallback for python. never pass host
 // modules across the isolation wall; the prototype chain leaks.
-// python isolation is best-effort at the python level only, not an OS sandbox.
+// python isolation is best-effort at the python level only (restricted builtins
+// plus a CPython audit hook), not an OS sandbox; use OS-level isolation for hostile input.
 import ivm from 'isolated-vm';
 import { spawn, spawnSync } from 'child_process';
 import fs from 'fs';
@@ -34,8 +35,24 @@ const PY_WRAPPER = `def _dt_boot():
         resource.setrlimit(resource.RLIMIT_AS, (1024 * 1024 * 1024, 1024 * 1024 * 1024))
     except Exception:
         pass
-    _oi = builtins.__import__
+    with open(sys.argv[1], 'r', encoding='utf-8') as _f:
+        _src = _f.read()
+    _code = compile(_src, '<solution>', 'exec')
     _allowed = frozenset(('math', 'fractions', 'itertools', 'functools', 'statistics', 'decimal', 'cmath', 'random', 'collections', 're', 'json', 'sympy', '__future__'))
+    _pre = {}
+    for _n in _allowed:
+        if _n != 'sympy':
+            _pre[_n] = __import__(_n)
+    try:
+        _pre['sympy'] = __import__('sympy')
+    except Exception:
+        pass
+    # stdlib lazy imports run at call time; preloading keeps them out of the hook
+    for _n in ('heapq', 'copy', 'weakref', 'typing', 'collections.abc'):
+        try:
+            __import__(_n)
+        except Exception:
+            pass
     _blocked = frozenset(('os', 'sys', 'subprocess', 'socket', 'ctypes', 'multiprocessing', 'importlib', 'shutil', 'pathlib', 'io', 'builtins', 'posix', 'nt', 'threading', 'signal', 'pickle', 'gc', 'inspect', 'types', 'tempfile', 'resource', 'enum', 'copyreg', 'codecs', 'urllib', 'http', 'ssl', 'webbrowser', 'marshal', 'pty', 'fcntl'))
 
     def _hidden(v):
@@ -77,9 +94,14 @@ const PY_WRAPPER = `def _dt_boot():
     def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
         if level:
             raise ImportError('relative imports are blocked in sandbox')
-        if str(name).split('.')[0] not in _allowed:
-            raise ImportError("import of '%s' is blocked in sandbox" % (name,))
-        return _Mod(_oi(name, globals, locals, fromlist, level))
+        nm = str(name)
+        _m = _pre.get(nm.split('.')[0])
+        if _m is None:
+            raise ImportError("import of '%s' is blocked in sandbox" % (nm,))
+        if fromlist and '.' in nm:
+            for _part in nm.split('.')[1:]:
+                _m = getattr(_m, _part)
+        return _Mod(_m)
 
     class _Imp:
         __slots__ = ('_f',)
@@ -92,14 +114,49 @@ const PY_WRAPPER = `def _dt_boot():
         def __call__(self, *a, **k):
             return object.__getattribute__(self, '_f')(*a, **k)
 
+    # these helpers call sys._getframe (denied below) unless handed a module name
+    _col = _pre['collections']
+    _nt = _col.namedtuple
+    def _nt_shim(typename, field_names, *a, **k):
+        if not a and k.get('module') is None:
+            k['module'] = '__main__'
+        return _nt(typename, field_names, *a, **k)
+    _col.namedtuple = _nt_shim
+    _enum = sys.modules.get('enum')
+    if _enum is not None:
+        _em = _enum.EnumMeta
+        _mk = _em._create_
+        def _mk_shim(cls, *a, **k):
+            if k.get('module') is None:
+                k['module'] = '__main__'
+            return _mk(cls, *a, **k)
+        _em._create_ = _mk_shim
+
+    _deny = frozenset(('open', 'glob.glob', 'sys._getframe', 'sys.settrace', 'sys.setprofile', 'sys.addaudithook', 'sys.set_asyncgen_hooks', 'sys.set_asyncgen_hook_finalizer', 'sys.set_asyncgen_hook_firstiter', 'gc.get_objects', 'gc.get_referrers', 'gc.get_referents', 'builtins.input', 'builtins.breakpoint'))
+    _deny_pfx = ('os.', 'subprocess.', 'ctypes.', 'socket.', 'shutil.', 'urllib.', 'http.', 'ftplib.', 'smtplib.', 'pty.', 'tempfile.', 'webbrowser.', '_winapi.', 'winreg.')
+
+    # defaults keep the hook free of shared closure cells the user could rewrite
+    def _audit(ev, args, _a=_allowed, _d=_deny, _p=_deny_pfx, _s=str, _e=PermissionError):
+        if ev == 'import':
+            nm = _s(args[0]) if args else ''
+            if nm.split('.')[0] not in _a:
+                raise _e("sandbox: import of '%s' is blocked" % (nm,))
+            return
+        if ev == 'exec' or ev == 'compile':
+            return
+        if ev in _d:
+            raise _e('sandbox: %s is blocked' % (ev,))
+        for _x in _p:
+            if ev.startswith(_x):
+                raise _e('sandbox: %s is blocked' % (ev,))
+
     _ub = dict(vars(builtins))
-    for _k in ('open', 'input', 'breakpoint', 'exit', 'quit', 'help', 'copyright', 'credits', 'license', 'eval', 'exec', 'compile'):
+    for _k in ('open', 'input', 'breakpoint', 'exit', 'quit', 'help', 'copyright', 'credits', 'license', 'eval', 'exec', 'compile', '__loader__', '__spec__'):
         _ub.pop(_k, None)
     _ub['__import__'] = _Imp(_safe_import)
     del _safe_import
-    with open(sys.argv[1], 'r', encoding='utf-8') as _f:
-        _src = _f.read()
-    _code = compile(_src, '<solution>', 'exec')
+    sys.addaudithook(_audit)
+    del _audit
     _g = {'__name__': '__main__', '__file__': '<solution>', '__builtins__': _ub}
     globals().clear()
     exec(_code, _g, _g)

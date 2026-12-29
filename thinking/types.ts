@@ -70,7 +70,8 @@ export interface ToolResultEvent {
 }
 
 // Index signature keeps every existing opts field working
-// (analyticalMaxDepth, _skipAnalytical, samplingProfile, etc.)
+// (analyticalMaxDepth, _skipAnalytical, samplingProfile, etc.).
+// allowLocalFiles defaults false: string image paths stay inside cwd/tmp.
 export interface DeepthinkOptions {
   model?: string;
   provider?: 'ollama' | 'openai' | 'claude' | 'custom' | 'gemini';
@@ -89,6 +90,8 @@ export interface DeepthinkOptions {
   onLog?: (e: LogEvent) => void;
   onStep?: (e: StepEvent) => void;
   onToken?: (e: TokenEvent) => void;
+  signal?: AbortSignal; // cancels in-flight calls and stops the pipeline at stage boundaries
+  allowLocalFiles?: boolean; // string image paths outside cwd/tmp; default false
   [k: string]: unknown;
 }
 

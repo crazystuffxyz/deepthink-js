@@ -217,7 +217,10 @@ export async function runThink(
     agreement?: number;
     consensusText?: string | null;
   } = {};
-  if (depth <= 0) return results;
+  // probes inherit opts.signal through the spread; abort stops the later waves
+  const signal = opts.signal as AbortSignal | undefined;
+  const aborted = () => !!signal?.aborted;
+  if (depth <= 0 || aborted()) return results;
 
   const level = Math.min(Math.max(depth, 1), 3);
   // evolved guidance rides into the probes: the trained techniques are
@@ -252,6 +255,7 @@ export async function runThink(
   };
 
   let wave = await runWave(roster);
+  if (aborted()) return results;
 
   // confidence-weighted vote: each probe's confidence is its ballot weight.
   // consensus fires when the top answer's weight ≥ 2 (≈ two sure probes, or
@@ -285,7 +289,7 @@ export async function runThink(
   // depth-1 escalation: only when wave 1 produced no consensus. the easy
   // probes disagree → add the depth-2 extras (backward, invariant) and
   // re-select. cheap second wave, same cache.
-  if (level === 1 && !vote.consensus) {
+  if (level === 1 && !vote.consensus && !aborted()) {
     const extras = BASE[2].filter((p) => !roster.some((q) => q.tag === p.tag));
     if (extras.length) {
       const more = await runWave(extras);
@@ -298,11 +302,11 @@ export async function runThink(
   let agreement = vote.agreement;
 
   const chunks = wave.map((w) => `${w.tag.toUpperCase()}:\n${w.text}`);
-  if (!chunks.length) return results; // every probe died — degrade to no think ctx
+  if (!chunks.length || aborted()) return results; // every probe died — degrade to no think ctx
 
   // wave 2: synthesis ONLY when probes disagree (hard case). lower temp for
   // fidelity; the cap covers every probe document, so it sits above one probe's.
-  if (!consensus) {
+  if (!consensus && !aborted()) {
     const synth = await probe(
       callChat,
       SYNTH_SYS,

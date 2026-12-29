@@ -42,6 +42,7 @@ type ChatParams = {
     ollamaOutput?: boolean;
     logprobs?: boolean;
     top_logprobs?: number;
+    signal?: AbortSignal;
 };
 type ProviderClient = {
     chat: (p: ChatParams) => Promise<ChatResult>;
@@ -56,7 +57,7 @@ type ProviderOpts = {
     streamUsage?: boolean;
     [k: string]: unknown;
 };
-declare function makeTimeoutFetch(timeoutMs: number): typeof fetch;
+declare function makeTimeoutFetch(timeoutMs: number, outerSignal?: AbortSignal): typeof fetch;
 declare function buildOllamaClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
 declare function buildOpenAICompatClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
 declare function buildCustomClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;

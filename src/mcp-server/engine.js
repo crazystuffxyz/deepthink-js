@@ -120,7 +120,10 @@ export function makeEngine() {
     // the caller wants a direct answer about the image, not the fixed
     // exhaustive-describer pass (which ignores opts.prompt).
     async describe(sources, opts = {}) {
-      const loaded = await loadImages(sources);
+      const loaded = await loadImages(sources, {
+        allowLocalFiles: opts.allowLocalFiles === true,
+        onReject: (reason) => console.error(`[engine] image rejected: ${reason}`),
+      });
       const question = opts.prompt || opts.question;
       const model = opts.model || opts.visionModel || process.env.DEEPTHINK_VISION_MODEL || DEFAULT_MODEL;
       const d = dt(model);

@@ -1,7 +1,7 @@
 // thinking/images.ts
 // turns paths / URLs / base64 into data URIs and describes images with a
 // vision model. loadImages: data:image and bare base64 pass; http(s) URLs must
-// be public hosts, image content, size-capped; local files only in cwd or tmp.
+// be public hosts, image content, size-capped; string paths only in cwd or tmp.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -297,7 +297,8 @@ export async function loadImages(sources, opts = {}) {
             continue;
         }
         if (typeof src.path === 'string' && src.path) {
-            const r = readLocalImage(src.path, allowLocalFiles, maxBytes);
+            // explicit object form is opt-in, so skip the cwd/tmp confinement
+            const r = readLocalImage(src.path, true, maxBytes);
             if ('dataUri' in r)
                 out.push(r.dataUri);
             else

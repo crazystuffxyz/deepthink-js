@@ -17,36 +17,93 @@ function jsonCandidates(text) {
         if (m[1])
             add(m[1]);
     }
-    for (let i = 0; i < clean.length && out.length < 500; i++) {
+    // one pass with a stack of open positions; the sort keeps the old
+    // opener-order candidate sequence without rescanning from each open
+    const MAX_SPANS = 500;
+    const MAX_OUTER = 20;
+    const spans = [];
+    const stack = [];
+    const shadow = [];
+    let extraOuter = 0;
+    let prevSig = '';
+    let inStr = false;
+    let esc = false;
+    const nextSig = (from) => {
+        for (let j = from; j < clean.length; j++) {
+            const c = clean[j];
+            if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r')
+                return c;
+        }
+        return '';
+    };
+    for (let i = 0; i < clean.length; i++) {
         const c = clean[i];
-        if (c !== '{' && c !== '[')
-            continue;
-        let depth = 0;
-        let inStr = false;
-        let esc = false;
-        for (let j = i; j < clean.length; j++) {
-            const ch = clean[j];
-            if (inStr) {
-                if (esc)
-                    esc = false;
-                else if (ch === '\\')
-                    esc = true;
-                else if (ch === '"')
-                    inStr = false;
-                continue;
+        if (inStr) {
+            // raw newlines are illegal in JSON strings, so a quote never crosses a line
+            if (c === '\n' || c === '\r') {
+                inStr = false;
+                esc = false;
+                shadow.length = 0;
+                prevSig = '';
             }
-            if (ch === '"')
-                inStr = true;
-            else if (ch === '{' || ch === '[')
-                depth++;
-            else if (ch === '}' || ch === ']') {
-                depth--;
-                if (depth === 0) {
-                    add(clean.slice(i, j + 1));
-                    break;
+            else if (esc)
+                esc = false;
+            else if (c === '\\')
+                esc = true;
+            else if (c === '{' || c === '[')
+                shadow.push(i);
+            else if (c === '}' || c === ']')
+                shadow.pop();
+            else if (c === '"') {
+                inStr = false;
+                const nxt = nextSig(i + 1);
+                // a quote followed by junk is an unescaped inner quote, not a string end
+                if (nxt !== '' && nxt !== ',' && nxt !== '}' && nxt !== ']' && nxt !== ':') {
+                    for (const pos of shadow)
+                        stack.push(pos);
+                }
+                shadow.length = 0;
+                prevSig = c;
+            }
+            continue;
+        }
+        if (c === '{' || c === '[') {
+            stack.push(i);
+            prevSig = c;
+            continue;
+        }
+        if (c === '}' || c === ']') {
+            const start = stack.pop();
+            // a stray closer still closes the newest opener, like the old depth scan
+            if (start !== undefined) {
+                if (spans.length < MAX_SPANS) {
+                    spans.push({ start, end: i + 1 });
+                }
+                else if (stack.length === 0) {
+                    // past the cap only an outer span can still be the payload
+                    spans.push({ start, end: i + 1 });
+                    if (++extraOuter >= MAX_OUTER)
+                        break;
                 }
             }
+            prevSig = c;
+            continue;
         }
+        if (c === '"') {
+            // only JSON-shaped quotes open a string; stray prose quotes stay text
+            if (stack.length && (prevSig === '{' || prevSig === '[' || prevSig === ',' || prevSig === ':'))
+                inStr = true;
+            prevSig = c;
+            continue;
+        }
+        if (c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r')
+            prevSig = c;
+    }
+    spans.sort((a, b) => a.start - b.start);
+    for (const span of spans) {
+        if (out.length >= 500)
+            break;
+        add(clean.slice(span.start, span.end));
     }
     return out;
 }

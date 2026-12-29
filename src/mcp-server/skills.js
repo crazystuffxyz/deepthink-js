@@ -62,6 +62,7 @@ const ALLOWED_HTML_TAGS = new Set([
   'span',
   'div',
   'section',
+  'article',
   'figure',
   'figcaption',
   'small',
@@ -81,33 +82,129 @@ const ALLOWED_HTML_ATTRS = {
 const HTML_BODY_RX =
   /<\/?(?:p|div|section|article|ul|ol|li|table|thead|tbody|tr|th|td|h[1-6]|strong|em|b|i|code|pre|br|hr|a|span|blockquote|figure|figcaption)\b[^>]*>/i;
 
+// elements whose whole subtree has to go, not just the tag
+const HTML_DROP_CONTENT = new Set([
+  'script',
+  'style',
+  'iframe',
+  'object',
+  'embed',
+  'noscript',
+  'template',
+  'svg',
+  'math',
+  'form',
+  'textarea',
+  'select',
+  'title',
+  'xmp',
+  'plaintext',
+  'option',
+  'button',
+]);
+const HTML_VOID_TAGS = new Set(['br', 'hr']);
+
+// decode entities so "java&#x73;cript:" can't slip past the scheme check
+function decodeHtmlEntities(s) {
+  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);?/gi, (m, body) => {
+    const b = body.toLowerCase();
+    if (b.startsWith('#x')) {
+      const n = parseInt(b.slice(2), 16);
+      return Number.isNaN(n) ? m : String.fromCodePoint(Math.min(0x10ffff, n));
+    }
+    if (b.startsWith('#')) {
+      const n = parseInt(b.slice(1), 10);
+      return Number.isNaN(n) ? m : String.fromCodePoint(Math.min(0x10ffff, n));
+    }
+    const named = {
+      amp: '&',
+      lt: '<',
+      gt: '>',
+      quot: '"',
+      apos: "'",
+      colon: ':',
+      tab: '\t',
+      newline: '\n',
+      sol: '/',
+      bsol: '\\',
+      lpar: '(',
+      rpar: ')',
+      num: '#',
+      semi: ';',
+      nbsp: ' ',
+    };
+    return Object.prototype.hasOwnProperty.call(named, b) ? named[b] : m;
+  });
+}
+
+// text nodes keep their entities, just never a live tag
+function escText(s) {
+  return String(s).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// http(s)/mailto/# and root-relative links survive, control chars stripped before the test
+function safeHref(raw) {
+  const decoded = decodeHtmlEntities(raw);
+  const compact = decoded.replace(/[\u0000-\u0020\u007f]/g, '');
+  if (/^(https?:|mailto:)/i.test(compact) || compact.startsWith('#') || compact.startsWith('/')) {
+    return esc(decoded.trim());
+  }
+  return null;
+}
+
 function sanitizeHtml(html) {
-  let s = String(html);
-  // drop dangerous elements whole, then any stray open/close tags
-  s = s.replace(
-    /<(script|style|iframe|object|embed|noscript|template|svg|math|form|textarea|select)\b[\s\S]*?<\/\1\s*>/gi,
-    '',
-  );
-  s = s.replace(/<\/?(script|style|iframe|object|embed|noscript|template|svg|math|form|textarea|select)\b[^>]*>/gi, '');
-  s = s.replace(/<!--[\s\S]*?-->/g, '');
-  return s.replace(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^<>]*?)?)(\/?)>/g, (m, close, tagRaw, attrsRaw) => {
-    const tag = tagRaw.toLowerCase();
-    if (!ALLOWED_HTML_TAGS.has(tag)) return '';
-    if (close) return `</${tag}>`;
+  const src = String(html || '');
+  const tagRx = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<![^>]*>|<\/?[a-zA-Z][^>]*>/g;
+  let out = '';
+  let last = 0;
+  let m;
+  while ((m = tagRx.exec(src)) !== null) {
+    out += escText(src.slice(last, m.index));
+    last = tagRx.lastIndex;
+    const tok = m[0];
+    if (tok.startsWith('<!')) continue;
+    const close = /^<\//.test(tok);
+    // name stops at the first non-name char, so <img/src=... still parses as img
+    const nm = /^<\/?\s*([a-zA-Z][a-zA-Z0-9-]*)/.exec(tok);
+    const tag = nm ? nm[1].toLowerCase() : '';
+    if (!tag) continue;
+    if (HTML_DROP_CONTENT.has(tag)) {
+      if (close) continue;
+      if (tag === 'embed' || /\/>\s*$/.test(tok)) continue;
+      // swallow the whole subtree so script/style bodies never leak as text
+      const closeRx = new RegExp(`<\\/\\s*${tag}\\s*>`, 'i');
+      const rest = src.slice(last);
+      const cm = closeRx.exec(rest);
+      last = cm ? last + cm.index + cm[0].length : src.length;
+      tagRx.lastIndex = last;
+      continue;
+    }
+    // unknown and non-allowlisted tags vanish completely, attrs included
+    if (!ALLOWED_HTML_TAGS.has(tag)) continue;
+    if (close) {
+      out += `</${tag}>`;
+      continue;
+    }
+    if (HTML_VOID_TAGS.has(tag)) {
+      out += `<${tag}>`;
+      continue;
+    }
     let attrs = '';
     const allowed = ALLOWED_HTML_ATTRS[tag];
     if (allowed) {
+      // reparse the token tail; a slash after the name just lands in here
+      const attrSrc = tok.replace(/^<\s*[a-zA-Z][a-zA-Z0-9-]*/, '').replace(/\/?>$/, '');
       const rx = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
       let am;
-      while ((am = rx.exec(attrsRaw || ''))) {
+      while ((am = rx.exec(attrSrc))) {
         const name = am[1].toLowerCase();
         if (!allowed.has(name)) continue;
         let val = am[2] ?? am[3] ?? am[4] ?? '';
         if (name === 'href') {
-          const v = String(val).trim();
-          if (/^\s*(javascript|data|vbscript|file):/i.test(v)) continue;
-          if (!/^(https?:|mailto:|#|\/)/i.test(v)) continue;
-          val = v;
+          const href = safeHref(val);
+          if (href == null) continue;
+          attrs += ` href="${href}"`;
+          continue;
         }
         if ((name === 'colspan' || name === 'rowspan' || name === 'start') && !/^\d{1,4}$/.test(String(val).trim())) {
           continue;
@@ -115,9 +212,10 @@ function sanitizeHtml(html) {
         attrs += ` ${name}="${esc(val)}"`;
       }
     }
-    if (tag === 'br' || tag === 'hr') return `<${tag}>`;
-    return `<${tag}${attrs}>`;
-  });
+    out += `<${tag}${attrs}>`;
+  }
+  out += escText(src.slice(last));
+  return out;
 }
 
 // pick a default out dir + filename w/ ext, ensure it exists

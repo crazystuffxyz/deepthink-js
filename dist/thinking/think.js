@@ -160,7 +160,10 @@ async function probe(callChat, systemContent, userContent, opts) {
 }
 export async function runThink(callChat, inputText, depth, opts) {
     const results = {};
-    if (depth <= 0)
+    // probes inherit opts.signal through the spread; abort stops the later waves
+    const signal = opts.signal;
+    const aborted = () => !!signal?.aborted;
+    if (depth <= 0 || aborted())
         return results;
     const level = Math.min(Math.max(depth, 1), 3);
     // evolved guidance rides into the probes: the trained techniques are
@@ -195,6 +198,8 @@ export async function runThink(callChat, inputText, depth, opts) {
         return out;
     };
     let wave = await runWave(roster);
+    if (aborted())
+        return results;
     const tally = (texts) => {
         const votes = texts.map((w) => ({ tag: w.tag, answer: extractAnswer(w.text), conf: extractConfidence(w.text) }));
         const groups = new Map();
@@ -228,7 +233,7 @@ export async function runThink(callChat, inputText, depth, opts) {
     // depth-1 escalation: only when wave 1 produced no consensus. the easy
     // probes disagree → add the depth-2 extras (backward, invariant) and
     // re-select. cheap second wave, same cache.
-    if (level === 1 && !vote.consensus) {
+    if (level === 1 && !vote.consensus && !aborted()) {
         const extras = BASE[2].filter((p) => !roster.some((q) => q.tag === p.tag));
         if (extras.length) {
             const more = await runWave(extras);
@@ -240,11 +245,11 @@ export async function runThink(callChat, inputText, depth, opts) {
     let consensus = vote.consensus;
     let agreement = vote.agreement;
     const chunks = wave.map((w) => `${w.tag.toUpperCase()}:\n${w.text}`);
-    if (!chunks.length)
+    if (!chunks.length || aborted())
         return results; // every probe died — degrade to no think ctx
     // wave 2: synthesis ONLY when probes disagree (hard case). lower temp for
     // fidelity; the cap covers every probe document, so it sits above one probe's.
-    if (!consensus) {
+    if (!consensus && !aborted()) {
         const synth = await probe(callChat, SYNTH_SYS, `Problem:\n${inputText}\n\nIndependent passes:\n\n${chunks.join('\n\n')}\n\nCONSOLIDATED:`, { ...opts, options: { ...(opts.options || {}), temperature: 0.3, num_predict: SYNTH_NUM_PREDICT } });
         if (synth) {
             chunks.push(`CONSOLIDATED:\n${synth}`);

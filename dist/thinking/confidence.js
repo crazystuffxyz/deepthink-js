@@ -1,40 +1,73 @@
-// thinking/confidence.ts
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
 export function bucket(type) {
-    return String(type || 'string').toLowerCase();
+    const k = String(type || 'string').toLowerCase();
+    return RESERVED.has(k) ? 'string' : k;
+}
+function clamp01(n) {
+    if (!Number.isFinite(n))
+        return 0.5;
+    return n < 0 ? 0 : (n > 1 ? 1 : n);
 }
 export function makeCalibrator(initial = {}) {
-    const stats = {};
-    for (const [k, v] of Object.entries(initial)) {
+    const stats = Object.create(null);
+    for (const [rawKey, v] of Object.entries(initial)) {
+        const k = bucket(rawKey);
         stats[k] = {
-            attempts: v.attempts || 0,
-            wins: v.wins || 0,
-            history: Array.isArray(v.history) ? v.history.slice(-200) : []
+            attempts: v?.attempts || 0,
+            wins: v?.wins || 0,
+            history: Array.isArray(v?.history) ? v.history.slice(-200) : [],
+            brierSum: typeof v?.brierSum === 'number' && Number.isFinite(v.brierSum) ? v.brierSum : 0,
+            brierCount: typeof v?.brierCount === 'number' && Number.isFinite(v.brierCount) ? v.brierCount : 0,
         };
     }
     return {
-        record(type, passed) {
+        record(type, passed, predictedProb) {
             const k = bucket(type);
-            const s = stats[k] || (stats[k] = { attempts: 0, wins: 0, history: [] });
+            const s = stats[k] || (stats[k] = { attempts: 0, wins: 0, history: [], brierSum: 0, brierCount: 0 });
             s.attempts++;
             if (passed)
                 s.wins++;
             s.history.push(passed ? 1 : 0);
             if (s.history.length > 200)
                 s.history.shift();
+            if (typeof predictedProb === 'number' && Number.isFinite(predictedProb)) {
+                const d = clamp01(predictedProb) - (passed ? 1 : 0);
+                s.brierSum = (s.brierSum || 0) + d * d;
+                s.brierCount = (s.brierCount || 0) + 1;
+            }
             return s;
         },
         rate(type) {
             const s = stats[bucket(type)];
-            if (!s || !s.attempts)
-                return 0.5;
-            return s.wins / s.attempts;
+            return !s || !s.attempts ? 0.5 : s.wins / s.attempts;
         },
         confidenceFor(type) {
             const r = this.rate(type);
-            // blend with a 0.5 prior so small N leans toward 0.5 instead of zero
             const n = stats[bucket(type)]?.attempts || 0;
             const weight = Math.min(1, n / 10);
             return weight * r + (1 - weight) * 0.5;
+        },
+        calibratedProb(type, rawProb) {
+            const p = clamp01(rawProb);
+            const s = stats[bucket(type)];
+            if (!s || s.attempts < 5)
+                return p;
+            const reliability = this.confidenceFor(type);
+            const weight = Math.min(0.6, s.attempts / 30);
+            return clamp01((1 - weight) * p + weight * reliability);
+        },
+        brier(type) {
+            if (type !== undefined) {
+                const s = stats[bucket(type)];
+                return s && (s.brierCount || 0) > 0 ? (s.brierSum || 0) / (s.brierCount || 1) : null;
+            }
+            let sum = 0;
+            let n = 0;
+            for (const s of Object.values(stats)) {
+                sum += s.brierSum || 0;
+                n += s.brierCount || 0;
+            }
+            return n > 0 ? sum / n : null;
         },
         summary() {
             const out = {};
@@ -43,13 +76,24 @@ export function makeCalibrator(initial = {}) {
                     attempts: v.attempts,
                     wins: v.wins,
                     rate: v.attempts ? v.wins / v.attempts : 0,
-                    confidence: this.confidenceFor(k)
+                    confidence: this.confidenceFor(k),
+                    brier: (v.brierCount || 0) > 0 ? (v.brierSum || 0) / (v.brierCount || 1) : null,
                 };
             }
             return out;
         },
         snapshot() {
-            return JSON.parse(JSON.stringify(stats));
-        }
+            const out = {};
+            for (const [k, v] of Object.entries(stats)) {
+                out[k] = {
+                    attempts: v.attempts,
+                    wins: v.wins,
+                    history: v.history.slice(),
+                    brierSum: v.brierSum || 0,
+                    brierCount: v.brierCount || 0,
+                };
+            }
+            return out;
+        },
     };
 }

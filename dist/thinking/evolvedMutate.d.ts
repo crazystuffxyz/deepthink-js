@@ -29,6 +29,7 @@ type ChatMessage = {
     content: string;
 };
 declare const OPERATORS: Op[];
+export declare function crossover(parentA: Candidate, parentB: Candidate): Candidate;
 declare function mutate(parent: Candidate, ctx: Ctx, rand?: () => number): Promise<Candidate[]>;
 export { OPERATORS, mutate };
 export type { Candidate, Ctx, Op };

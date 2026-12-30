@@ -17,14 +17,7 @@ type ChatResult = {
     promptTokens?: number | null;
     responseTokens?: number | null;
     latencyMs?: number | null;
-    logprobs?: Array<{
-        token: string;
-        logprob: number;
-        top_logprobs?: Array<{
-            token: string;
-            logprob: number;
-        }>;
-    }> | null;
+    logprobs?: LogprobEntry[] | null;
 };
 type StreamMeta = {
     kind: 'content' | 'thinking';
@@ -39,6 +32,7 @@ type ChatParams = {
     keep_alive?: string;
     max_tokens?: number;
     onChunk?: ((chunk: string, meta: StreamMeta) => void) | null;
+    onLogprob?: ((entries: LogprobEntry[]) => void) | null;
     ollamaOutput?: boolean;
     logprobs?: boolean;
     top_logprobs?: number;
@@ -55,6 +49,8 @@ type ProviderOpts = {
     headers?: Record<string, string>;
     anthropicVersion?: string;
     streamUsage?: boolean;
+    blockPrivateIps?: boolean;
+    useAgentApi?: boolean;
     [k: string]: unknown;
 };
 declare function makeTimeoutFetch(timeoutMs: number, outerSignal?: AbortSignal): typeof fetch;

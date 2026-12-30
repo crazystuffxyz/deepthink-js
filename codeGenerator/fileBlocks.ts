@@ -1,98 +1,195 @@
-// codeGenerator/fileBlocks.ts
-// parse/apply ### FILE: and ### PATCH: blocks from LLM output.
+import fs from 'fs';
 import path from 'path';
 import { PYTHON_BIN } from './sandbox.js';
 import { execFileSync } from 'child_process';
 import { log } from '../thinking/events.js';
+
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function setSafeFile(map: Record<string, string>, name: string, content: string): void {
+  if (!name || RESERVED_KEYS.has(name)) return;
+  Object.defineProperty(map, name, { value: content, enumerable: true, writable: true, configurable: true });
+}
+
 export const FILE_BLOCK_PROMPT = `\
-OUTPUT FORMAT — MANDATORY. Your output will be parsed by a machine. Deviate from this format and your code will not run.
-To output a complete file:
+Output format (parsed automatically; keep exact headers):
+For a complete file:
 ### FILE: filename.ext
 \`\`\`language
-[complete file contents — no placeholders, no "// ... rest of code", no truncation]
+[complete file contents, no placeholders or truncation]
 \`\`\`
-To patch only specific lines of an existing file:
+For targeted edits to an existing file:
 ### PATCH: filename.ext
 ---FIND---
-[exact original lines to locate — must match character-for-character]
+[exact original lines]
 ---REPLACE---
 [replacement lines]
 ---END---
-STRICT RULES:
-1. "### FILE:" and "### PATCH:" headers must be on their own lines, no leading spaces.
-2. The filename must be exact — correct extension, no spaces, matching what was previously defined.
-3. Every code block must start with a language tag (js, python, json, etc).
-4. Output COMPLETE file contents — never use "// TODO", "# ...", "// rest of code here" or any placeholder.
-5. Do NOT wrap output in any outer code fence or prose block.
-6. Do NOT output anything outside of ### FILE or ### PATCH blocks except a single line of brief context if needed.
-7. NEVER use external image URLs — always use inline SVGs for all icons and graphics.
-8. NEVER use base64-encoded images without code execution to generate them — use SVG only.
-9. All href/src attributes for internal resources must use relative paths only.`;
+Rules:
+1. Put "### FILE:" and "### PATCH:" at column 0 on their own line.
+2. Match filenames and extensions exactly with no stray spaces.
+3. Put a language tag after the opening backticks.
+4. Emit complete code with no TODOs or omitted sections.
+5. Do not wrap the whole reply in an outer fence.
+6. Only include brief context if needed; otherwise output blocks only.
+7. Use inline SVG for icons/graphics instead of external image URLs.
+8. Do not inline base64 images.
+9. Use relative paths for local href/src references.`;
 
 export function parseFilesFromResponse(content: string): Record<string, string> {
   const files: Record<string, string> = {};
-  const primaryRegex = /^###\s+FILE:\s+([a-zA-Z0-9_./@-][a-zA-Z0-9_./@\- ]*?)\s*$\s*```[a-z]*\n([\s\S]*?)```/gm;
-  let match: RegExpExecArray | null;
-  while ((match = primaryRegex.exec(content)) !== null) {
-    const fname = match[1].trim();
-    if (fname) files[fname] = match[2];
+  const lines = String(content ?? '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const hdr = /^###\s+FILE:\s+([a-zA-Z0-9_./@-][a-zA-Z0-9_./@\- ]*?)\s*$/.exec(lines[i]);
+    if (!hdr) continue;
+    const fname = hdr[1].trim();
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() === '') j++;
+    if (j >= lines.length) break;
+    const open = /^(`{3,})[a-zA-Z0-9_+#.-]*\s*$/.exec(lines[j]);
+    if (!open) continue;
+    const closeRe = new RegExp(`^\`{${open[1].length},}\\s*$`);
+    const body: string[] = [];
+    j++;
+    let closed = false;
+    while (j < lines.length) {
+      if (closeRe.test(lines[j])) { closed = true; break; }
+      body.push(lines[j]);
+      j++;
+    }
+    if (closed && fname) {
+      setSafeFile(files, fname, body.join('\n') + (body.length ? '\n' : ''));
+      i = j;
+    }
   }
   if (Object.keys(files).length > 0) return files;
-  const fallbackA = /```(?:\w+)?\n(?:\/\/\s*|#\s*|---\s*)([a-zA-Z0-9_.-]+)\n([\s\S]*?)```/g;
+  const fallbackA = /```(?:\w+)?\r?\n(?:\/\/\s*|#\s*|---\s*)([a-zA-Z0-9_.-]+)\r?\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
   while ((match = fallbackA.exec(content)) !== null) {
     const fname = match[1].trim();
-    if (fname && /\.[a-z]{1,6}$/.test(fname)) files[fname] = match[2];
+    if (fname && /\.[a-z]{1,6}$/.test(fname)) setSafeFile(files, fname, match[2]);
   }
   if (Object.keys(files).length > 0) return files;
-  const fallbackB = /```([a-zA-Z0-9_.-]+\.[a-z]{1,6})\n([\s\S]*?)```/g;
+  const fallbackB = /```([a-zA-Z0-9_.-]+\.[a-z]{1,6})\r?\n([\s\S]*?)```/g;
   while ((match = fallbackB.exec(content)) !== null) {
-    files[match[1].trim()] = match[2];
+    setSafeFile(files, match[1].trim(), match[2]);
   }
   return files;
 }
 
+function replaceOnceLiteral(src: string, needle: string, replacement: string): string {
+  return src.replace(needle, () => replacement);
+}
+
 export function applyPatchBlocks(content: string, files: Record<string, string>): Record<string, string> {
-  const patchRegex = /^###\s+PATCH:\s+([a-zA-Z0-9_./@-][a-zA-Z0-9_./@\- ]*?)\s*$\s*---FIND---\s*\n([\s\S]*?)\n---REPLACE---\s*\n([\s\S]*?)\n---END---/gm;
+  const src = String(content ?? '').replace(/\r\n/g, '\n');
+  const patchRegex = /^###\s+PATCH:\s+([a-zA-Z0-9_./@-][a-zA-Z0-9_./@\- ]*?)\s*\n---FIND---\s*\n([\s\S]*?)\n---REPLACE---\s*\n([\s\S]*?)\n---END---/gm;
   let match: RegExpExecArray | null;
-  while ((match = patchRegex.exec(content)) !== null) {
+  while ((match = patchRegex.exec(src)) !== null) {
     const fname = match[1].trim();
+    if (RESERVED_KEYS.has(fname) || !Object.hasOwn(files, fname)) continue;
     const findBlock = match[2];
     const replBlock = match[3];
-    if (files[fname] && files[fname].includes(findBlock)) {
-      files[fname] = files[fname].replace(findBlock, replBlock);
+    if (files[fname].includes(findBlock)) {
+      setSafeFile(files, fname, replaceOnceLiteral(files[fname], findBlock, replBlock));
       log({ level: 'info', source: 'codeGenerator', msg: `[PATCH] Applied patch to ${fname}` });
-    } else if (files[fname]) {
+    } else {
       const trimFind = findBlock.trim();
-      if (files[fname].includes(trimFind)) {
-        files[fname] = files[fname].replace(trimFind, replBlock.trim());
+      if (trimFind && files[fname].includes(trimFind)) {
+        setSafeFile(files, fname, replaceOnceLiteral(files[fname], trimFind, replBlock.trim()));
         log({ level: 'info', source: 'codeGenerator', msg: `[PATCH] Applied trimmed patch to ${fname}` });
       } else {
         log({ level: 'warn', source: 'codeGenerator', msg: `[PATCH] FIND block not matched in ${fname}, skipping patch` });
       }
     }
   }
-  const legacyRegex = /<<<SEARCH\n([\s\S]*?)\n=======\n([\s\S]*?)\n>>>REPLACE\s+(\S+)/g;
-  while ((match = legacyRegex.exec(content)) !== null) {
-    const [, searchBlock, replaceBlock, fname] = match;
-    if (files[fname] && files[fname].includes(searchBlock.trim())) {
-      files[fname] = files[fname].replace(searchBlock.trim(), replaceBlock.trim());
+  let pos = 0;
+  for (;;) {
+    const start = src.indexOf('<<<SEARCH\n', pos);
+    if (start === -1) break;
+    const sep = src.indexOf('\n=======\n', start + 10);
+    if (sep === -1) break;
+    const end = src.indexOf('\n>>>REPLACE ', sep + 9);
+    if (end === -1) break;
+    const fnameStart = end + 12;
+    let fnameEnd = src.indexOf('\n', fnameStart);
+    if (fnameEnd === -1) fnameEnd = src.length;
+    const searchBlock = src.slice(start + 10, sep).trim();
+    const replaceBlock = src.slice(sep + 9, end).trim();
+    const fname = src.slice(fnameStart, fnameEnd).trim().split(/\s+/)[0] || '';
+    if (fname && !RESERVED_KEYS.has(fname) && searchBlock && Object.hasOwn(files, fname) && files[fname].includes(searchBlock)) {
+      setSafeFile(files, fname, replaceOnceLiteral(files[fname], searchBlock, replaceBlock));
       log({ level: 'info', source: 'codeGenerator', msg: `[PATCH] Applied legacy patch to ${fname}` });
     }
+    pos = fnameEnd;
   }
   return files;
+}
+
+function normCase(p: string): string {
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
+function isInsideRoot(root: string, target: string): boolean {
+  return normCase(target).startsWith(normCase(root) + path.sep);
+}
+
+function deepestRealPath(p: string): string {
+  let cur = path.resolve(p);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return missing.length ? path.join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(p);
+      missing.push(path.basename(cur));
+      cur = parent;
+    }
+  }
 }
 
 export function safeJoin(projectDir: string, fname: string): string {
   const root = path.resolve(projectDir);
   const name = String(fname ?? '').replace(/\\/g, '/').trim();
-  if (!name || path.isAbsolute(name) || /^[a-zA-Z]:/.test(name) || name.startsWith('/')) {
+  if (!name || /[\0-\x1f\x7f]/.test(name) || path.isAbsolute(name) || /^[a-zA-Z]:/.test(name) || name.startsWith('/')) {
     throw new Error(`unsafe project path rejected: ${fname}`);
   }
   const parts = name.split('/');
-  if (parts.some(p => p === '..' || p === '')) throw new Error(`unsafe project path rejected: ${fname}`);
-  const joined = path.resolve(root, name);
-  if (joined === root || !joined.startsWith(root + path.sep)) {
+  if (parts.some((p) => p === '..' || p === '.' || p === '' || RESERVED_KEYS.has(p))) {
     throw new Error(`unsafe project path rejected: ${fname}`);
+  }
+  const joined = path.resolve(root, name);
+  if (joined === root || !isInsideRoot(root, joined)) {
+    throw new Error(`unsafe project path rejected: ${fname}`);
+  }
+  const realRoot = deepestRealPath(root);
+  // inspect every segment so dangling or escaping symlinks cannot sneak writes outside projectDir
+  let cur = realRoot;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      let real: string;
+      try {
+        real = fs.realpathSync(cur);
+      } catch {
+        throw new Error(`unsafe project path rejected (dangling symlink): ${fname}`);
+      }
+      if (normCase(real) !== normCase(realRoot) && !isInsideRoot(realRoot, real)) {
+        throw new Error(`unsafe project path rejected (symlink escape): ${fname}`);
+      }
+    }
+  }
+  const realJoined = deepestRealPath(joined);
+  if (normCase(realJoined) === normCase(realRoot) || !isInsideRoot(realRoot, realJoined)) {
+    throw new Error(`unsafe project path rejected (symlink escape): ${fname}`);
   }
   return joined;
 }
@@ -139,7 +236,8 @@ function repairJsonText(input: string): string {
 function balancedObject(text: string): string | null {
   const start = text.indexOf('{');
   if (start === -1) return null;
-  let depth = 0, inStr = false;
+  let depth = 0;
+  let inStr = false;
   for (let i = start; i < text.length; i++) {
     const ch = text[i];
     if (inStr) {
@@ -157,7 +255,6 @@ function balancedObject(text: string): string | null {
   return null;
 }
 
-// tolerant JSON reader for model output
 export function parseModelJSON<T = any>(text: string | null | undefined): T | null {
   const raw = String(text ?? '');
   const cleaned = raw.replace(/^\s*```[a-z]*\s*\n?/i, '').replace(/\n?\s*```\s*$/i, '').trim();
@@ -169,24 +266,35 @@ export function parseModelJSON<T = any>(text: string | null | undefined): T | nu
   const last = cleaned.lastIndexOf('}');
   if (first !== -1 && last > first) candidates.push(cleaned.slice(first, last + 1));
   candidates.push(cleaned);
-  for (const c of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
     for (const attempt of [c, repairJsonText(c)]) {
       try {
         const v = JSON.parse(attempt);
         if (v && typeof v === 'object' && !Array.isArray(v)) return v as T;
-      } catch { /* try next */ }
+      } catch {}
     }
   }
   return null;
 }
 
 export function checkSyntaxAST(filePath: string): { valid: boolean; error: string | null } {
+  const abs = path.resolve(String(filePath || ''));
+  if (!abs || abs.startsWith('-') || /[\0\r\n]/.test(abs)) {
+    return { valid: false, error: `invalid file path: ${filePath}` };
+  }
   try {
-    if (filePath.endsWith('.js') || filePath.endsWith('.mjs') || filePath.endsWith('.cjs')) {
-      execFileSync(process.execPath, ['--check', filePath], { stdio: 'pipe' });
-    } else if (filePath.endsWith('.py')) {
+    if (abs.endsWith('.js') || abs.endsWith('.mjs') || abs.endsWith('.cjs')) {
+      execFileSync(process.execPath, ['--check', '--', abs], { stdio: 'pipe', timeout: 15_000 });
+    } else if (abs.endsWith('.py')) {
       const py = process.env.PYTHON_BIN || PYTHON_BIN;
-      if (py) execFileSync(py, ['-m', 'py_compile', filePath], { stdio: 'pipe' });
+      // -I + -c prevents cwd module shadowing and argparse flag injection
+      if (py) {
+        execFileSync(py, ['-I', '-c', 'import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)', abs], {
+          stdio: 'pipe',
+          timeout: 15_000,
+        });
+      }
     }
     return { valid: true, error: null };
   } catch (e) {
@@ -213,9 +321,9 @@ export function detectBrokenLinks(files: Record<string, string>): Array<{ file: 
   const issues: Array<{ file: string; type: string; ref: string }> = [];
   const hrefRe = /href=["']([^"'#?]+)["']/gi;
   const srcRe = /src=["']([^"']+)["']/gi;
-  const allFileNames = new Set(Object.keys(files).map(f => path.basename(f)));
+  const allFileNames = new Set(Object.keys(files).map((f) => path.basename(f)));
   for (const [fname, content] of Object.entries(files)) {
-    if (!fname.endsWith('.html') && !fname.endsWith('.css') && !fname.endsWith('.js')) continue;
+    if (!/\.(html|ejs|css|js|mjs|cjs)$/i.test(fname)) continue;
     let m: RegExpExecArray | null;
     while ((m = hrefRe.exec(content)) !== null) {
       const href = m[1];
@@ -227,117 +335,71 @@ export function detectBrokenLinks(files: Record<string, string>): Array<{ file: 
       const src = m[1];
       if (src.startsWith('http') || src.startsWith('data:')) continue;
       const base = path.basename(src);
-      if (base && base.match(/\.(png|jpg|jpeg|gif|webp|ico|bmp)$/i)) issues.push({ file: fname, type: 'external_or_missing_img_src', ref: src });
+      if (base && /\.(png|jpg|jpeg|gif|webp|ico|bmp)$/i.test(base)) issues.push({ file: fname, type: 'external_or_missing_img_src', ref: src });
     }
   }
   return issues;
 }
 
-export function generateAutomationScript(files: Record<string, string>, architecture: any, task: string, port = 3000): string {
+export function generateAutomationScript(files: Record<string, string>, architecture: any, _task: string, port = 3000): string {
   const serverWaitRetries = 15;
   const apiRoutes: any[] = Array.isArray(architecture?.apiRoutes) ? architecture.apiRoutes : [];
   const htmlPages: string[] = Array.isArray(architecture?.frontendPages) ? architecture.frontendPages : ['public/index.html'];
   let isEsm = false;
-  try { isEsm = JSON.parse(files['package.json'] || '{}')?.type === 'module'; } catch { /* default cjs */ }
+  try { isEsm = JSON.parse(files['package.json'] || '{}')?.type === 'module'; } catch {}
   const moduleHead = isEsm
-    ? `import http from 'node:http';\nimport https from 'node:https';\nimport assert from 'node:assert';\nimport { spawn, exec } from 'node:child_process';\nimport path from 'node:path';\nimport fs from 'node:fs';`
-    : `const http = require('http');\nconst https = require('https');\nconst assert = require('assert');\nconst { spawn, exec } = require('child_process');\nconst path = require('path');\nconst fs = require('fs');`;
+    ? `import http from 'node:http';\nimport assert from 'node:assert';`
+    : `const http = require('http');\nconst assert = require('assert');`;
+  const firstPostPath = apiRoutes.find((r: any) => r && typeof r === 'object' && String(r.method || '').toUpperCase() === 'POST')?.path || '/api/data';
   const routeTests = apiRoutes.map((route: any) => {
     if (typeof route !== 'object' || !route) return '';
     const method = String(route.method || 'GET').toUpperCase();
     const rpath = String(route.path || '/');
-    const label = JSON.stringify(`Route: ${method} ${rpath}`);
-    const methodLit = JSON.stringify(method);
-    const pathLit = JSON.stringify(rpath);
-    const statusLit = JSON.stringify(`Server error on ${rpath}: `);
-    const logPrefix = JSON.stringify(`  ${method} ${rpath} → `);
     const bodyArg = method === 'GET' ? '' : ', {}';
-    const check = method === 'GET' ? '< 500' : '!== 500';
     return `
-  await runTest(${label}, async () => {
-    const res = await httpRequest(${methodLit}, ${pathLit}${bodyArg});
-    assert(res.statusCode ${check}, ${statusLit} + res.statusCode);
-    console.log(${logPrefix} + res.statusCode);
+  await runTest(${JSON.stringify(`Route: ${method} ${rpath}`)}, async () => {
+    const res = await httpRequest(${JSON.stringify(method)}, ${JSON.stringify(rpath)}${bodyArg});
+    assert(res.statusCode < 500, ${JSON.stringify(`Server error on ${rpath}: `)} + res.statusCode);
+    console.log(${JSON.stringify(`  ${method} ${rpath} -> `)} + res.statusCode);
   });`;
   }).join('');
   const pageTests = htmlPages.map((p: string) => {
     if (typeof p !== 'string') return '';
     const urlPath = p.replace(/^public/, '').replace(/index\.html$/, '') || '/';
-    const pathLit = JSON.stringify(urlPath);
-    const notFoundLit = JSON.stringify(`Page not found: ${urlPath} (`);
-    const ctLit = JSON.stringify(`Wrong content-type for ${urlPath}: `);
-    const logPrefix = JSON.stringify(`  GET ${urlPath} → `);
     return `
   await runTest(${JSON.stringify(`Page: ${urlPath}`)}, async () => {
-    const res = await httpRequest('GET', ${pathLit});
-    assert(res.statusCode === 200, ${notFoundLit} + res.statusCode + ')');
+    const res = await httpRequest('GET', ${JSON.stringify(urlPath)});
+    assert(res.statusCode === 200, ${JSON.stringify(`Page not found: ${urlPath} (`)} + res.statusCode + ')');
     const ct = res.headers['content-type'] || '';
-    assert(ct.includes('text/html'), ${ctLit} + ct);
-    console.log(${logPrefix} + res.statusCode + ' OK');
+    assert(ct.includes('text/html'), ${JSON.stringify(`Wrong content-type for ${urlPath}: `)} + ct);
+    console.log(${JSON.stringify(`  GET ${urlPath} -> `)} + res.statusCode + ' OK');
   });`;
   }).join('');
-  const edgeCaseTests = `
-  await runTest('Edge: 404 for unknown route', async () => {
-    const res = await httpRequest('GET', '/nonexistent_route_that_does_not_exist_abc123');
-    assert(res.statusCode === 404, \`Expected 404, got \${res.statusCode}\`);
-    console.log(\`  404 handler → \${res.statusCode} OK\`);
-  });
-
-  await runTest('Edge: XSS payload in query', async () => {
-    const res = await httpRequest('GET', '/api/search?q=alert(1)');
-    assert(res.statusCode < 500, \`Server crashed on XSS input: \${res.statusCode}\`);
-    const body = res.body || '';
-    const hasUnescaped = body.includes('alert(1)');
-    if (hasUnescaped) errors.push('WARNING: XSS payload was reflected unescaped in response');
-    console.log(\`  XSS query test → \${res.statusCode}\`);
-  });
-
-  await runTest('Edge: empty body POST', async () => {
-    const firstPost = ${JSON.stringify(apiRoutes.find((r: any) => r.method === 'POST')?.path || '/api/data')};
-    const res = await httpRequest('POST', firstPost, {});
-    assert(res.statusCode !== 500, \`Server crashed on empty POST body: \${res.statusCode}\`);
-    console.log(\`  Empty POST → \${res.statusCode}\`);
-  });
-
-  await runTest('Edge: very large payload', async () => {
-    const bigData = { data: 'x'.repeat(100000) };
-    const firstPost = ${JSON.stringify(apiRoutes.find((r: any) => r.method === 'POST')?.path || '/api/data')};
-    const res = await httpRequest('POST', firstPost, bigData);
-    assert(res.statusCode !== 500, \`Server crashed on large payload: \${res.statusCode}\`);
-    console.log(\`  Large payload POST → \${res.statusCode}\`);
-  });`;
-  const allFormSelectors: string[] = (() => {
-    const selectors: string[] = [];
-    for (const [fname, content] of Object.entries(files)) {
-      if (!fname.endsWith('.html') && !fname.endsWith('.ejs')) continue;
-      const formRe = /<form[^>]*action=["']([^"']*)["'][^>]*>/gi;
-      let m;
-      while ((m = formRe.exec(content)) !== null) selectors.push(m[1]);
-    }
-    return selectors;
-  })();
+  const formActions: string[] = [];
+  for (const [fname, content] of Object.entries(files)) {
+    if (!fname.endsWith('.html') && !fname.endsWith('.ejs')) continue;
+    const formRe = /<form[^>]*action=["']([^"']*)["'][^>]*>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = formRe.exec(content)) !== null) formActions.push(m[1]);
+  }
   return `'use strict';
-// _automation.js — comprehensive automation + UI testing script
-// Run with: node _automation.js (requires server on port ${port})
-
 ${moduleHead}
 
-const PORT = process.env.PORT || ${port};
-const BASE = \`http://localhost:\${PORT}\`;
+const PORT = Number(process.env.PORT || ${port});
 const errors = [];
-const results = { passed: 0, failed: 0, warnings: 0 };
+const results = { passed: 0, failed: 0 };
 
 function httpRequest(method, urlPath, body, extraHeaders = {}) {
   return new Promise((resolve) => {
     const bodyStr = body ? JSON.stringify(body) : '';
     const options = {
-      hostname: 'localhost',
+      hostname: '127.0.0.1',
       port: PORT,
       path: urlPath,
       method: method.toUpperCase(),
       headers: {
         'Content-Type': 'application/json',
-        'Accept': 'text/html,application/json',
+        Accept: 'text/html,application/json',
         'Content-Length': Buffer.byteLength(bodyStr),
         ...extraHeaders,
       },
@@ -345,7 +407,7 @@ function httpRequest(method, urlPath, body, extraHeaders = {}) {
     };
     const req = http.request(options, (res) => {
       let data = '';
-      res.on('data', (chunk) => { data += chunk; });
+      res.on('data', (chunk) => { if (data.length < 2_000_000) data += chunk; });
       res.on('end', () => resolve({ statusCode: res.statusCode, headers: res.headers, body: data }));
     });
     req.on('error', (e) => resolve({ statusCode: 0, headers: {}, body: '', error: e.message }));
@@ -359,22 +421,19 @@ async function runTest(name, fn) {
   try {
     await fn();
     results.passed++;
-    console.log(\`  ✓ \${name}\`);
+    console.log(\`  ok \${name}\`);
   } catch (e) {
     results.failed++;
     errors.push(\`FAIL [\${name}]: \${e.message}\`);
-    console.error(\`  ✗ \${name}: \${e.message}\`);
+    console.error(\`  x \${name}: \${e.message}\`);
   }
 }
 
 async function waitForServer(maxRetries = ${serverWaitRetries}) {
   for (let i = 0; i < maxRetries; i++) {
-    try {
-      const res = await httpRequest('GET', '/');
-      if (res.statusCode > 0 && res.statusCode !== 0) return true;
-    } catch {}
-    await new Promise(r => setTimeout(r, 1000));
-    process.stdout.write(\`  Waiting for server... \${i + 1}/\${maxRetries}\\r\`);
+    const res = await httpRequest('GET', '/');
+    if (res.statusCode > 0) return true;
+    await new Promise((r) => setTimeout(r, 1000));
   }
   return false;
 }
@@ -384,90 +443,75 @@ function checkHtmlForIssues(html, pageName) {
   const externalImgRe = /src=["']https?:\\/\\/[^"']+\\.(png|jpg|jpeg|gif|webp|ico)["']/gi;
   const base64Re = /src=["']data:image\\/(png|jpg|jpeg|gif|webp);base64,/gi;
   let m;
-  while ((m = externalImgRe.exec(html)) !== null)
-    issues.push(\`External image URL in \${pageName}: \${m[0].slice(0, 80)}\`);
-  while ((m = base64Re.exec(html)) !== null)
-    issues.push(\`Base64 image in \${pageName} (use SVG instead)\`);
-  if (!html.includes('<meta name="viewport"'))
-    issues.push(\`Missing viewport meta tag in \${pageName}\`);
+  while ((m = externalImgRe.exec(html)) !== null) issues.push(\`External image URL in \${pageName}: \${m[0].slice(0, 80)}\`);
+  while ((m = base64Re.exec(html)) !== null) issues.push(\`Base64 image in \${pageName} (use SVG instead)\`);
+  if (!html.includes('<meta name="viewport"')) issues.push(\`Missing viewport meta tag in \${pageName}\`);
   return issues;
 }
 
 async function main() {
-  console.log('\\n=== AUTOMATION TESTING SUITE ===');
-  console.log(\`Target: \${BASE}\\n\`);
-
-  console.log('Waiting for server to be ready...');
   const ready = await waitForServer();
   if (!ready) {
-    console.error('ERROR: Server did not start within ${serverWaitRetries} seconds');
+    console.error('Server did not start within ${serverWaitRetries}s');
     process.exit(1);
   }
-  console.log('Server is ready!\\n');
-
-  console.log('--- PAGE TESTS ---');
 ${pageTests}
+${routeTests}
+  await runTest('Edge: 404 for unknown route', async () => {
+    const res = await httpRequest('GET', '/nonexistent_route_that_does_not_exist_abc123');
+    assert(res.statusCode === 404, \`Expected 404, got \${res.statusCode}\`);
+  });
 
-  console.log('\\n--- API ROUTE TESTS ---');
-${routeTests || '  // No API routes detected'}
+  await runTest('Edge: XSS payload in query', async () => {
+    const res = await httpRequest('GET', '/api/search?q=<script>alert(1)</script>');
+    assert(res.statusCode < 500, \`Server crashed on XSS input: \${res.statusCode}\`);
+    if ((res.body || '').includes('<script>alert(1)</script>')) errors.push('WARNING: XSS payload reflected unescaped');
+  });
 
-  console.log('\\n--- EDGE CASE TESTS ---');
-${edgeCaseTests}
+  await runTest('Edge: empty body POST', async () => {
+    const res = await httpRequest('POST', ${JSON.stringify(firstPostPath)}, {});
+    assert(res.statusCode < 500, \`Server crashed on empty POST: \${res.statusCode}\`);
+  });
 
-  console.log('\\n--- HTML QUALITY CHECKS ---');
-  await runTest('HTML: Check all pages for asset issues', async () => {
+  await runTest('Edge: large payload', async () => {
+    const res = await httpRequest('POST', ${JSON.stringify(firstPostPath)}, { data: 'x'.repeat(100000) });
+    assert(res.statusCode < 500, \`Server crashed on large payload: \${res.statusCode}\`);
+  });
+
+  await runTest('HTML: asset check', async () => {
     const pages = ${JSON.stringify(htmlPages)};
-    const htmlIssues = [];
     for (const page of pages) {
       const urlPath = page.replace(/^public/, '').replace(/index\\.html$/, '') || '/';
       const res = await httpRequest('GET', urlPath);
       if (res.statusCode === 200 && res.body) {
-        const pageIssues = checkHtmlForIssues(res.body, page);
-        htmlIssues.push(...pageIssues);
+        for (const issue of checkHtmlForIssues(res.body, page)) errors.push('HTML ISSUE: ' + issue);
       }
-    }
-    if (htmlIssues.length > 0) {
-      htmlIssues.forEach(issue => errors.push('HTML ISSUE: ' + issue));
-      console.log('  HTML issues found: ' + htmlIssues.length);
     }
   });
 
-  await runTest('HTML: Check for broken form actions', async () => {
-    const formActions = ${JSON.stringify(allFormSelectors)};
-    for (const action of formActions) {
+  await runTest('HTML: form actions', async () => {
+    const actions = ${JSON.stringify(formActions)};
+    for (const action of actions) {
       if (!action || action.startsWith('#') || action.startsWith('http')) continue;
       const res = await httpRequest('POST', action, { test: 'automation' });
       assert(res.statusCode !== 404, \`Form action \${action} returns 404\`);
     }
   });
 
-  await runTest('Concurrency: 10 simultaneous requests', async () => {
-    const promises = Array.from({ length: 10 }, () => httpRequest('GET', '/'));
-    const responses = await Promise.all(promises);
-    const failed = responses.filter(r => r.statusCode === 0 || r.statusCode >= 500);
-    assert(failed.length === 0, \`\${failed.length}/10 concurrent requests failed\`);
+  await runTest('Concurrency: 10 requests', async () => {
+    const responses = await Promise.all(Array.from({ length: 10 }, () => httpRequest('GET', '/')));
+    const bad = responses.filter((r) => r.statusCode === 0 || r.statusCode >= 500);
+    assert(bad.length === 0, \`\${bad.length}/10 concurrent requests failed\`);
   });
 
-  console.log('\\n=== RESULTS ===');
   console.log(\`Passed: \${results.passed}\`);
   console.log(\`Failed: \${results.failed}\`);
-  console.log(\`Warnings: \${errors.filter(e => e.startsWith('WARNING')).length}\`);
-
-  if (errors.length > 0) {
-    console.log('\\n--- ERRORS & WARNINGS ---');
-    errors.forEach(e => console.log('  ' + e));
-  }
-
-  if (results.failed === 0) {
-    console.log('\\nALL TESTS PASSED');
-    process.exit(0);
-  } else {
-    console.log(\`\\n\${results.failed} TESTS FAILED\`);
-    process.exit(1);
-  }
+  console.log(\`Warnings: \${errors.filter((e) => e.startsWith('WARNING')).length}\`);
+  for (const e of errors) console.log('  ' + e);
+  process.exit(results.failed === 0 ? 0 : 1);
 }
 
-main().catch(e => {
+main().catch((e) => {
   console.error('Fatal error:', e);
   process.exit(1);
 });

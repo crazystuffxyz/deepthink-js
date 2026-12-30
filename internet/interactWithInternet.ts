@@ -11,7 +11,9 @@ const log = (m: string) => { if (process.stderr?.write) process.stderr.write(m);
 // per-query result cache — research pipelines re-run the same queries a lot
 const CACHE_TTL = 600_000;
 const CACHE_MAX = 256;
+const PAGE_CACHE_MAX = 128;
 const _searchCache = new Map<string, { t: number; results: SearchResult[] }>();
+const _inFlightSearch = new Map<string, Promise<SearchResult[]>>();
 
 const turndownService = new TurndownService({
   headingStyle: 'atx', hr: '---', bulletListMarker: '*', codeBlockStyle: 'fenced',
@@ -38,6 +40,29 @@ type SearchResult = { link: string; title?: string; snippet?: string; cite?: str
 // extracted page cache — extraction AND citation-fetch pull the same URL
 // every run; the second read must be a memory hit, not a refetch
 const _pageCache = new Map<string, { t: number; html: string }>();
+const _inFlightPage = new Map<string, Promise<string>>();
+
+function lruGet<T extends { t: number }>(map: Map<string, T>, key: string, ttl: number): T | null {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.t >= ttl) {
+    map.delete(key);
+    return null;
+  }
+  map.delete(key);
+  map.set(key, hit);
+  return hit;
+}
+
+function lruSet<T>(map: Map<string, T>, key: string, val: T, max: number): void {
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > max) {
+    const first = map.keys().next();
+    if (first.done) break;
+    map.delete(first.value);
+  }
+}
 
 // extractArticleText signals failures with "Error:" or "<p>Error:" — never content
 function isErrorText(text: unknown): boolean {
@@ -49,19 +74,23 @@ function isErrorText(text: unknown): boolean {
 export async function getFetchResults(url: string): Promise<string> {
   try {
     let articleHtmlOrError: string | undefined;
-    const cached = _pageCache.get(url);
+    const cached = lruGet(_pageCache, url, CACHE_TTL);
     // 10-min freshness on top of the size cap, else a long-lived MCP server
     // serves stale page-extractions forever
-    if (cached && Date.now() - cached.t < 600_000) articleHtmlOrError = cached.html!;
-    if (!articleHtmlOrError) {
-      articleHtmlOrError = await extractArticleText(url);
-      if (!isErrorText(articleHtmlOrError)) {
-        _pageCache.set(url, { t: Date.now(), html: articleHtmlOrError });
-        if (_pageCache.size > 128) {
-          const first = _pageCache.keys().next();
-          if (!first.done) _pageCache.delete(first.value);
-        }
+    if (cached) {
+      articleHtmlOrError = cached.html;
+    } else {
+      let pending = _inFlightPage.get(url);
+      if (!pending) {
+        pending = extractArticleText(url).then((html) => {
+          if (!isErrorText(html)) lruSet(_pageCache, url, { t: Date.now(), html }, PAGE_CACHE_MAX);
+          return html;
+        }).finally(() => {
+          _inFlightPage.delete(url);
+        });
+        _inFlightPage.set(url, pending);
       }
+      articleHtmlOrError = await pending;
     }
     if (isErrorText(articleHtmlOrError)) {
       if (typeof articleHtmlOrError === 'string' && articleHtmlOrError.trim()) return articleHtmlOrError;
@@ -85,30 +114,35 @@ export async function getSearchResults(query: string, opts: { useOllamaSearch?: 
   // short-lived per-query cache — research pipelines repeat queries a lot;
   // tier order and the retry pass depend on these flags so they key the entry
   const ck = `${q.toLowerCase()}\u0000${max}\u0000${ollamaFirst ? 'o' : 's'}\u0000${reformulate ? 'r' : 'n'}`;
-  const hit = _searchCache.get(ck);
-  if (hit && Date.now() - hit.t < CACHE_TTL) return hit.results;
+  const hit = lruGet(_searchCache, ck, CACHE_TTL);
+  if (hit) return hit.results;
 
-  let results = await runSearchTiers(q, max, ollamaFirst);
+  let pending = _inFlightSearch.get(ck);
+  if (!pending) {
+    pending = (async () => {
+      let results = await runSearchTiers(q, max, ollamaFirst);
 
-  // everything empty → one degraded retry with a keyword-normalised query
-  if (results.length === 0 && reformulate) {
-    const rf = reformulateQuery(q);
-    if (rf) {
-      log(`[getSearchResults] 0 results everywhere — retrying "${rf.slice(0, 60)}"\n`);
-      results = await runSearchTiers(rf, max, ollamaFirst);
-    }
+      // everything empty → one degraded retry with a keyword-normalised query
+      if (results.length === 0 && reformulate) {
+        const rf = reformulateQuery(q);
+        if (rf) {
+          log(`[getSearchResults] 0 results everywhere — retrying "${rf.slice(0, 60)}"\n`);
+          results = await runSearchTiers(rf, max, ollamaFirst);
+        }
+      }
+
+      // empty results are NOT cached — a transient outage (searx.space blip,
+      // daemon restart) must not poison every lookup for the next 10 minutes
+      if (results.length > 0) {
+        lruSet(_searchCache, ck, { t: Date.now(), results }, CACHE_MAX);
+      }
+      return results;
+    })().finally(() => {
+      _inFlightSearch.delete(ck);
+    });
+    _inFlightSearch.set(ck, pending);
   }
-
-  // empty results are NOT cached — a transient outage (searx.space blip,
-  // daemon restart) must not poison every lookup for the next 10 minutes
-  if (results.length > 0) {
-    _searchCache.set(ck, { t: Date.now(), results });
-    if (_searchCache.size > CACHE_MAX) {
-      const first = _searchCache.keys().next();
-      if (!first.done) _searchCache.delete(first.value);
-    }
-  }
-  return results;
+  return pending;
 }
 
 // tier order matters: useOllamaSearch puts ollama-native first (signed-in

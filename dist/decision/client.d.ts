@@ -14,6 +14,7 @@ export interface DecideOptions {
     maxRetries?: number;
     bypassCache?: boolean;
     maxPayloadBytes?: number;
+    blockPrivateIps?: boolean;
     trace?: TraceStore;
     heuristic?: (state: any, questions: Record<string, DecisionQuestion>) => Record<string, DecisionAnswer> | null;
     calibrationPath?: string;
@@ -36,8 +37,8 @@ export interface CalibrationSummary {
     meanConfidence: number | null;
     outcomesFilled: number;
 }
-export declare function appendCalibration(path: string, rec: CalibrationRecord): void;
-export declare function readCalibration(path: string): CalibrationRecord[];
+export declare function appendCalibration(filePath: string, rec: CalibrationRecord): void;
+export declare function readCalibration(filePath: string): CalibrationRecord[];
 export declare function brierScore(preds: Array<{
     p: number;
     y: number;
@@ -67,7 +68,8 @@ export declare class DecisionCache {
 }
 export declare const decisionCache: DecisionCache;
 export declare function resetDecisionCache(): void;
+export declare function setDecisionDiscoveryFailTtlMs(ms: number | null): void;
 export declare function resetDecisionDiscoveryCache(): void;
-export declare function heuristicAnswers(state: any, questions: DecisionQuestion[] | Record<string, DecisionQuestion>): Record<string, DecisionAnswer> | null;
+export declare function heuristicAnswers(_state: any, questions: DecisionQuestion[] | Record<string, DecisionQuestion>): Record<string, DecisionAnswer> | null;
 export declare function decide(opts: DecideOptions): Promise<DecisionResult>;
 //# sourceMappingURL=client.d.ts.map

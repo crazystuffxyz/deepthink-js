@@ -1,11 +1,3 @@
-// scripts/testMultimodal.js
-// live multimodal test: text-only model (gemma4:31b-cloud) + vision model
-// fallback. the image is an SVG with a math question; the vision model must
-// transcribe it, then the main model must answer 42.
-//
-// usage:
-//   node scripts/testMultimodal.js [--image path] [--model X] [--vision Y]
-
 import path from 'path';
 import { fileURLToPath } from 'url';
 import Deepthink from '../dist/thinking/deepthink.js';
@@ -15,12 +7,12 @@ const ROOT = path.resolve(__dirname, '..');
 
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
-  if (i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) return process.argv[i + 1];
-  return def;
+  return i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : def;
 }
+
 const IMG = arg('image', path.join(ROOT, 'examples', 'test-image.svg'));
-const MODEL = arg('model', 'gemma4:31b-cloud');
-const VISION = arg('vision', process.env.DEEPTHINK_VISION_MODEL || 'qwen3-vl:235b-instruct-cloud');
+const MODEL = arg('model', process.env.DEEPTHINK_MODEL || 'deepseek-v4.1-flash:1214-cloud');
+const VISION = arg('vision', process.env.DEEPTHINK_VISION_MODEL || 'qwen3.8:27b');
 
 const dt = new Deepthink(MODEL, [], { provider: 'ollama' });
 
@@ -38,8 +30,13 @@ async function main() {
   console.log(`[mm] answer: ${text.slice(0, 300)}`);
   console.log(`[mm] ${(ms / 1000).toFixed(1)}s`);
   const ok = /42/.test(text);
-  console.log(`[mm] ${ok ? 'PASS — got 42' : 'FAIL — expected 42'}`);
+  console.log(`[mm] ${ok ? 'PASS (got 42)' : 'FAIL (expected 42)'}`);
+  dt.destroy();
   process.exit(ok ? 0 : 1);
 }
 
-main().catch((e) => { console.error('[mm] fatal:', e); process.exit(1); });
+main().catch((e) => {
+  console.error('[mm] fatal:', e);
+  dt.destroy();
+  process.exit(1);
+});

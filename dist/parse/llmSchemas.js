@@ -11,16 +11,20 @@ function normEnum(vals) {
 }
 // LLMs also emit numbers as strings ("73.3") — run 17: three of five
 // critics failed to parse because a quoted score killed the Zod check.
-// coerce strings to numbers and fall back instead of failing the document.
+// extract the first numeric token, clamp to [min, max], and fall back if absent.
 function num(min, max, fallback = min) {
     return z.preprocess((v) => {
+        let n = NaN;
         if (typeof v === 'number')
-            return Number.isFinite(v) ? v : undefined;
-        if (typeof v === 'string') {
-            const n = parseFloat(v.replace(/[^0-9.\-]/g, ''));
-            return isNaN(n) ? undefined : n;
+            n = v;
+        else if (typeof v === 'string') {
+            const m = v.replace(/,/g, '').match(/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/);
+            if (m)
+                n = parseFloat(m[0]);
         }
-        return undefined;
+        if (!Number.isFinite(n))
+            return undefined;
+        return Math.min(max, Math.max(min, n));
     }, z.number().min(min).max(max).catch(fallback));
 }
 function parseLooseBool(v) {

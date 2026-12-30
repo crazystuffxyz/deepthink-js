@@ -1,6 +1,4 @@
-// internet/extractFromUrl.ts
-// fetch a URL, dispatch on MIME, return HTML article.
-// @ts-nocheck — large pre-existing surface, runtime-tested, full type coverage deferred.
+// @ts-nocheck — mammoth, pdf-parse and rtf-to-html lack bundled types in package.json
 import axios from './axios.js';
 import { JSDOM } from 'jsdom';
 import { Readability } from '@mozilla/readability';
@@ -8,26 +6,194 @@ import * as cheerio from 'cheerio';
 import { marked } from 'marked';
 import mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import rtfToHtml from '@iarna/rtf-to-html';
 import Papa from 'papaparse';
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { assertPublicUrl } from './netGuard.js';
 
-// stdout is the MCP stdio JSON-RPC channel — library diagnostics go to stderr
 const log = (m: string) => { if (process.stderr?.write) process.stderr.write(m); };
 
+const MAX_FETCH_BYTES = 25 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 200;
+const MAX_ZIP_TEXT_BYTES = 25 * 1024 * 1024;
+const MAX_SPREADSHEET_BYTES = 15 * 1024 * 1024;
+const MAX_SHEET_ROWS = 5000;
+const MAX_SHEET_COLS = 200;
+const MAX_XML_NODES = 50_000;
+const MAX_XML_DEPTH = 64;
+
+const ALLOWED_TAGS = new Set([
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 'u', 's',
+  'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot',
+  'tr', 'th', 'td', 'caption', 'a', 'span', 'div', 'section', 'article', 'figure',
+  'figcaption', 'small', 'sub', 'sup', 'mark', 'dl', 'dt', 'dd',
+]);
+const DROP_SUBTREE_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'noscript', 'template', 'svg', 'math',
+  'form', 'textarea', 'select', 'title', 'xmp', 'plaintext', 'option', 'button', 'link', 'meta', 'base',
+]);
+const VOID_TAGS = new Set(['br', 'hr', 'img', 'embed', 'link', 'meta', 'base', 'input', 'area', 'col', 'param', 'source', 'track', 'wbr']);
+const ALLOWED_ATTRS: Record<string, Set<string>> = {
+  a: new Set(['href', 'title']),
+  th: new Set(['colspan', 'rowspan', 'scope']),
+  td: new Set(['colspan', 'rowspan']),
+  ol: new Set(['start']),
+};
+const SAFE_RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif']);
+
 function escapeHtml(str: string): string {
-  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function escapeText(str: string): string {
+  return String(str).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function decodeEntities(s: string): string {
+  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);?/gi, (m, body) => {
+    const b = body.toLowerCase();
+    if (b.startsWith('#x')) {
+      const n = parseInt(b.slice(2), 16);
+      return Number.isNaN(n) ? m : String.fromCodePoint(Math.min(0x10ffff, n));
+    }
+    if (b.startsWith('#')) {
+      const n = parseInt(b.slice(1), 10);
+      return Number.isNaN(n) ? m : String.fromCodePoint(Math.min(0x10ffff, n));
+    }
+    const named: Record<string, string> = {
+      amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", colon: ':', tab: '\t',
+      newline: '\n', sol: '/', bsol: '\\', lpar: '(', rpar: ')', num: '#', semi: ';', nbsp: ' ',
+    };
+    return Object.hasOwn(named, b) ? named[b] : m;
+  });
+}
+
+function decodeXmlBasic(s: string): string {
+  return s.replace(/&(lt|gt|quot|apos|amp);/g, (_m, k) => {
+    if (k === 'lt') return '<';
+    if (k === 'gt') return '>';
+    if (k === 'quot') return '"';
+    if (k === 'apos') return "'";
+    return '&';
+  });
+}
+
+function safeHref(raw: string): string | null {
+  const decoded = decodeEntities(raw);
+  const compact = decoded.replace(/[\u0000-\u0020\u007f]/g, '');
+  if (/^(https?:|mailto:)/i.test(compact) || compact.startsWith('#')) return escapeHtml(decoded.trim());
+  if (compact.startsWith('/') && !compact.startsWith('//')) return escapeHtml(decoded.trim());
+  return null;
+}
+
+// quote-aware tag boundary scan so '>' inside attributes cannot split a tag
+function findTagEnd(src: string, start: number): number {
+  let quote = '';
+  for (let i = start + 1; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '>') return i;
+  }
+  return -1;
+}
+
+export function sanitizeHtml(html: string): string {
+  const src = String(html || '');
+  const parts: string[] = [];
+  let i = 0;
+  let dropTag = '';
+  let dropDepth = 0;
+  while (i < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt === -1) {
+      if (!dropTag) parts.push(escapeText(src.slice(i)));
+      break;
+    }
+    if (!dropTag && lt > i) parts.push(escapeText(src.slice(i, lt)));
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, lt);
+    if (gt === -1) {
+      if (!dropTag) parts.push(escapeText(src.slice(lt)));
+      break;
+    }
+    const tok = src.slice(lt, gt + 1);
+    i = gt + 1;
+    if (tok.startsWith('<!')) continue;
+    const nm = /^<\/?\s*([a-zA-Z][a-zA-Z0-9-]*)/.exec(tok);
+    if (!nm) {
+      if (!dropTag) parts.push(escapeText(tok));
+      continue;
+    }
+    const close = tok[1] === '/';
+    const tag = nm[1].toLowerCase();
+    const selfClose = /\/>\s*$/.test(tok) || VOID_TAGS.has(tag);
+    if (dropTag) {
+      if (tag === dropTag) {
+        if (close) { if (--dropDepth <= 0) dropTag = ''; }
+        else if (!selfClose) dropDepth++;
+      }
+      continue;
+    }
+    if (DROP_SUBTREE_TAGS.has(tag)) {
+      if (!close && !selfClose) { dropTag = tag; dropDepth = 1; }
+      continue;
+    }
+    if (!ALLOWED_TAGS.has(tag)) continue;
+    if (close) { parts.push(`</${tag}>`); continue; }
+    if (tag === 'br' || tag === 'hr') { parts.push(`<${tag}>`); continue; }
+    let attrs = '';
+    const allowed = Object.hasOwn(ALLOWED_ATTRS, tag) ? ALLOWED_ATTRS[tag] : undefined;
+    if (allowed) {
+      const tail = tok.slice(nm[0].length, tok.length - 1).replace(/\/$/, '');
+      const rx = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let m: RegExpExecArray | null;
+      while ((m = rx.exec(tail)) !== null) {
+        const key = m[1].toLowerCase();
+        if (!allowed.has(key)) continue;
+        const val = m[2] ?? m[3] ?? m[4] ?? '';
+        if (key === 'href') {
+          const href = safeHref(val);
+          if (href !== null) attrs += ` href="${href}"`;
+          continue;
+        }
+        if ((key === 'colspan' || key === 'rowspan' || key === 'start') && !/^\d{1,4}$/.test(val.trim())) continue;
+        attrs += ` ${key}="${escapeHtml(val)}"`;
+      }
+    }
+    parts.push(`<${tag}${attrs}>`);
+  }
+  return parts.join('');
 }
 
 function wrapPre(text: string): string {
   return `<pre style="white-space:pre-wrap;word-break:break-word;">${escapeHtml(text)}</pre>`;
 }
 
-function mimeFromExtension(url: string): string | null {
-  const ext = path.extname(new URL(url).pathname).toLowerCase();
+function mimeFromExtension(urlOrPath: string): string | null {
+  let pathname = urlOrPath;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(urlOrPath)) {
+    try { pathname = new URL(urlOrPath).pathname; } catch { pathname = urlOrPath; }
+  }
+  const ext = path.extname(pathname).toLowerCase();
   const map: Record<string, string> = {
     '.pdf': 'application/pdf', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     '.doc': 'application/msword', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -38,143 +204,243 @@ function mimeFromExtension(url: string): string | null {
     '.ods': 'application/vnd.oasis.opendocument.spreadsheet', '.epub': 'application/epub+zip',
     '.zip': 'application/zip', '.gz': 'application/gzip', '.tar': 'application/x-tar',
     '.mp3': 'audio/mpeg', '.mp4': 'video/mp4', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-    '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml'
+    '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml',
   };
-  return map[ext] || null;
+  return Object.hasOwn(map, ext) ? map[ext] : null;
 }
 
 function normaliseMime(contentType = ''): string {
   return contentType.split(';')[0].trim().toLowerCase();
 }
 
-async function extractPdf(buffer: Buffer, url: string): Promise<string> {
-  // pdf-parse v2: class-based API — new PDFParse({data}) → load() → getText()
+function safeZipJoin(dir: string, href: string): string | null {
+  const raw = String(href || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!raw || raw.includes('\0')) return null;
+  const norm = path.posix.normalize(dir + raw);
+  if (!norm || norm.startsWith('..') || norm.includes('/../') || norm.startsWith('/')) return null;
+  return norm;
+}
+
+function assertZipEntryCount(zip: JSZip): string[] {
+  const names = Object.keys(zip.files);
+  if (names.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`Archive has too many entries (${names.length} > ${MAX_ZIP_ENTRIES})`);
+  }
+  return names;
+}
+
+async function readZipEntryBounded(entry: any, budget: { left: number }): Promise<string> {
+  if (!entry || budget.left <= 0) return '';
+  const declared = Number(entry._data?.uncompressedSize);
+  if (Number.isFinite(declared) && declared > budget.left) {
+    throw new Error(`Archive exceeds maximum decompressed text budget (${MAX_ZIP_TEXT_BYTES} bytes)`);
+  }
+  if (typeof entry.nodeStream === 'function') {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let used = 0;
+      const stream = entry.nodeStream('nodebuffer');
+      stream.on('data', (c: Buffer) => {
+        used += c.length;
+        if (used > budget.left) {
+          stream.destroy();
+          reject(new Error(`Archive exceeds maximum decompressed text budget (${MAX_ZIP_TEXT_BYTES} bytes)`));
+          return;
+        }
+        chunks.push(c);
+      });
+      stream.on('error', reject);
+      stream.on('end', () => {
+        budget.left -= used;
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+    });
+  }
+  const data = await entry.async('uint8array');
+  if (data.byteLength > budget.left) {
+    throw new Error(`Archive exceeds maximum decompressed text budget (${MAX_ZIP_TEXT_BYTES} bytes)`);
+  }
+  budget.left -= data.byteLength;
+  return Buffer.from(data).toString('utf8');
+}
+
+function parseSafeXml(xml: string): unknown {
+  if (/<!DOCTYPE\b|<!ENTITY\b/i.test(xml)) throw new Error('XML DOCTYPE/ENTITY declarations rejected');
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', processEntities: false });
+  return parser.parse(xml);
+}
+
+function collectXmlStrings(root: unknown, onlyKey?: string): string[] {
+  const texts: string[] = [];
+  const stack: Array<{ val: unknown; depth: number; inTarget: boolean }> = [{ val: root, depth: 0, inTarget: !onlyKey }];
+  let n = 0;
+  while (stack.length && n < MAX_XML_NODES) {
+    const { val, depth, inTarget } = stack.pop()!;
+    n++;
+    if (depth > MAX_XML_DEPTH || val === null || val === undefined) continue;
+    if (typeof val === 'string') {
+      if (inTarget && val) texts.push(decodeXmlBasic(val));
+      continue;
+    }
+    if (Array.isArray(val)) {
+      for (let i = val.length - 1; i >= 0; i--) stack.push({ val: val[i], depth: depth + 1, inTarget });
+      continue;
+    }
+    if (typeof val === 'object') {
+      const entries = Object.entries(val as Record<string, unknown>);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [k, v] = entries[i];
+        stack.push({ val: v, depth: depth + 1, inTarget: onlyKey ? k === onlyKey : true });
+      }
+    }
+  }
+  return texts;
+}
+
+async function extractPdf(buffer: Buffer): Promise<string> {
   const parser = new PDFParse({ data: buffer });
-  await parser.load();
-  const data = await parser.getText() as { text: string; pages: Array<{ text: string; num: number }>; total: number };
-  let info: any = {};
-  try { info = await parser.getInfo(); } catch { /* info is optional */ }
-  parser.destroy();
-  const title = info?.info?.Title || info?.Title || '';
-  const escaped = escapeHtml(data.text);
-  const pages = escaped.split(/\f/).map((page, i) => `<section><h2>Page ${i + 1}</h2><p>${page.replace(/\n{2,}/g, '</p><p>').replace(/\n/g, '<br>')}</p></section>`).join('\n');
-  return `<article>\n        <h1>PDF Document${title ? ': ' + escapeHtml(title) : ''}</h1>\n        <p><em>${data.total} page(s) · ${data.text.length} chars extracted</em></p>\n        ${pages}\n    </article>`;
+  try {
+    if (typeof parser.load === 'function') await parser.load();
+    const data = await parser.getText();
+    let info: any = {};
+    try { info = await parser.getInfo(); } catch {}
+    const title = info?.info?.Title || info?.Title || '';
+    const pages = escapeHtml(data.text)
+      .split(/\f/)
+      .map((page, i) => `<section><h2>Page ${i + 1}</h2><p>${page.replace(/\n{2,}/g, '</p><p>').replace(/\n/g, '<br>')}</p></section>`)
+      .join('\n');
+    return `<article><h1>PDF Document${title ? ': ' + escapeHtml(title) : ''}</h1><p><em>${data.total} page(s) · ${data.text.length} chars extracted</em></p>${pages}</article>`;
+  } finally {
+    await parser.destroy?.().catch(() => {});
+  }
 }
 
 async function extractDocx(buffer: Buffer): Promise<string> {
   const result = await mammoth.convertToHtml({ buffer });
-  if (result.messages.length) {
-    log(`[extractDocx] Mammoth warnings: ${JSON.stringify(result.messages)}\n`);
-  }
-  return `<article>${result.value}</article>`;
+  if (result.messages.length) log(`[extractDocx] warnings: ${JSON.stringify(result.messages)}\n`);
+  return `<article>${sanitizeHtml(result.value)}</article>`;
 }
 
-function extractSpreadsheet(buffer: Buffer): string {
-  const workbook = XLSX.read(buffer, { type: 'buffer' });
-  const parts = workbook.SheetNames.map(name => {
-    const sheet = workbook.Sheets[name];
-    const html = XLSX.utils.sheet_to_html(sheet, { id: `sheet-${name}`, editable: false });
-    return `<section><h2>Sheet: ${escapeHtml(name)}</h2>${html}</section>`;
+function cellText(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    if ('result' in o && o.result !== undefined) return String(o.result);
+    if (Array.isArray(o.richText)) return o.richText.map((r: any) => String(r?.text ?? '')).join('');
+    if ('text' in o && o.text !== undefined) return String(o.text);
+  }
+  return String(v);
+}
+
+async function extractXlsx(buffer: Buffer): Promise<string> {
+  if (buffer.byteLength > MAX_SPREADSHEET_BYTES) throw new Error(`Spreadsheet exceeds size limit (${MAX_SPREADSHEET_BYTES} bytes)`);
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(buffer);
+  const parts: string[] = [];
+  wb.eachSheet((ws) => {
+    const rows: string[] = [];
+    ws.eachRow({ includeEmpty: false }, (row, rowNo) => {
+      if (rowNo > MAX_SHEET_ROWS) return;
+      const cells: string[] = [];
+      const count = Math.min(row.cellCount, MAX_SHEET_COLS);
+      for (let i = 1; i <= count; i++) cells.push(`<td>${escapeHtml(cellText(row.getCell(i).value))}</td>`);
+      rows.push(`<tr>${cells.join('')}</tr>`);
+    });
+    parts.push(`<section><h2>Sheet: ${escapeHtml(ws.name)}</h2><table border="1" cellpadding="4" cellspacing="0"><tbody>${rows.join('\n')}</tbody></table></section>`);
   });
   return `<article>${parts.join('\n')}</article>`;
 }
 
+function extractLegacySpreadsheet(): string {
+  return '<article><p>Legacy .xls and .ods parsing is disabled because xlsx@0.18.5 was removed for unpatched npm advisories. Convert to .xlsx or .csv and retry.</p></article>';
+}
+
 function extractCsv(text: string, delimiter = ','): string {
-  const result = Papa.parse(text.trim(), { header: true, delimiter, skipEmptyLines: true }) as { data: Array<Record<string, string>>; meta: { fields?: string[] } };
-  if (!result.data.length) return `<p>No data found in CSV.</p>`;
+  const result = Papa.parse(text.trim(), { header: true, delimiter, skipEmptyLines: true });
+  if (!result.data.length) return '<p>No data found in CSV.</p>';
   const headers = result.meta.fields || Object.keys(result.data[0]);
-  const headerRow = headers.map(h => `<th>${escapeHtml(h)}</th>`).join('');
-  const bodyRows = result.data.map(row => `<tr>${headers.map(h => `<td>${escapeHtml(row[h] ?? '')}</td>`).join('')}</tr>`).join('\n');
-  return `<article>\n        <table border="1" cellpadding="4" cellspacing="0">\n            <thead><tr>${headerRow}</tr></thead>\n            <tbody>${bodyRows}</tbody>\n        </table>\n    </article>`;
+  const head = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
+  const body = result.data.slice(0, MAX_SHEET_ROWS).map((row) => `<tr>${headers.map((h) => `<td>${escapeHtml(row[h] ?? '')}</td>`).join('')}</tr>`).join('\n');
+  return `<article><table border="1" cellpadding="4" cellspacing="0"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></article>`;
 }
 
 async function extractPptx(buffer: Buffer): Promise<string> {
   const zip = await JSZip.loadAsync(buffer);
-  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
-  const slideFiles = Object.keys(zip.files).filter(f => /^ppt\/slides\/slide\d+\.xml$/.test(f)).sort((a, b) => {
-    const num = (s: string) => parseInt(s.match(/(\d+)\.xml$/)?.[1] || '0', 10);
-    return num(a) - num(b);
-  });
-  const slides = await Promise.all(slideFiles.map(async (slideFile, i) => {
-    const xml = await zip.files[slideFile].async('string');
-    const parsed = parser.parse(xml);
-    const texts: string[] = [];
-    function collectText(obj: unknown): void {
-      if (typeof obj === 'string') { texts.push(obj); return; }
-      if (typeof obj !== 'object' || obj === null) return;
-      for (const [key, val] of Object.entries(obj)) {
-        if (key === 'a:t') {
-          if (typeof val === 'string') texts.push(val);
-          else if (Array.isArray(val)) (val as unknown[]).forEach(v => typeof v === 'string' && texts.push(v));
-        } else collectText(val);
-      }
-    }
-    collectText(parsed);
-    const content = texts.filter(Boolean).join(' ');
-    return `<section><h2>Slide ${i + 1}</h2><p>${escapeHtml(content)}</p></section>`;
-  }));
+  const names = assertZipEntryCount(zip);
+  const budget = { left: MAX_ZIP_TEXT_BYTES };
+  const slideFiles = names
+    .filter((f) => /^ppt\/slides\/slide\d+\.xml$/.test(f))
+    .sort((a, b) => parseInt(a.match(/(\d+)\.xml$/)?.[1] || '0', 10) - parseInt(b.match(/(\d+)\.xml$/)?.[1] || '0', 10));
+  const slides: string[] = [];
+  for (let i = 0; i < slideFiles.length; i++) {
+    const xml = await readZipEntryBounded(zip.files[slideFiles[i]], budget);
+    const parsed = parseSafeXml(xml);
+    const content = collectXmlStrings(parsed, 'a:t').filter(Boolean).join(' ');
+    slides.push(`<section><h2>Slide ${i + 1}</h2><p>${escapeHtml(content)}</p></section>`);
+  }
   return `<article>${slides.join('\n')}</article>`;
 }
 
 async function extractOdt(buffer: Buffer): Promise<string> {
   const zip = await JSZip.loadAsync(buffer);
+  assertZipEntryCount(zip);
   const contentFile = zip.files['content.xml'];
   if (!contentFile) return '<p>No content.xml found in ODT file.</p>';
-  const xml = await contentFile.async('string');
-  const parser = new XMLParser({ ignoreAttributes: false });
-  const parsed = parser.parse(xml);
-  const texts: string[] = [];
-  function collect(obj: unknown): void {
-    if (typeof obj === 'string') { texts.push(obj); return; }
-    if (typeof obj !== 'object' || obj === null) return;
-    for (const val of Object.values(obj)) collect(val);
-  }
-  collect(parsed);
-  const paragraphs = texts.filter(Boolean).map(t => `<p>${escapeHtml(t)}</p>`).join('\n');
+  const xml = await readZipEntryBounded(contentFile, { left: MAX_ZIP_TEXT_BYTES });
+  const parsed = parseSafeXml(xml);
+  const paragraphs = collectXmlStrings(parsed).filter(Boolean).map((t) => `<p>${escapeHtml(t)}</p>`).join('\n');
   return `<article>${paragraphs}</article>`;
 }
 
 async function extractEpub(buffer: Buffer): Promise<string> {
   const zip = await JSZip.loadAsync(buffer);
-  const containerXml = await zip.files['META-INF/container.xml']?.async('string');
-  if (!containerXml) return '<p>Invalid EPUB: missing META-INF/container.xml.</p>';
-  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
-  const container = parser.parse(containerXml);
-  const opfPath = container?.container?.rootfiles?.rootfile?.['@_full-path'];
-  if (!opfPath) return '<p>Could not locate OPF manifest in EPUB.</p>';
-  const opfDir = opfPath.includes('/') ? opfPath.substring(0, opfPath.lastIndexOf('/') + 1) : '';
-  const opfXml = await zip.files[opfPath]?.async('string');
-  if (!opfXml) return '<p>OPF manifest file not found.</p>';
-  const opf = parser.parse(opfXml);
+  assertZipEntryCount(zip);
+  const budget = { left: MAX_ZIP_TEXT_BYTES };
+  const containerEntry = zip.files['META-INF/container.xml'];
+  if (!containerEntry) return '<p>Invalid EPUB: missing META-INF/container.xml.</p>';
+  const container = parseSafeXml(await readZipEntryBounded(containerEntry, budget));
+  const rootfiles = container?.container?.rootfiles?.rootfile;
+  const firstRoot = Array.isArray(rootfiles) ? rootfiles[0] : rootfiles;
+  const opfPath = firstRoot?.['@_full-path'];
+  if (typeof opfPath !== 'string' || !opfPath) return '<p>Could not locate OPF manifest in EPUB.</p>';
+  const safeOpf = safeZipJoin('', opfPath);
+  if (!safeOpf || !zip.files[safeOpf]) return '<p>OPF manifest file not found.</p>';
+  const opfDir = safeOpf.includes('/') ? safeOpf.slice(0, safeOpf.lastIndexOf('/') + 1) : '';
+  const opf = parseSafeXml(await readZipEntryBounded(zip.files[safeOpf], budget));
   const manifest = opf?.package?.manifest?.item || [];
   const items = Array.isArray(manifest) ? manifest : [manifest];
   const spine = opf?.package?.spine?.itemref || [];
   const spineRefs = Array.isArray(spine) ? spine : [spine];
-  const idToHref = Object.fromEntries(items.map((i: { '@_id': string; '@_href': string }) => [i['@_id'], i['@_href']]));
-  const chapters = await Promise.all(spineRefs.map(async (ref: { '@_idref': string }) => {
-    const href = idToHref[ref['@_idref']];
-    if (!href) return '';
-    const fullPath = opfDir + href;
-    const html = (await zip.files[fullPath]?.async('string')) || '';
-    const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-    return bodyMatch ? bodyMatch[1] : html;
-  }));
+  const idToHref = new Map<string, string>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item && typeof item['@_id'] === 'string' && typeof item['@_href'] === 'string') idToHref.set(item['@_id'], item['@_href']);
+  }
+  const chapters: string[] = [];
+  for (let i = 0; i < spineRefs.length; i++) {
+    const href = idToHref.get(spineRefs[i]?.['@_idref']);
+    if (!href) continue;
+    const fullPath = safeZipJoin(opfDir, href);
+    if (!fullPath || !zip.files[fullPath]) continue;
+    const html = await readZipEntryBounded(zip.files[fullPath], budget);
+    const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+    chapters.push(sanitizeHtml(bodyMatch ? bodyMatch[1] : html));
+  }
   return `<article>${chapters.join('\n<hr>\n')}</article>`;
 }
 
 async function extractRtf(buffer: Buffer): Promise<string> {
   return new Promise((resolve, reject) => {
-    rtfToHtml.fromString(buffer.toString('utf8'), (err: Error | null, html: string) => {
+    rtfToHtml.fromString(buffer.toString('utf8'), (err, html) => {
       if (err) reject(err);
-      else resolve(html);
+      else resolve(`<article>${sanitizeHtml(html)}</article>`);
     });
   });
 }
 
 function extractJson(text: string): string {
   try {
-    const parsed = JSON.parse(text);
-    return `<article><pre style="white-space:pre-wrap;">${escapeHtml(JSON.stringify(parsed, null, 2))}</pre></article>`;
+    return `<article><pre style="white-space:pre-wrap;">${escapeHtml(JSON.stringify(JSON.parse(text), null, 2))}</pre></article>`;
   } catch {
     return `<article>${wrapPre(text)}</article>`;
   }
@@ -185,58 +451,57 @@ function extractXml(text: string): string {
 }
 
 function extractMarkdown(text: string): string {
-  return `<article>${marked.parse(text)}</article>`;
+  return `<article>${sanitizeHtml(marked.parse(text) as string)}</article>`;
 }
 
 function extractPlainText(text: string): string {
-  const paragraphs = text.split(/\n{2,}/).map(block => `<p>${escapeHtml(block).replace(/\n/g, '<br>')}</p>`).join('\n');
+  const paragraphs = text.split(/\n{2,}/).map((block) => `<p>${escapeHtml(block).replace(/\n/g, '<br>')}</p>`).join('\n');
   return `<article>${paragraphs}</article>`;
 }
 
-function extractImage(buffer: Buffer, mimeType: string, url: string): string {
-  const b64 = buffer.toString('base64');
-  return `<article>\n        <p><em>Image fetched from: ${escapeHtml(url)}</em></p>\n        <img src="data:${mimeType};base64,${b64}" alt="Fetched image" style="max-width:100%;">\n    </article>`;
+function extractImage(buffer: Buffer, mimeType: string, source: string): string {
+  const safeMime = SAFE_RASTER_MIMES.has(mimeType.toLowerCase()) ? mimeType.toLowerCase() : '';
+  if (!safeMime) return extractUnknown(mimeType, source, buffer.byteLength);
+  return `<article><p><em>Image fetched from: ${escapeHtml(source)}</em></p><img src="data:${safeMime};base64,${buffer.toString('base64')}" alt="Fetched image" style="max-width:100%;"></article>`;
 }
 
 function extractSvg(text: string): string {
-  return `<article>${text}</article>`;
+  return `<article><h2>SVG Document</h2>${wrapPre(text)}</article>`;
 }
 
-function extractUnknown(mimeType: string, url: string, byteLength: number): string {
-  return `<article>\n        <p><strong>Unsupported or binary content</strong></p>\n        <ul>\n            <li>URL: ${escapeHtml(url)}</li>\n            <li>MIME type: ${escapeHtml(mimeType)}</li>\n            <li>Size: ${byteLength.toLocaleString()} bytes</li>\n        </ul>\n        <p>This content type cannot be rendered as text/HTML.</p>\n    </article>`;
+function extractUnknown(mimeType: string, source: string, byteLength: number): string {
+  return `<article><p><strong>Unsupported or binary content</strong></p><ul><li>Source: ${escapeHtml(source)}</li><li>MIME type: ${escapeHtml(mimeType)}</li><li>Size: ${byteLength.toLocaleString()} bytes</li></ul><p>This content type cannot be rendered as text or HTML.</p></article>`;
 }
 
 function extractHtml(html: string, url: string): string {
   const $ = cheerio.load(html);
   $('script, style, link, iframe, aside, form, noscript, [aria-hidden="true"], .ads, .advertisement, embed, video, canvas').remove();
   $('img').each((_, img) => {
-    const alt = $(img).attr('alt')?.trim() || 'No description';
-    $(img).replaceWith(`<p>Image<br>Description: ${alt}<br>Link: ${$(img).attr('src')?.trim()}</p>`);
+    const alt = escapeHtml($(img).attr('alt')?.trim() || 'No description');
+    const src = escapeHtml($(img).attr('src')?.trim() || '');
+    $(img).replaceWith(`<p>Image<br>Description: ${alt}<br>Link: ${src}</p>`);
   });
-  const cleanedHtml = $.html();
-  const dom = new JSDOM(cleanedHtml, { url });
-  const reader = new Readability(dom.window.document);
-  const article = reader.parse();
-  if (article?.content) return article.content;
-  log(`[extractHtml] Readability could not find main content on ${url}.\n`);
-  return `Error: Could not extract readable content from ${url}. The page might not be an article or is structured in a way that Readability cannot process.`;
+  const dom = new JSDOM($.html(), { url });
+  const article = new Readability(dom.window.document).parse();
+  if (article?.content) return sanitizeHtml(article.content);
+  log(`[extractHtml] Readability found no main content on ${url}\n`);
+  return `Error: Could not extract readable content from ${url}.`;
 }
 
-// local file variant: same extractors, but the bytes come from disk instead
-// of the network. lets the research pipeline ingest user-supplied PDFs,
-// docx, xlsx, pptx, csv, epub, rtf, odt, markdown, etc. as evidence sources.
-export async function extractLocalFile(filePath: string): Promise<string> {
-  const fs = await import('node:fs/promises');
-  const buffer = await fs.readFile(filePath);
-  const mime = mimeFromExtension(filePath) || 'application/octet-stream';
-  if (mime === 'application/pdf') return await extractPdf(buffer, filePath);
+async function extractByMime(buffer: Buffer, mime: string, source: string, allowZipList: boolean): Promise<string> {
+  if (mime.includes('html')) return extractHtml(buffer.toString('utf8'), source);
+  if (mime === 'application/pdf') return await extractPdf(buffer);
   if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || mime === 'application/docx') return await extractDocx(buffer);
   if (mime === 'application/msword') {
     try { return await extractDocx(buffer); }
-    catch { return `<article><p>Legacy .doc format could not be fully parsed. Please convert to .docx for best results.</p></article>`; }
+    catch { return '<article><p>Legacy .doc format could not be parsed. Convert to .docx and retry.</p></article>'; }
   }
-  if (mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || mime === 'application/vnd.ms-excel' || mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.template') return extractSpreadsheet(buffer);
-  if (mime === 'application/vnd.oasis.opendocument.spreadsheet') return extractSpreadsheet(buffer);
+  if (mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.template') {
+    return await extractXlsx(buffer);
+  }
+  if (mime === 'application/vnd.ms-excel' || mime === 'application/vnd.oasis.opendocument.spreadsheet') {
+    return extractLegacySpreadsheet();
+  }
   if (mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' || mime === 'application/vnd.ms-powerpoint') return await extractPptx(buffer);
   if (mime === 'application/vnd.oasis.opendocument.text') return await extractOdt(buffer);
   if (mime === 'application/epub+zip') return await extractEpub(buffer);
@@ -248,68 +513,86 @@ export async function extractLocalFile(filePath: string): Promise<string> {
   if (mime === 'image/svg+xml') return extractSvg(buffer.toString('utf8'));
   if (mime === 'text/markdown' || mime === 'text/x-markdown') return extractMarkdown(buffer.toString('utf8'));
   if (mime.startsWith('text/')) return extractPlainText(buffer.toString('utf8'));
-  if (mime.startsWith('image/')) return extractImage(buffer, mime, filePath);
-  return extractUnknown(mime, filePath, buffer.byteLength);
+  if (mime.startsWith('image/')) return extractImage(buffer, mime, source);
+  if (allowZipList && (mime === 'application/zip' || mime === 'application/x-zip-compressed')) {
+    const zip = await JSZip.loadAsync(buffer);
+    const list = assertZipEntryCount(zip).map((f) => `<li>${escapeHtml(f)}</li>`).join('\n');
+    return `<article><h2>ZIP Archive Contents</h2><ul>${list}</ul></article>`;
+  }
+  return extractUnknown(mime, source, buffer.byteLength);
+}
+
+function isWithin(child: string, root: string): boolean {
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rel = path.relative(norm(root), norm(child));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+export async function extractLocalFile(filePath: string, opts: { allowedRoots?: string[]; allowAnyLocal?: boolean; maxBytes?: number } = {}): Promise<string> {
+  const maxBytes = opts.maxBytes ?? MAX_FETCH_BYTES;
+  const real = fsSync.realpathSync(path.resolve(String(filePath)));
+  if (!opts.allowAnyLocal) {
+    const roots = (opts.allowedRoots?.length ? opts.allowedRoots : [process.cwd(), os.tmpdir()]).map((r) => {
+      try { return fsSync.realpathSync(path.resolve(r)); } catch { return path.resolve(r); }
+    });
+    if (!roots.some((r) => isWithin(real, r))) {
+      throw new Error(`local file outside allowed roots: ${filePath}`);
+    }
+  }
+  const st = fsSync.statSync(real);
+  if (!st.isFile()) throw new Error(`not a regular file: ${filePath}`);
+  if (st.size > maxBytes) throw new Error(`file exceeds size limit (${maxBytes} bytes)`);
+  const buffer = await fs.readFile(real);
+  const mime = mimeFromExtension(real) || 'application/octet-stream';
+  return extractByMime(buffer, mime, real, false);
 }
 
 export async function extractArticleText(url: string): Promise<string> {
   try {
+    await assertPublicUrl(url);
     log(`[extractArticleText] Fetching URL: ${url}\n`);
     const response = await axios.get(url, {
       responseType: 'arraybuffer',
+      blockPrivateIps: true,
+      maxRedirects: 5,
+      maxContentLength: MAX_FETCH_BYTES,
+      maxBodyLength: MAX_FETCH_BYTES,
       headers: {
-        'accept': '*/*', 'accept-language': 'en-US,en;q=0.9', 'dnt': '1',
-        'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'none',
-        'sec-fetch-user': '?1', 'upgrade-insecure-requests': '1',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36'
+        accept: '*/*',
+        'accept-language': 'en-US,en;q=0.9',
+        dnt: '1',
+        'sec-fetch-dest': 'document',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-site': 'none',
+        'sec-fetch-user': '?1',
+        'upgrade-insecure-requests': '1',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36',
       },
-      timeout: 15000
+      timeout: 15000,
     });
-    const buffer = Buffer.from(response.data as ArrayBuffer | string);
+    const buffer = Buffer.from(response.data);
+    if (buffer.byteLength > MAX_FETCH_BYTES) {
+      return `Error: Response from ${url} exceeded ${MAX_FETCH_BYTES} bytes.`;
+    }
     const rawMime = normaliseMime(response.headers['content-type'] || '');
-    const mime = (rawMime === 'application/octet-stream' || rawMime === 'binary/octet-stream' || !rawMime) ? (mimeFromExtension(url) || rawMime) : rawMime;
+    const mime = rawMime === 'application/octet-stream' || rawMime === 'binary/octet-stream' || !rawMime
+      ? (mimeFromExtension(url) || rawMime)
+      : rawMime;
     log(`[extractArticleText] Detected MIME type: ${mime}\n`);
-    if (mime.includes('html')) return extractHtml(buffer.toString('utf8'), url);
-    if (mime === 'application/pdf') return await extractPdf(buffer, url);
-    if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' || mime === 'application/docx') return await extractDocx(buffer);
-    if (mime === 'application/msword') {
-      try { return await extractDocx(buffer); }
-      catch { return `<article><p>Legacy .doc format could not be fully parsed. Please convert to .docx for best results.</p></article>`; }
-    }
-    if (mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || mime === 'application/vnd.ms-excel' || mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.template') return extractSpreadsheet(buffer);
-    if (mime === 'application/vnd.oasis.opendocument.spreadsheet') return extractSpreadsheet(buffer);
-    if (mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' || mime === 'application/vnd.ms-powerpoint') return await extractPptx(buffer);
-    if (mime === 'application/vnd.oasis.opendocument.text') return await extractOdt(buffer);
-    if (mime === 'application/epub+zip') return await extractEpub(buffer);
-    if (mime === 'application/rtf' || mime === 'text/rtf') return await extractRtf(buffer);
-    if (mime === 'text/csv' || mime === 'application/csv') return extractCsv(buffer.toString('utf8'), ',');
-    if (mime === 'text/tab-separated-values') return extractCsv(buffer.toString('utf8'), '\t');
-    if (mime === 'application/json' || mime === 'text/json') return extractJson(buffer.toString('utf8'));
-    if (mime === 'application/xml' || mime === 'text/xml' || mime === 'application/rss+xml' || mime === 'application/atom+xml' || mime === 'application/soap+xml') return extractXml(buffer.toString('utf8'));
-    if (mime === 'image/svg+xml') return extractSvg(buffer.toString('utf8'));
-    if (mime === 'text/markdown' || mime === 'text/x-markdown') return extractMarkdown(buffer.toString('utf8'));
-    if (mime.startsWith('text/')) return extractPlainText(buffer.toString('utf8'));
-    if (mime.startsWith('image/')) return extractImage(buffer, mime, url);
     if (mime.startsWith('audio/') || mime.startsWith('video/')) return extractUnknown(mime, url, buffer.byteLength);
-    if (mime === 'application/zip' || mime === 'application/x-zip-compressed') {
-      const zip = await JSZip.loadAsync(buffer);
-      const files = Object.keys(zip.files);
-      const list = files.map(f => `<li>${escapeHtml(f)}</li>`).join('\n');
-      return `<article><h2>ZIP Archive Contents</h2><ul>${list}</ul></article>`;
-    }
-    return extractUnknown(mime, url, buffer.byteLength);
+    return await extractByMime(buffer, mime, url, true);
   } catch (error: unknown) {
-    let errorMessage = `Error processing URL ${url}: `;
+    let msg = `Error processing URL ${url}: `;
     if (axios.isAxiosError(error)) {
-      errorMessage += `Status ${(error as any).response?.status || 'N/A'} - ${(error as Error).message}`;
-      if ((error as any).code === 'ECONNABORTED') errorMessage += ' (Timeout)';
-      else if ((error as any).response?.status === 404) return `Error: Content not found (404) at ${url}.`;
-      else if ((error as any).response?.status === 403) return `Error: Access forbidden (403) at ${url}.`;
+      const status = (error as any).response?.status;
+      if (status === 404) return `Error: Content not found (404) at ${url}.`;
+      if (status === 403) return `Error: Access forbidden (403) at ${url}.`;
+      msg += `Status ${status || 'N/A'} - ${(error as Error).message}`;
+      if ((error as any).code === 'ECONNABORTED') msg += ' (Timeout)';
     } else {
-      errorMessage += (error as Error).message || 'Unknown error';
+      msg += (error as Error).message || 'Unknown error';
     }
-    log(`[extractArticleText] ${errorMessage}\n`);
-    // plain "Error:" sentinel: callers detect failures before caching or converting
-    return `Error: ${errorMessage}`;
+    log(`[extractArticleText] ${msg}\n`);
+    return `Error: ${msg}`;
   }
 }

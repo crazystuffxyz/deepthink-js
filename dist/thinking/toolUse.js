@@ -1,68 +1,70 @@
-// thinking/toolUse.ts
+import { z } from 'zod';
+import { tryParseJsonSafe } from '../parse/json.js';
+import { ToolCallSchema } from '../parse/llmSchemas.js';
 import { stripThinkBlocks, messagesToText } from './dataTypes.js';
 import { runJSSandbox, runPythonSandbox } from '../codeGenerator/index.js';
+import { runZ3Bridge, runLeanBridge } from './geniusEngine.js';
+const ToolCallLooseSchema = ToolCallSchema.extend({
+    code: z.string().optional(),
+});
 const DEFAULT_TOOLS = [
-    { name: 'js_eval', description: 'Run JavaScript in a sandbox and return the printed output.', params: { code: 'string — complete Node.js script' } },
-    { name: 'py_eval', description: 'Run Python in a sandbox and return the printed output.', params: { code: 'string — complete Python 3 script' } },
-    { name: 'finish', description: 'Call this when the answer is ready. params.answer holds the final text.', params: { answer: 'string — the final user-facing answer' } }
+    { name: 'js_eval', description: 'Run JavaScript in a sandbox and return the printed output.', params: { code: 'string: complete Node.js script' } },
+    { name: 'py_eval', description: 'Run Python in a sandbox and return the printed output.', params: { code: 'string: complete Python 3 script' } },
+    { name: 'finish', description: 'Call this when the answer is ready. params.answer holds the final text.', params: { answer: 'string: the final user-facing answer' } },
 ];
+const FORMAL_TOOLS = [
+    { name: 'z3_eval', description: 'Check an SMT-LIB 2 constraint problem with z3 (returns available:false if z3 is absent).', params: { smt: 'string: SMT-LIB 2 script' } },
+    { name: 'lean_check', description: 'Type-check a Lean 4 proof snippet with lean (returns available:false if lean is absent).', params: { code: 'string: Lean 4 source' } },
+];
+const ALL_TOOLS = [...DEFAULT_TOOLS, ...FORMAL_TOOLS];
 function describeTools(tools) {
-    return tools.map(t => `- ${t.name}: ${t.description}\n  params: ${JSON.stringify(t.params)}`).join('\n');
+    return tools.map((t) => `- ${t.name}: ${t.description}\n  params: ${JSON.stringify(t.params)}`).join('\n');
 }
 function parseToolCall(text) {
-    const m = text.match(/\{[\s\S]*\}/);
-    if (m) {
-        try {
-            const j = JSON.parse(m[0]);
-            if (j && typeof j === 'object' && j.tool)
-                return j;
-        }
-        catch { /* try fence */ }
-    }
-    const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (fence) {
-        try {
-            return JSON.parse(fence[1]);
-        }
-        catch {
-            return null;
-        }
-    }
-    return null;
+    const parsed = tryParseJsonSafe(String(text || ''), ToolCallLooseSchema);
+    return parsed && parsed.tool ? parsed : null;
 }
 async function executeTool(call, tools) {
-    const map = new Map(tools.map(t => [t.name, t]));
+    const map = new Map(tools.map((t) => [t.name, t]));
     return {
         name: call.tool,
         async run() {
             const t = map.get(call.tool);
             if (!t)
                 throw new Error(`Unknown tool: ${call.tool}`);
-            // models sometimes emit {"tool":"js_eval","code":"..."} flat and
-            // sometimes {"tool":"js_eval","params":{"code":"..."}} nested — accept both
-            const code = String((call.params && call.params.code) || call.code || '');
+            const params = call.params && typeof call.params === 'object' && !Array.isArray(call.params) ? call.params : {};
+            const code = String(params.code ?? call.code ?? '');
             if (call.tool === 'js_eval')
                 return await runJSSandbox(code);
             if (call.tool === 'py_eval')
                 return await runPythonSandbox(code);
+            if (call.tool === 'z3_eval')
+                return JSON.stringify(runZ3Bridge(String(params.smt ?? code)));
+            if (call.tool === 'lean_check')
+                return JSON.stringify(runLeanBridge(code));
             if (typeof t.run === 'function')
-                return await t.run(call.params || {});
+                return await t.run(params);
             return null;
-        }
+        },
     };
 }
 async function toolLoop(callChat, input, opts = {}) {
-    const tools = (Array.isArray(opts.tools) ? opts.tools : DEFAULT_TOOLS);
+    const tools = Array.isArray(opts.tools) ? opts.tools : DEFAULT_TOOLS;
     const max = Math.max(1, Math.min(opts.maxSteps || 5, 12));
     const sys = 'You have access to tools. When you want to use one, output ONLY valid JSON of the form ' +
         '{"tool":"<name>","params":{...}}. To finish, output {"tool":"finish","params":{"answer":"..."}}.\n\n' +
         'Tools available:\n' + describeTools(tools);
     const msgs = [
         { role: 'system', content: sys },
-        { role: 'user', content: messagesToText(input) }
+        { role: 'user', content: messagesToText(input) },
     ];
     const trace = [];
     for (let i = 0; i < max; i++) {
+        if (opts.signal?.aborted) {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            throw err;
+        }
         const r = await callChat(msgs, false, null, { ...opts, think: false, autoSystemPrompt: false, samplingProfile: 'reasoning' });
         const text = stripThinkBlocks(r.content || '');
         const call = parseToolCall(text);
@@ -70,7 +72,7 @@ async function toolLoop(callChat, input, opts = {}) {
             return { answer: text.trim(), steps: trace, finished: true };
         trace.push({ step: i + 1, call });
         if (call.tool === 'finish')
-            return { answer: String(call.params?.answer || '').trim(), steps: trace, finished: true };
+            return { answer: String(call.params?.answer ?? '').trim(), steps: trace, finished: true };
         let output = '';
         try {
             const exec = await executeTool(call, tools);
@@ -83,6 +85,6 @@ async function toolLoop(callChat, input, opts = {}) {
         msgs.push({ role: 'assistant', content: text.trim() });
         msgs.push({ role: 'user', content: `Tool ${call.tool} returned:\n${String(output).slice(0, 2000)}\n\nDecide next step.` });
     }
-    return { answer: String(trace.at(-1)?.output || ''), steps: trace, finished: false };
+    return { answer: String(trace.at(-1)?.output ?? ''), steps: trace, finished: false };
 }
-export { toolLoop, parseToolCall, describeTools, DEFAULT_TOOLS };
+export { toolLoop, parseToolCall, describeTools, DEFAULT_TOOLS, FORMAL_TOOLS, ALL_TOOLS };

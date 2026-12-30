@@ -31,10 +31,13 @@ export interface ThinkResults {
     consensus?: string | null;
     agreement?: number;
     consensusText?: string | null;
+    syntheticThinking?: string | null;
+    streamedThinking?: boolean;
     probeMetrics?: ProbeMetric[];
     signalSource?: ConfidenceMetrics['signalSource'];
     setsReason?: string | null;
     setsWinner?: string | null;
+    earlyAborts?: number;
 }
 export declare function runThink(callChat: CallChat, inputText: string, depth: number, opts: Record<string, unknown>): Promise<ThinkResults>;
 export {};

@@ -1,171 +1,127 @@
-// thinking/cognitive.ts
-// 7-phase cognitive loop. Falls back to a single-pass when the model
-// can't decide, never hangs.
-import { tryParseJsonSafe } from '../parse/json.js';
-import { z } from 'zod';
+import {
+  BeliefGraph,
+  CognitiveMemory,
+  extractConstraintLedger,
+  extractStructuralSignatures,
+  formatConstraintLedger,
+  analyzeCausalStructure,
+} from './cognitiveMemory.js';
+import { checkDimensionsAndBounds, detectAmbiguity } from './geniusEngine.js';
 
+export * from './cognitiveMemory.js';
+
+type ChunkMeta = { kind: 'content' | 'thinking' };
+type OnChunk = (chunk: string, meta: ChunkMeta) => void;
 type CallChat = (
-  msgs: unknown[],
+  msgs: Array<{ role: string; content: string }>,
   stream: boolean,
-  onChunk: ((chunk: string, meta: { kind: 'content' | 'thinking' }) => void) | undefined,
+  onChunk: OnChunk | null,
   opts: Record<string, unknown>
-) => Promise<{ content: string }>;
+) => Promise<{ content: string; thinking?: string }>;
 
-interface CognitiveOpts {
-  maxCognitiveLoops?: number;
-  depth?: number;
-  onChunk?: (chunk: string, meta: { kind: 'content' | 'thinking' }) => void;
+export interface CognitiveFlowOptions {
+  signal?: AbortSignal;
+  onChunk?: OnChunk;
+  cognitiveMemory?: CognitiveMemory;
+  resetContext?: boolean;
   [k: string]: unknown;
 }
 
-const ImpasseSchema = z.object({ impasse: z.boolean() });
-const InsightSchema = z.object({ insight: z.boolean() });
-const LoopSchema = z.object({ loop: z.boolean(), problem: z.string().optional() });
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  throw err;
+}
+
+function emitThink(onChunk: OnChunk | undefined, msg: string): void {
+  if (typeof onChunk !== 'function' || !msg) return;
+  try { onChunk(msg, { kind: 'thinking' }); } catch {}
+}
+
+function escapeBlock(s: string): string {
+  return String(s || '').replace(/<\/?(?:problem|candidate|constraints|plan)>/gi, (m) => `[${m.slice(1, -1)}]`);
+}
 
 export async function runCognitiveFlow(
   callChat: CallChat,
   input: string,
-  opts: CognitiveOpts = {}
+  opts: CognitiveFlowOptions = {}
 ): Promise<string> {
-  let currentPhase: number | string | null = 1;
-  let context = `Original Problem: ${input}\n`;
-  let loopCounter = 0;
-  const maxLoops = opts.maxCognitiveLoops || 1;
-  let cycleCount = 0;
+  const text = String(input || '').trim();
+  const signal = opts.signal;
+  const onChunk = opts.onChunk;
+  const mem = opts.cognitiveMemory instanceof CognitiveMemory ? opts.cognitiveMemory : null;
+  const callOpts: Record<string, unknown> = { ...opts, think: false, autoSystemPrompt: false };
+  delete callOpts.onChunk;
 
-  const emit = (text: string) => {
-    if (typeof opts.onChunk === 'function') {
-      opts.onChunk(text, { kind: 'content' });
-    }
-  };
-
-  while (currentPhase) {
-    const callPhase = async (title: string, prompt: string): Promise<string> => {
-      emit(`\n\n=========================================\n=== ${title} ===\n=========================================\n\n`);
-      const res = await callChat(
-        [{ role: 'system', content: prompt }, { role: 'user', content: context }],
-        true,
-        opts.onChunk,
-        { ...opts, think: (opts.depth ?? 0) > 0, autoSystemPrompt: false, samplingProfile: 'reasoning' }
-      );
-      context += `\n\n[${title}]\n${res.content}`;
-      return res.content;
-    };
-
-    if (currentPhase === 1) {
-      await callPhase(
-        'PHASE 1: Problem Intake & Representation',
-        'You are executing Phase 1 of an elite high-IQ cognitive process.\n' +
-          '1. Resist premature formalization (informal first pass to understand the shape of the problem).\n' +
-          '2. Identify what is actually unknown (separate given, unknown, and conditions).\n' +
-          '3. Build a rich multi-modal representation (diagrams, narratives, analogies).\n' +
-          '4. Activate long-term schema memory (pattern-match to known problem classes).\n\n' +
-          'Provide your comprehensive Phase 1 breakdown. Do NOT attempt to solve the problem yet.'
-      );
-      currentPhase = 2;
-    } else if (currentPhase === 2) {
-      await callPhase(
-        'PHASE 2: Strategic Planning & Heuristic Selection',
-        'You are executing Phase 2 of the elite cognitive process.\n' +
-          '1. Survey the heuristic toolkit (Analogy, decomposition, generalization, specialization, working backwards).\n' +
-          '2. Do divergent search before convergent execution (generate multiple candidate strategies before committing).\n' +
-          '3. Identify "good guys" and "bad guys" (narrative framing of which elements help vs. obstruct the solution).\n\n' +
-          'Outline your complete strategic plan. Do NOT execute it yet.'
-      );
-      currentPhase = 3;
-    } else if (currentPhase === 3) {
-      const content = await callPhase(
-        'PHASE 3: System 2 Deep Work - Deliberate Execution',
-        'You are executing Phase 3 of the elite cognitive process.\n' +
-          '1. Carry out the plan with error tolerance (execute steps sequentially, accept partial progress).\n' +
-          '2. Hierarchical chunking of sub-results (compress solved sub-problems into single units to free working memory).\n' +
-          '3. Recursive self-monitoring (metacognition - continuously evaluate if the path is promising).\n\n' +
-          'Execute the plan. At the VERY END of your response, you MUST output a JSON block indicating if you reached a complete impasse/stuck state:\n' +
-          '{"impasse": true} or {"impasse": false}'
-      );
-
-      const parsed = tryParseJsonSafe(content, ImpasseSchema);
-      const impasse = parsed ? parsed.impasse : false;
-
-      if (impasse && cycleCount < 3) {
-        cycleCount++;
-        currentPhase = '3b';
-      } else {
-        currentPhase = 5;
-      }
-    } else if (currentPhase === '3b') {
-      await callPhase(
-        'PHASE 3b: Problem Transformation & Frame-Shifting',
-        'You are executing Phase 3b. You hit an impasse and must shift your frame.\n' +
-          '1. Transform into an equivalent problem (change coordinates, dualize, generalize, or embed in a larger structure).\n' +
-          '2. Question all constraints and assumptions (Which constraints are real? Which were imported unconsciously?).\n' +
-          '3. Use analogy across domains (Map the unsolved problem onto a solved one from a different field).\n\n' +
-          'Provide your new framework and representation.'
-      );
-      currentPhase = 4;
-    } else if (currentPhase === 4) {
-      const content = await callPhase(
-        'PHASE 4: Incubation - Conscious Disengagement',
-        'You are executing Phase 4.\n' +
-          '1. Deliberately step away (strategic disengagement).\n' +
-          '2. Permit mind-wandering (free associate broadly across your knowledge base).\n' +
-          '3. Catch illumination.\n\n' +
-          'Simulate this associative unconscious processing by generating broad, non-linear connections. At the VERY END, output a JSON block indicating if an actionable insight was achieved:\n' +
-          '{"insight": true} or {"insight": false}'
-      );
-
-      const parsed = tryParseJsonSafe(content, InsightSchema);
-      const insight = parsed ? parsed.insight : true;
-
-      if (!insight && cycleCount < 3) {
-        cycleCount++;
-        currentPhase = '3b';
-      } else {
-        currentPhase = 3;
-      }
-    } else if (currentPhase === 5) {
-      await callPhase(
-        'PHASE 5: Verification & Rigorous Checking',
-        'You are executing Phase 5.\n' +
-          '1. Test extreme and degenerate cases (trivial, empty, maximal, adversarial input).\n' +
-          '2. Explain the solution to someone else (Feynman technique) to find hand-wavy gaps.\n' +
-          '3. Value partial progress; look for generalization (What broader result does this prove?).\n\n' +
-          'Verify your results rigorously.'
-      );
-      currentPhase = 6;
-    } else if (currentPhase === 6) {
-      await callPhase(
-        'PHASE 6: Knowledge Integration & Schema Update',
-        'You are executing Phase 6.\n' +
-          '1. Encode the solution as a new template (not just the answer, but the strategy and key moves).\n' +
-          '2. Cross-connect to other domains (Where else does this technique apply?).\n\n' +
-          'Update your schema and synthesize what was learned.'
-      );
-      currentPhase = 7;
-    } else if (currentPhase === 7) {
-      const content = await callPhase(
-        'PHASE 7: Recursive Application & Problem Generation',
-        'You are executing Phase 7.\n' +
-          '1. Ask: what does this solution make possible? (Use the result as a lemma for the next layer of difficulty).\n' +
-          '2. Question the answer\'s assumptions at a higher level (What if the question itself was wrong?).\n\n' +
-          'At the VERY END, output a JSON block if you need to loop back with a refined problem to solve, or false if the process is fully complete:\n' +
-          '{"loop": true, "problem": "..."} or {"loop": false}'
-      );
-
-      const parsed = tryParseJsonSafe(content, LoopSchema);
-      const loop = parsed ? parsed.loop : false;
-      const nextProblem = parsed?.problem || '';
-
-      if (loop && loopCounter < maxLoops) {
-        loopCounter++;
-        context += `\n\n--- INITIATING RECURSIVE LOOP ---\nNew Problem Focus: ${nextProblem}\n`;
-        currentPhase = 1;
-      } else {
-        currentPhase = null;
-      }
-    } else {
-      currentPhase = null;
-    }
+  throwIfAborted(signal);
+  const constraints = extractConstraintLedger(text);
+  const ledger = formatConstraintLedger(constraints);
+  const signatures = extractStructuralSignatures(text);
+  const ambiguity = detectAmbiguity(text);
+  const graph = new BeliefGraph();
+  for (let i = 0; i < constraints.length; i++) {
+    graph.add({ id: `c${i + 1}`, text: constraints[i].relation, status: 'GIVEN', confidence: 1 });
   }
-  return context;
+  const reminders = mem ? mem.checkReminders(text) : [];
+  const analogs = mem ? mem.findAnalogs(text, 2) : [];
+
+  emitThink(onChunk, `[phase 1] sigs=${signatures.join(',') || 'none'} constraints=${constraints.length}\n`);
+
+  const memNotes = [
+    ledger,
+    signatures.length ? `Structural tags: ${signatures.join(', ')}.` : '',
+    reminders.length ? `Checks to remember: ${reminders.join('; ')}.` : '',
+    analogs.length ? `Prior solved analogs:\n${analogs.map((a) => `- ${a.problem.slice(0, 140)} -> ${a.answer.slice(0, 80)}`).join('\n')}` : '',
+    ambiguity.ambiguous ? `Ambiguity flags: ${ambiguity.reasons.join('; ')}.` : '',
+  ].filter(Boolean).join('\n\n');
+
+  throwIfAborted(signal);
+  const planRes = await callChat(
+    [
+      { role: 'system', content: 'List the exact givens, hidden assumptions, and a short 2-4 step plan. Plain text only.' },
+      { role: 'user', content: `<problem>\n${escapeBlock(text)}\n</problem>${memNotes ? `\n\n${memNotes}` : ''}` },
+    ],
+    false,
+    null,
+    { ...callOpts, samplingProfile: 'planning' }
+  );
+  const plan = (planRes.content || '').trim();
+  graph.add({ id: 'plan', text: plan.slice(0, 400), status: 'ASSUMED', dependsOn: constraints.map((_, i) => `c${i + 1}`), confidence: 0.7 });
+  emitThink(onChunk, `[phase 2] plan drafted (${plan.length} chars)\n`);
+
+  throwIfAborted(signal);
+  const draftRes = await callChat(
+    [
+      { role: 'system', content: 'Follow the plan and solve the problem directly. Show exact values and check every given constraint.' },
+      { role: 'user', content: `<problem>\n${escapeBlock(text)}\n</problem>\n\n<plan>\n${escapeBlock(plan)}\n</plan>${ledger ? `\n\n<constraints>\n${escapeBlock(ledger)}\n</constraints>` : ''}` },
+    ],
+    false,
+    null,
+    { ...callOpts, samplingProfile: 'reasoning' }
+  );
+  const draft = (draftRes.content || '').trim();
+  const dimWarnings = checkDimensionsAndBounds(`${text}\n${draft}`);
+  const causal = analyzeCausalStructure(draft);
+  const localWarnings = [...dimWarnings, ...causal.warnings];
+  emitThink(onChunk, `[phase 3] draft (${draft.length} chars), warnings=${localWarnings.length}\n`);
+
+  if (opts.resetContext === false) return draft;
+
+  // phase 4 drops the plan and scratch prose so the checker does not anchor on earlier claims
+  throwIfAborted(signal);
+  const warnBlock = localWarnings.length ? `\n\nAutomated checks flagged:\n${localWarnings.map((w) => `- ${w}`).join('\n')}` : '';
+  const resetRes = await callChat(
+    [
+      { role: 'system', content: 'Independent clean-context audit. Read only the problem, constraints, and candidate answer. Verify every number, unit, boundary case, and causal claim. If valid, return the answer cleanly; if flawed, return the corrected final answer only.' },
+      { role: 'user', content: `<problem>\n${escapeBlock(text)}\n</problem>${ledger ? `\n\n<constraints>\n${escapeBlock(ledger)}\n</constraints>` : ''}\n\n<candidate>\n${escapeBlock(draft)}\n</candidate>${warnBlock}` },
+    ],
+    false,
+    null,
+    { ...callOpts, samplingProfile: 'verify' }
+  );
+  const finalText = (resetRes.content || '').trim() || draft;
+  emitThink(onChunk, `[phase 4] clean-context audit complete (${finalText.length} chars)\n`);
+  return finalText;
 }

@@ -10,6 +10,7 @@ import {
   decisionCache,
   resetDecisionCache,
   resetDecisionDiscoveryCache,
+  setDecisionDiscoveryFailTtlMs,
   decisionCacheKey,
   brierScore,
   calibrationSummary,
@@ -340,6 +341,87 @@ await test('ollama discovery picks clef-2:cloud from /api/tags when model and pr
     assert.equal(result.ok, true);
     assert.equal(result.backend, 'ollama');
     assert.equal(result.model, 'clef-2');
+  });
+});
+
+await test('ollama discovery: /api/tags failure is negative-cached within the TTL and retried after it', async () => {
+  setDecisionDiscoveryFailTtlMs(100);
+  let healthy = false;
+  try {
+    await withMock((rec) => {
+      if (rec.method === 'GET' && rec.url === '/api/tags') {
+        if (!healthy) return { status: 500, body: { error: 'daemon down' } };
+        return { status: 200, body: { models: [{ name: 'clef-2:cloud', capabilities: ['decision'] }] } };
+      }
+      return { status: 200, body: { model: 'clef-2', answers: answersFor(rec.body.questions) } };
+    }, async (mock) => {
+      const tags = () => mock.requests.filter((r) => r.method === 'GET' && r.url === '/api/tags').length;
+      const base = { state: 'auto discovery down one', questions: [nq('q1')], baseUrl: mock.url, bypassCache: true };
+
+      const first = await decide(base);
+      assert.equal(tags(), 1);
+      assert.equal(mock.requests.length, 1);
+      assert.equal(first.ok, true);
+      assert.equal(first.backend, 'heuristic');
+      assert.equal(first.fallbackUsed, true);
+      assert.ok(first.error.includes('no decision provider available'));
+
+      const second = await decide({ ...base, state: 'auto discovery down two' });
+      assert.equal(tags(), 1, 'a second decide inside the fail TTL reuses the cached failure');
+      assert.equal(mock.requests.length, 1);
+      assert.equal(second.ok, true);
+      assert.equal(second.backend, 'heuristic');
+      assert.equal(second.fallbackUsed, true);
+      assert.ok(second.error.includes('no decision provider available'));
+
+      await sleep(150);
+      healthy = true;
+      const third = await decide({ ...base, state: 'auto discovery back up' });
+      assert.equal(tags(), 2, 'the expired negative entry re-probes /api/tags');
+      assert.equal(third.ok, true);
+      assert.equal(third.backend, 'ollama');
+      assert.equal(third.model, 'clef-2');
+      assert.equal(third.fallbackUsed, false);
+
+      const fourth = await decide({ ...base, state: 'auto discovery still up' });
+      assert.equal(tags(), 2, 'a healthy discovery still rides the positive cache');
+      assert.equal(fourth.backend, 'ollama');
+      assert.equal(fourth.fallbackUsed, false);
+    });
+  } finally {
+    setDecisionDiscoveryFailTtlMs(null);
+  }
+});
+
+await test('ollama discovery: a caller-aborted probe is not cached as a daemon failure', async () => {
+  let healthy = false;
+  await withMock((rec) => {
+    if (rec.method === 'GET' && rec.url === '/api/tags') {
+      if (!healthy) return new Promise(() => {});
+      return { status: 200, body: { models: [{ name: 'clef-2:cloud', capabilities: ['decision'] }] } };
+    }
+    return { status: 200, body: { model: 'clef-2', answers: answersFor(rec.body.questions) } };
+  }, async (mock) => {
+    const tags = () => mock.requests.filter((r) => r.method === 'GET' && r.url === '/api/tags').length;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 30);
+    const aborted = await decide({
+      state: 'auto abort state',
+      questions: [nq('q1')],
+      baseUrl: mock.url,
+      bypassCache: true,
+      signal: ac.signal,
+    });
+    clearTimeout(timer);
+    assert.equal(aborted.backend, 'heuristic');
+    assert.equal(tags(), 1);
+
+    healthy = true;
+    const next = await decide({ state: 'auto after abort', questions: [nq('q1')], baseUrl: mock.url, bypassCache: true });
+    assert.equal(tags(), 2, 'the next call probes /api/tags again');
+    assert.equal(next.ok, true);
+    assert.equal(next.backend, 'ollama');
+    assert.equal(next.fallbackUsed, false);
   });
 });
 

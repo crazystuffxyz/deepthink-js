@@ -2,7 +2,6 @@
 // checks the [Source N] tags the report actually carries, repairs missing
 // ones, and removes orphan ids outside 1..refCount.
 
-import { tryParseJsonSafe as parseJsonSafe } from '../parse/json.js';
 import { z } from 'zod';
 
 const TagSchema = z.object({
@@ -79,22 +78,23 @@ function stripOrphanTags(text: string, refCount: number): { text: string; orphan
   return { text: tidy, orphans };
 }
 
-// every reference must appear in the References section, and every cited id
-// must have a reference entry
+// every reference must appear in the References section as a line-start [N] entry
 export function checkReferencesSection(report: string, refCount: number): { missingRefs: number[]; ok: boolean } {
   const refsSection = String(report || '').split(/## References/i).slice(1).join('## References');
   const missingRefs: number[] = [];
   for (let i = 1; i <= refCount; i++) {
-    if (!refsSection.includes(`[${i}]`)) missingRefs.push(i);
+    if (!new RegExp(`^\\s*\\[${i}\\]\\s`, 'm').test(refsSection)) missingRefs.push(i);
   }
   return { missingRefs, ok: missingRefs.length === 0 };
 }
 
 // LLM pass: re-insert the missing [Source N] tags at the right places.
-// the model sees the report plus the claims each missing source backs, and
-// must place the tag where that claim is discussed.
+// protects the References section verbatim so edits can never drop bibliography entries.
 export async function restoreCitations(callChat: any, report: string, missingIds: number[], claimsByRef: Map<number, string[]>, opts: any = {}): Promise<string> {
   if (missingIds.length === 0) return report;
+  const refIdx = report.search(/\n---\n## References|\n## References/i);
+  const body = refIdx > -1 ? report.slice(0, refIdx) : report;
+  const refTail = refIdx > -1 ? report.slice(refIdx) : '';
   const evidence = missingIds.map((id) => {
     const claims = (claimsByRef.get(id) || []).slice(0, 3).map((c: string) => `  - "${c.slice(0, 200)}"`).join('\n');
     return `[Source ${id}] backs these claims:\n${claims}`;
@@ -108,12 +108,12 @@ YOUR JOB:
 3. Do NOT change any other text. Do NOT rewrite sentences. Do NOT add or remove content.
 4. If a claim genuinely is not in the report, add a short sentence with the claim AND its tag at the most relevant place.
 
-Output ONLY the complete corrected report. No preamble, no explanation.` },
-     { role: 'user', content: `MISSING SOURCES:\n${evidence}\n\n---\n\nREPORT:\n${report}` }],
+Output ONLY the complete corrected report body. No preamble, no explanation.` },
+     { role: 'user', content: `MISSING SOURCES:\n${evidence}\n\n---\n\nREPORT:\n${body}` }],
     false, null, { ...opts, think: false, samplingProfile: 'creative' });
   const restored = (r.content || '').trim();
-  if (restored.length < report.length * 0.5) return report;
-  return restored;
+  if (restored.length < body.length * 0.5) return report;
+  return restored + refTail;
 }
 
 // one-shot: check + restore + re-check, returns the final report and what happened

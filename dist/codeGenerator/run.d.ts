@@ -1,5 +1,17 @@
 import { compareResults } from './python.js';
 export { compareResults };
+export declare function visualVerifyProject(_projectDir: string, port: number, opts?: {
+    viewports?: Array<{
+        width: number;
+        height: number;
+    }>;
+}): Promise<{
+    ok: boolean;
+    skipped: boolean;
+    reason?: string;
+    errors: string[];
+    overflow: string[];
+}>;
 export declare function fetchPackageDocumentation(callChat: any, packageNames: string[], opts?: any): Promise<Record<string, string>>;
 export declare function extractPackageList(callChat: any, task: string, requirementsSpec: any, opts?: any): Promise<{
     dependencies: string[];

@@ -19,6 +19,8 @@ type ChatMessage = {
     content: string;
 };
 declare const DEFAULT_TOOLS: Tool[];
+declare const FORMAL_TOOLS: Tool[];
+declare const ALL_TOOLS: Tool[];
 declare function describeTools(tools: Tool[]): string;
 declare function parseToolCall(text: string): ToolCall | null;
 type TraceStep = {
@@ -29,12 +31,13 @@ type TraceStep = {
 declare function toolLoop(callChat: CallChat, input: unknown, opts?: {
     tools?: Tool[] | boolean;
     maxSteps?: number;
+    signal?: AbortSignal;
     [k: string]: unknown;
 }): Promise<{
     answer: string;
     steps: TraceStep[];
     finished: boolean;
 }>;
-export { toolLoop, parseToolCall, describeTools, DEFAULT_TOOLS };
+export { toolLoop, parseToolCall, describeTools, DEFAULT_TOOLS, FORMAL_TOOLS, ALL_TOOLS };
 export type { Tool, ToolCall, TraceStep };
 //# sourceMappingURL=toolUse.d.ts.map

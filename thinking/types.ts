@@ -75,7 +75,7 @@ export interface ToolResultEvent {
 // allowLocalFiles defaults false: string image paths stay inside cwd/tmp.
 export interface DeepthinkOptions {
   model?: string;
-  provider?: 'ollama' | 'openai' | 'claude' | 'custom' | 'gemini';
+  provider?: 'ollama' | 'openai' | 'claude' | 'anthropic' | 'custom' | 'gemini' | 'google' | 'gemini-web' | 'perplexity' | 'grok' | 'xai' | 'lmstudio' | 'openai-compat';
   apiKey?: string;
   host?: string;
   baseUrl?: string;

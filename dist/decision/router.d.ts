@@ -3,6 +3,31 @@ import type { DecisionAnswer, DecisionProviderName, DecisionQuestion } from './s
 import type { TraceStore } from '../thinking/trace.js';
 export type TaskKind = 'factual_qa' | 'math_numeric' | 'math_proof' | 'coding' | 'algorithmic' | 'research_synthesis' | 'logic_puzzle' | 'creative' | 'multimodal' | 'other';
 export type SamplingProfile = 'code' | 'json' | 'creative' | 'reasoning' | 'verify' | 'planning';
+export type IntuitionStrategy = 'invariant' | 'extremal' | 'working_backward' | 'auxiliary_element' | 'instantiate_patterns' | 'contradiction' | 'decomposition' | 'analogy' | 'direct_compute';
+export type ExplorationMode = 'narrow' | 'balanced' | 'divergent';
+export interface IntuitionAssessment {
+    ok: boolean;
+    backend: DecisionProviderName;
+    model: string;
+    fallbackUsed: boolean;
+    latencyMs: number;
+    trapRisk: number;
+    strategy: IntuitionStrategy;
+    explorationMode: ExplorationMode;
+    novelty: number;
+    checkFocus: string;
+    bridgeDomains: string[];
+    confidence: number;
+    promptHint: string;
+}
+export interface CandidateBatchScore {
+    ok: boolean;
+    backend: DecisionProviderName;
+    model: string;
+    fallbackUsed: boolean;
+    latencyMs: number;
+    scores: number[];
+}
 export interface EffortPlan {
     ok: boolean;
     backend: DecisionProviderName;
@@ -99,6 +124,12 @@ export interface ComplexityDecision {
 export declare function buildPlanQuestions(): DecisionQuestion[];
 export declare function heuristicPlanConfig(inputText: string): EffortPlan;
 export declare function planEffortConfig(input: unknown, opts?: PlanOptions): Promise<EffortPlan>;
+export declare function assessIntuition(input: unknown, opts?: PlanOptions): Promise<IntuitionAssessment>;
+export declare function scoreToolCandidates(input: {
+    goal: string;
+    candidates: Array<Record<string, unknown> | string>;
+    state?: unknown;
+}, opts?: GateOptions): Promise<CandidateBatchScore>;
 export declare function assessToolRisk(input: {
     tool: string;
     params: Record<string, unknown>;

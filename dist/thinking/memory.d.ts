@@ -6,6 +6,7 @@ export interface Store {
     add(key: string, val: Record<string, unknown>): void;
     push(key: string, val: unknown): void;
     list<T = unknown>(key: string): T[];
+    search<T = unknown>(key: string, query: string, limit?: number): T[];
     flush(): void;
     stats(): {
         keys: number;

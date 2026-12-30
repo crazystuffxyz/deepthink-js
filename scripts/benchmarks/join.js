@@ -7,7 +7,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { parseCsvLine } from './csv.js';
 
@@ -21,44 +21,46 @@ const summary = { model: 'gemma4:31b-cloud', depth: 3, checks: 2, rows: [] };
 const benchCounts = {};
 const seen = new Set();
 const out = fs.openSync(outCsv, 'w');
-fs.writeSync(out, header);
+try {
+  fs.writeSync(out, header);
 
-for (const name of ['results_aime2024.csv', 'results_aime.csv', 'results_gsm8k.csv', 'results_math500.csv']) {
-  const p = path.join(root, name);
-  if (!fs.existsSync(p)) continue;
-  const lines = fs.readFileSync(p, 'utf-8').split('\n').filter(Boolean);
-  // bench comes from the row's first column when present — the filename is
-  // only a fallback ('results_aime.csv' -> 'aime2024')
-  const fileBench = path.basename(p, '.csv').replace(/^results_/, '').replace(/^aime$/, 'aime2024');
-  let bench = fileBench;
-  const parsed = lines.slice(1).map(parseCsvLine);
-  if (parsed.length && parsed[0][0] && parsed[0][0] !== 'bench') bench = parsed[0][0];
-  if (seen.has(bench)) continue;
-  seen.add(bench);
+  for (const name of ['results_aime2024.csv', 'results_aime.csv', 'results_gsm8k.csv', 'results_math500.csv']) {
+    const p = path.join(root, name);
+    if (!fs.existsSync(p)) continue;
+    const lines = fs.readFileSync(p, 'utf-8').split('\n').filter(Boolean);
+    // bench comes from the row's first column when present — the filename is
+    // only a fallback ('results_aime.csv' -> 'aime2024')
+    const fileBench = path.basename(p, '.csv').replace(/^results_/, '').replace(/^aime$/, 'aime2024');
+    let bench = fileBench;
+    const parsed = lines.slice(1).map(parseCsvLine);
+    if (parsed.length && parsed[0][0] && parsed[0][0] !== 'bench') bench = parsed[0][0];
+    if (seen.has(bench)) continue;
+    seen.add(bench);
 
-  let pN = 0, dN = 0, n = 0;
-  for (let i = 1; i < lines.length; i++) {
-    const cells = parsed[i - 1];
-    if (cells.length < 2 || !cells[0] || cells[0] === 'bench') continue;
-    fs.writeSync(out, lines[i] + '\n');
-    const plainOk = parseInt(cells[4], 10) || 0;
-    const dtOk = parseInt(cells[6], 10) || 0;
-    pN += plainOk;
-    dN += dtOk;
-    n++;
+    let pN = 0, dN = 0, n = 0;
+    for (let i = 1; i < lines.length; i++) {
+      const cells = parsed[i - 1];
+      if (cells.length < 2 || !cells[0] || cells[0] === 'bench') continue;
+      fs.writeSync(out, lines[i] + '\n');
+      const plainOk = parseInt(cells[4], 10) || 0;
+      const dtOk = parseInt(cells[6], 10) || 0;
+      pN += plainOk;
+      dN += dtOk;
+      n++;
+    }
+    if (!n) continue;
+    summary.rows.push({
+      bench,
+      total: n,
+      plain: pN / n,
+      dt: dN / n,
+      delta: dN / n - pN / n,
+    });
+    benchCounts[bench] = n;
   }
-  if (!n) continue;
-  summary.rows.push({
-    bench,
-    total: n,
-    plain: pN / n,
-    dt: dN / n,
-    delta: dN / n - pN / n,
-  });
-  benchCounts[bench] = n;
+} finally {
+  fs.closeSync(out);
 }
-
-fs.closeSync(out);
 
 if (!summary.rows.length) {
   console.error('no per-bench csv files found');
@@ -73,7 +75,7 @@ console.log('wrote', path.join(root, 'results.summary.json'));
 
 // regenerate the README table
 try {
-  execSync(`node "${path.join(__dirname, 'gen_readme_table.js')}" "${outCsv}"`, { stdio: 'inherit' });
+  execFileSync(process.execPath, [path.join(__dirname, 'gen_readme_table.js'), outCsv], { stdio: 'inherit' });
 } catch (e) {
   console.error('table gen failed:', e.message);
 }

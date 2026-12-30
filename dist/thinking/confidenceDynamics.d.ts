@@ -11,11 +11,13 @@ export interface ConfidenceMetrics {
     tokenCount: number;
     meanConf: number;
     lowestGroupConf: number;
+    bottom10GroupConf?: number;
     tailConf: number;
     consilience: number;
     groupSize: number;
     earlyAbort: boolean;
     abortAt: number | null;
+    confScale?: 'deepconf' | 'probability';
 }
 export interface TrajectoryOptions {
     groupSize?: number;

@@ -1,12 +1,25 @@
-// providers/index.ts
-// @ts-nocheck — large pre-existing surface, runtime-tested, full type coverage deferred.
+// @ts-nocheck — optional bard-ai dynamic import and loose provider SDK shapes
+import crypto from 'node:crypto';
 import { Ollama } from 'ollama';
+import { assertPublicUrl } from '../internet/netGuard.js';
 const def = {
     ollama: 'http://localhost:11434',
-    lmstudio: 'http://localhost:1234'
+    lmstudio: 'http://localhost:1234',
 };
-// cloud-tier calls can hang forever with no timeout — wrap fetch so the abort
-// timer lives until the response body is fully consumed, not just the headers
+const MAX_SSE_LINE_BYTES = 2 * 1024 * 1024;
+const MAX_ERR_BYTES = 4096;
+const CLAUDE_THINK_PRESETS = {
+    low: 1024,
+    minimal: 1024,
+    medium: 4096,
+    med: 4096,
+    default: 4096,
+    high: 8192,
+    xhigh: 12288,
+    ultracode: 12288,
+    max: 16384,
+    highest: 16384,
+};
 function makeTimeoutFetch(timeoutMs, outerSignal) {
     return (async (input, init) => {
         const ctrl = new AbortController();
@@ -17,16 +30,16 @@ function makeTimeoutFetch(timeoutMs, outerSignal) {
         if (outerSignal)
             signals.push(outerSignal);
         const relayAbort = () => ctrl.abort();
-        for (const s of signals) {
-            if (s.aborted)
+        for (let i = 0; i < signals.length; i++) {
+            if (signals[i].aborted)
                 ctrl.abort();
             else
-                s.addEventListener('abort', relayAbort, { once: true });
+                signals[i].addEventListener('abort', relayAbort, { once: true });
         }
         const cleanup = () => {
             clearTimeout(timer);
-            for (const s of signals)
-                s.removeEventListener('abort', relayAbort);
+            for (let i = 0; i < signals.length; i++)
+                signals[i].removeEventListener('abort', relayAbort);
         };
         let response;
         try {
@@ -49,9 +62,8 @@ function makeTimeoutFetch(timeoutMs, outerSignal) {
                         cleanup();
                         controller.close();
                     }
-                    else {
+                    else
                         controller.enqueue(value);
-                    }
                 }
                 catch (err) {
                     cleanup();
@@ -61,24 +73,19 @@ function makeTimeoutFetch(timeoutMs, outerSignal) {
             cancel(reason) {
                 cleanup();
                 return reader.cancel(reason).catch(() => { });
-            }
+            },
         });
         const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
         try {
             Object.defineProperty(wrapped, 'url', { value: response.url });
             Object.defineProperty(wrapped, 'redirected', { value: response.redirected });
         }
-        catch { /* metadata is best-effort */ }
+        catch { }
         return wrapped;
     });
 }
-// one client per host|key — the old code rebuilt new Ollama(...) on every
-// retry attempt, which drops keep-alive/agent pooling each time. apiKeys
-// rotate so the cache is LRU-capped (oldest evicted on insert).
 const OLLAMA_CLIENT_CACHE_MAX = 32;
 const _ollamaClientCache = new Map();
-// every non-ollama adapter calls raw fetch — give it the same hang-guard the
-// ollama wrapper has (HTTP_TIMEOUT_MS, 5 min default)
 const httpFetch = makeTimeoutFetch(Number(process.env.HTTP_TIMEOUT_MS) || 300_000);
 function _storeOllamaClient(key, client) {
     _ollamaClientCache.delete(key);
@@ -90,12 +97,56 @@ function _storeOllamaClient(key, client) {
         _ollamaClientCache.delete(oldest.value);
     }
 }
+function redactSecretSnippet(text) {
+    return text
+        .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
+        .replace(/\b(?:sk|ghp|gho|AKIA)[A-Za-z0-9_-]{12,}\b/g, '[redacted]')
+        .slice(0, 512);
+}
+async function readErrorCapped(response) {
+    if (!response.body) {
+        try {
+            return redactSecretSnippet(await response.text());
+        }
+        catch {
+            return '';
+        }
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            total += value.byteLength;
+            chunks.push(value.subarray(0, Math.max(0, MAX_ERR_BYTES - (total - value.byteLength))));
+            if (total >= MAX_ERR_BYTES) {
+                await reader.cancel().catch(() => { });
+                break;
+            }
+        }
+        return redactSecretSnippet(Buffer.concat(chunks).toString('utf8'));
+    }
+    catch {
+        await reader.cancel().catch(() => { });
+        return '';
+    }
+}
+async function checkedUrl(url, blockPrivate) {
+    if (blockPrivate)
+        await assertPublicUrl(url);
+    return url;
+}
 function buildOllamaClient(opts, apiKey) {
     const host = (opts.host || process.env.OLLAMA_HOST || def.ollama).replace(/\/api\/?$/, '').replace(/\/+$/, '') || undefined;
     const hdrs = { ...(opts.headers || {}) };
     if (apiKey)
         hdrs.Authorization = `Bearer ${apiKey}`;
-    const ck = `${host}|${apiKey || ''}|${Object.entries(hdrs).map(([k, v]) => k + '=' + v).join(',')}`;
+    const sortedHdrs = Object.entries(hdrs).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => k + '=' + v).join(',');
+    // hash credential-bearing cache key so plaintext tokens stay out of map keys
+    const ck = crypto.createHash('sha256').update(`${host || ''}|${apiKey || ''}|${sortedHdrs}`).digest('hex');
     const hit = _ollamaClientCache.get(ck);
     if (hit) {
         _storeOllamaClient(ck, hit);
@@ -111,17 +162,13 @@ function buildOllamaClient(opts, apiKey) {
     const ollamaClient = new Ollama(cfg);
     const client = {
         async chat(params) {
-            const { model, messages, stream, options, think, format, keep_alive: keep, onChunk, ollamaOutput, logprobs, top_logprobs, signal } = params;
+            const { model, messages, stream, options, think, format, keep_alive: keep, onChunk, onLogprob, ollamaOutput, logprobs, top_logprobs, signal } = params;
+            if (opts.blockPrivateIps && host)
+                await assertPublicUrl(host);
             const t0 = Date.now();
-            // ollama's API wants raw base64 in images[], not data URIs — strip the
-            // prefix so vision models accept the payload
-            const ollamaMessages = (messages || []).map(m => {
-                if (Array.isArray(m.images) && m.images.length) {
-                    return { ...m, images: m.images.map(img => String(img).replace(/^data:[^;]+;base64,/, '')) };
-                }
-                return m;
-            });
-            // callers pass logprobs top-level or inside options; ollama wants them on the request root
+            const ollamaMessages = (messages || []).map((m) => Array.isArray(m.images) && m.images.length
+                ? { ...m, images: m.images.map((img) => String(img).replace(/^data:[^;]+;base64,/, '')) }
+                : m);
             const { logprobs: optLogprobs, top_logprobs: optTopLogprobs, ...samplingOptions } = (options || {});
             const topLp = top_logprobs ?? (typeof optTopLogprobs === 'number' ? optTopLogprobs : undefined);
             const wantLogprobs = (logprobs ?? optLogprobs) ?? (topLp != null ? true : undefined);
@@ -134,21 +181,22 @@ function buildOllamaClient(opts, apiKey) {
                 ...(format !== undefined && { format }),
                 ...(wantLogprobs !== undefined && { logprobs: wantLogprobs }),
                 ...(topLp != null && { top_logprobs: topLp }),
-                // default keep_alive holds the model resident between the probe /
-                // check / revision rounds — cloud models ignore it, so only locals.
-                // both ':cloud' tags and '-cloud' suffixes name cloud models
-                keep_alive: keep ?? (/[-:]cloud$/i.test(String(model)) ? undefined : '30m')
+                keep_alive: keep ?? (/[-:]cloud$/i.test(String(model)) ? undefined : '30m'),
             };
             _stripUndefined(chatOpts);
-            // signal calls get a throwaway client so the cached one stays signal-free
             const activeClient = signal
                 ? new Ollama({ ...cfg, fetch: makeTimeoutFetch(timeoutMs, signal) })
                 : ollamaClient;
-            if (stream && typeof onChunk === 'function') {
+            const emitStream = stream && (typeof onChunk === 'function' || typeof onLogprob === 'function');
+            if (emitStream) {
                 const response = await activeClient.chat({ ...chatOpts, stream: true });
-                let text = '', thinking = '';
-                let thinkingStarted = false, thinkingEnded = false;
-                let promptTokens = null, responseTokens = null, latencyMs = null;
+                let text = '';
+                let thinking = '';
+                let thinkingStarted = false;
+                let thinkingEnded = false;
+                let promptTokens = null;
+                let responseTokens = null;
+                let latencyMs = null;
                 const streamLogprobs = [];
                 for await (const part of response) {
                     const th = part?.message?.thinking || '';
@@ -163,62 +211,75 @@ function buildOllamaClient(opts, apiKey) {
                     }
                     if (part?.logprobs) {
                         const lp = _normalizeLogprobs(part.logprobs);
-                        if (lp)
+                        if (lp) {
                             streamLogprobs.push(...lp);
-                    }
-                    if (ollamaOutput) {
-                        if (th && !thinkingStarted) {
-                            onChunk('<think>\n', { kind: 'content' });
-                            thinkingStarted = true;
+                            if (typeof onLogprob === 'function')
+                                onLogprob(lp);
                         }
-                        if (th)
-                            onChunk(th, { kind: 'content' });
-                        if (ct && thinkingStarted && !thinkingEnded) {
-                            onChunk('\n</think>\n\n', { kind: 'content' });
-                            thinkingEnded = true;
-                        }
-                        if (ct)
-                            onChunk(ct, { kind: 'content' });
                     }
-                    else {
-                        if (th)
-                            onChunk(th, { kind: 'thinking' });
-                        if (ct)
-                            onChunk(ct, { kind: 'content' });
+                    if (typeof onChunk === 'function') {
+                        if (ollamaOutput) {
+                            if (th && !thinkingStarted) {
+                                onChunk('<think>\n', { kind: 'content' });
+                                thinkingStarted = true;
+                            }
+                            if (th)
+                                onChunk(th, { kind: 'content' });
+                            if (ct && thinkingStarted && !thinkingEnded) {
+                                onChunk('\n</think>\n\n', { kind: 'content' });
+                                thinkingEnded = true;
+                            }
+                            if (ct)
+                                onChunk(ct, { kind: 'content' });
+                        }
+                        else {
+                            if (th)
+                                onChunk(th, { kind: 'thinking' });
+                            if (ct)
+                                onChunk(ct, { kind: 'content' });
+                        }
                     }
                     if (th)
                         thinking += th;
                     if (ct)
                         text += ct;
                 }
-                if (ollamaOutput && thinkingStarted && !thinkingEnded)
+                if (typeof onChunk === 'function' && ollamaOutput && thinkingStarted && !thinkingEnded)
                     onChunk('\n</think>\n\n', { kind: 'content' });
                 return { content: _stripThink(text), thinking: _stripThink(thinking), promptTokens: promptTokens ?? null, responseTokens: responseTokens ?? null, latencyMs: latencyMs ?? (Date.now() - t0), logprobs: streamLogprobs.length ? streamLogprobs : null };
             }
-            else {
-                const r = await activeClient.chat({ ...chatOpts, stream: false });
-                const ct = r?.message?.content || '';
-                const th = r?.message?.thinking || '';
-                if (stream && typeof onChunk === 'function') {
-                    if (ollamaOutput) {
-                        if (th)
-                            onChunk(`<think>\n${th}\n</think>\n\n`, { kind: 'content' });
-                        if (ct)
-                            onChunk(ct, { kind: 'content' });
-                    }
-                    else {
-                        if (th)
-                            onChunk(th, { kind: 'thinking' });
-                        if (ct)
-                            onChunk(ct, { kind: 'content' });
-                    }
+            const r = await activeClient.chat({ ...chatOpts, stream: false });
+            const ct = r?.message?.content || '';
+            const th = r?.message?.thinking || '';
+            const nlp = _normalizeLogprobs(r?.logprobs);
+            if (nlp && typeof onLogprob === 'function')
+                onLogprob(nlp);
+            if (stream && typeof onChunk === 'function') {
+                if (ollamaOutput) {
+                    if (th)
+                        onChunk(`<think>\n${th}\n</think>\n\n`, { kind: 'content' });
+                    if (ct)
+                        onChunk(ct, { kind: 'content' });
                 }
-                return { content: _stripThink(ct), thinking: _stripThink(th), promptTokens: r?.prompt_eval_count ?? null, responseTokens: r?.eval_count ?? null, latencyMs: r?.total_duration != null ? r.total_duration / 1e6 : (Date.now() - t0), logprobs: _normalizeLogprobs(r?.logprobs) };
+                else {
+                    if (th)
+                        onChunk(th, { kind: 'thinking' });
+                    if (ct)
+                        onChunk(ct, { kind: 'content' });
+                }
             }
-        }
+            return { content: _stripThink(ct), thinking: _stripThink(th), promptTokens: r?.prompt_eval_count ?? null, responseTokens: r?.eval_count ?? null, latencyMs: r?.total_duration != null ? r.total_duration / 1e6 : (Date.now() - t0), logprobs: nlp };
+        },
     };
     _storeOllamaClient(ck, client);
     return client;
+}
+function _resolveMaxTokens(max, options) {
+    const raw = options?.max_tokens ?? max ?? options?.num_predict;
+    if (raw == null)
+        return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
 }
 function buildOpenAICompatClient(opts, apiKey) {
     const baseUrl = (opts.baseUrl || opts.host || 'https://api.openai.com/v1').replace(/\/+$/, '');
@@ -226,54 +287,50 @@ function buildOpenAICompatClient(opts, apiKey) {
     const streamUsage = opts.streamUsage !== false;
     return {
         async chat(params) {
-            const { model, messages, stream, options, max_tokens: max, onChunk, logprobs, top_logprobs, signal } = params;
+            const { model, messages, stream, options, max_tokens: max, onChunk, onLogprob, logprobs, top_logprobs, signal } = params;
             const t0 = Date.now();
             const topLp = top_logprobs ?? (typeof options?.top_logprobs === 'number' ? options.top_logprobs : undefined);
             const wantLogprobs = (logprobs ?? options?.logprobs) ?? (topLp != null ? true : undefined);
+            const maxTokens = _resolveMaxTokens(max, options);
             const body = {
                 model,
                 messages: _convertMessagesToOpenAI(messages),
                 stream: stream ?? false,
                 temperature: options?.temperature,
                 top_p: options?.top_p,
-                ...(max != null && { max_tokens: max }),
-                ...(options?.max_tokens != null && { max_tokens: options.max_tokens }),
+                ...(maxTokens != null && { max_tokens: maxTokens }),
                 ...(wantLogprobs !== undefined && { logprobs: wantLogprobs }),
-                ...(topLp != null && { top_logprobs: topLp })
+                ...(topLp != null && { top_logprobs: topLp }),
             };
             _stripUndefined(body);
-            const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}`, ...(opts.headers || {}) };
-            if (stream && typeof onChunk === 'function') {
+            const url = await checkedUrl(`${baseUrl}/chat/completions`, opts.blockPrivateIps);
+            const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, ...(opts.headers || {}) };
+            if (stream && (typeof onChunk === 'function' || typeof onLogprob === 'function')) {
                 const streamBody = { ...body, stream: true, ...(streamUsage && { stream_options: { include_usage: true } }) };
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(streamBody), signal });
-                if (!response.ok) {
-                    const txt = await response.text();
-                    throw new Error(`${response.status} ${response.statusText}: ${txt}`);
-                }
-                return _readOpenAIStream(response, onChunk, t0);
+                const response = await httpFetch(url, { method: 'POST', headers, body: JSON.stringify(streamBody), signal });
+                if (!response.ok)
+                    throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
+                return _readOpenAIStream(response, onChunk ?? null, t0, onLogprob ?? null);
             }
-            else {
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
-                if (!response.ok) {
-                    const txt = await response.text();
-                    throw new Error(`${response.status} ${response.statusText}: ${txt}`);
-                }
-                const data = await response.json();
-                const choice = data.choices?.[0];
-                const message = choice?.message || {};
-                const content = message.content || '';
-                const thinking = message.reasoning_content || message.reasoning || '';
-                const usage = _readUsage(data.usage);
-                return {
-                    content: _stripThink(content),
-                    thinking: _stripThink(thinking),
-                    promptTokens: usage.prompt,
-                    responseTokens: usage.completion,
-                    latencyMs: Date.now() - t0,
-                    logprobs: _choiceLogprobs(choice)
-                };
-            }
-        }
+            const response = await httpFetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
+            if (!response.ok)
+                throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
+            const data = await response.json();
+            const choice = data.choices?.[0];
+            const message = choice?.message || {};
+            const usage = _readUsage(data.usage);
+            const clp = _choiceLogprobs(choice);
+            if (clp && typeof onLogprob === 'function')
+                onLogprob(clp);
+            return {
+                content: _stripThink(message.content || ''),
+                thinking: _stripThink(message.reasoning_content || message.reasoning || ''),
+                promptTokens: usage.prompt,
+                responseTokens: usage.completion,
+                latencyMs: Date.now() - t0,
+                logprobs: clp,
+            };
+        },
     };
 }
 function buildCustomClient(opts, apiKey) {
@@ -282,60 +339,54 @@ function buildCustomClient(opts, apiKey) {
     const streamUsage = opts.streamUsage !== false;
     return {
         async chat(params) {
-            const { model, messages, stream, options, max_tokens: max, think, onChunk, logprobs, top_logprobs, signal } = params;
+            const { model, messages, stream, options, max_tokens: max, think, onChunk, onLogprob, logprobs, top_logprobs, signal } = params;
             const t0 = Date.now();
             const topLp = top_logprobs ?? (typeof options?.top_logprobs === 'number' ? options.top_logprobs : undefined);
             const wantLogprobs = (logprobs ?? options?.logprobs) ?? (topLp != null ? true : undefined);
+            const maxTokens = _resolveMaxTokens(max, options);
             const body = {
                 model,
                 messages: _convertMessagesToOpenAI(messages),
                 stream: stream ?? false,
                 temperature: options?.temperature,
                 top_p: options?.top_p,
-                ...(max != null && { max_tokens: max }),
-                ...(options?.max_tokens != null && { max_tokens: options.max_tokens }),
+                ...(maxTokens != null && { max_tokens: maxTokens }),
                 ...(wantLogprobs !== undefined && { logprobs: wantLogprobs }),
                 ...(topLp != null && { top_logprobs: topLp }),
                 thinking: think ? (options?.thinkingLevel || 'low') : 'off',
-                grounding: options?.grounding === true
+                grounding: options?.grounding === true,
             };
             _stripUndefined(body);
-            const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}`, ...(opts.headers || {}) };
-            if (stream && typeof onChunk === 'function') {
+            const url = await checkedUrl(`${baseUrl}/chat/completions`, opts.blockPrivateIps);
+            const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, ...(opts.headers || {}) };
+            if (stream && (typeof onChunk === 'function' || typeof onLogprob === 'function')) {
                 const streamBody = { ...body, stream: true, ...(streamUsage && { stream_options: { include_usage: true } }) };
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(streamBody), signal });
-                if (!response.ok) {
-                    const txt = await response.text();
-                    throw new Error(`${response.status} ${response.statusText}: ${txt}`);
-                }
-                return _readCustomStream(response, onChunk, t0);
+                const response = await httpFetch(url, { method: 'POST', headers, body: JSON.stringify(streamBody), signal });
+                if (!response.ok)
+                    throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
+                return _readCustomStream(response, onChunk ?? null, t0, onLogprob ?? null);
             }
-            else {
-                const response = await httpFetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
-                if (!response.ok) {
-                    const txt = await response.text();
-                    throw new Error(`${response.status} ${response.statusText}: ${txt}`);
-                }
-                const data = await response.json();
-                const choice = data.choices?.[0];
-                const message = choice?.message || {};
-                const content = message.content || '';
-                const thinking = message.thinking || message.reasoning_content || message.reasoning || '';
-                const usage = _readUsage(data.usage);
-                return {
-                    content: _stripThink(content),
-                    thinking: _stripThink(thinking),
-                    promptTokens: usage.prompt,
-                    responseTokens: usage.completion,
-                    latencyMs: Date.now() - t0,
-                    logprobs: _choiceLogprobs(choice)
-                };
-            }
-        }
+            const response = await httpFetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
+            if (!response.ok)
+                throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
+            const data = await response.json();
+            const choice = data.choices?.[0];
+            const message = choice?.message || {};
+            const usage = _readUsage(data.usage);
+            const clp = _choiceLogprobs(choice);
+            if (clp && typeof onLogprob === 'function')
+                onLogprob(clp);
+            return {
+                content: _stripThink(message.content || ''),
+                thinking: _stripThink(message.thinking || message.reasoning_content || message.reasoning || ''),
+                promptTokens: usage.prompt,
+                responseTokens: usage.completion,
+                latencyMs: Date.now() - t0,
+                logprobs: clp,
+            };
+        },
     };
 }
-// anthropic requires 1024 <= budget_tokens < max_tokens; string levels map to
-// fixed budgets and explicit "off" spellings disable thinking entirely
 function _claudeThinkBudget(think, maxTokens) {
     if (!think)
         return null;
@@ -344,8 +395,7 @@ function _claudeThinkBudget(think, maxTokens) {
         const level = think.trim().toLowerCase();
         if (!level || level === 'false' || level === 'off' || level === 'no' || level === 'none' || level === '0' || level === 'disabled')
             return null;
-        const preset = { low: 1024, minimal: 1024, medium: 4096, med: 4096, default: 4096, high: 8192, max: 16384, highest: 16384 };
-        desired = preset[level] ?? 8000;
+        desired = Object.hasOwn(CLAUDE_THINK_PRESETS, level) ? CLAUDE_THINK_PRESETS[level] : 8000;
     }
     if (!Number.isFinite(maxTokens) || maxTokens <= 1024)
         return null;
@@ -359,10 +409,9 @@ function buildClaudeClient(opts, apiKey) {
         async chat(params) {
             const { model, messages, stream, options, max_tokens: max, think, onChunk, signal } = params;
             const t0 = Date.now();
-            const systemMsgs = messages.filter(m => m.role === 'system');
-            const conversationMsgs = messages.filter(m => m.role !== 'system');
-            const systemText = systemMsgs.map(m => m.content).join('\n\n').trim();
-            const rawMax = Number(max ?? options?.max_tokens ?? 8192);
+            const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n').trim();
+            const conversationMsgs = messages.filter((m) => m.role !== 'system');
+            const rawMax = Number(max ?? options?.max_tokens ?? options?.num_predict ?? 8192);
             const maxTokens = Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : 8192;
             const thinkBudget = _claudeThinkBudget(think, maxTokens);
             const body = {
@@ -370,48 +419,41 @@ function buildClaudeClient(opts, apiKey) {
                 messages: _convertMessagesToClaude(conversationMsgs),
                 max_tokens: maxTokens,
                 stream: stream ?? false,
-                // extended thinking only allows temperature 1 / top_p 0.95, so omit the sampling overrides
                 ...(thinkBudget == null && { temperature: options?.temperature, top_p: options?.top_p }),
                 ...(systemText && { system: systemText }),
-                ...(thinkBudget != null && { thinking: { type: 'enabled', budget_tokens: thinkBudget } })
+                ...(thinkBudget != null && { thinking: { type: 'enabled', budget_tokens: thinkBudget } }),
             };
             _stripUndefined(body);
+            const url = await checkedUrl(`${baseUrl}/v1/messages`, opts.blockPrivateIps);
             const headers = { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': version, ...(opts.headers || {}) };
             if (stream && typeof onChunk === 'function') {
-                const response = await httpFetch(`${baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: true }), signal });
-                if (!response.ok) {
-                    const txt = await response.text();
-                    throw new Error(`${response.status} ${response.statusText}: ${txt}`);
-                }
+                const response = await httpFetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: true }), signal });
+                if (!response.ok)
+                    throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
                 return _readClaudeStream(response, onChunk, t0);
             }
-            else {
-                const response = await httpFetch(`${baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
-                if (!response.ok) {
-                    const txt = await response.text();
-                    throw new Error(`${response.status} ${response.statusText}: ${txt}`);
-                }
-                const data = await response.json();
-                const textBlock = data.content?.find((b) => b.type === 'text');
-                const thinkBlock = data.content?.find((b) => b.type === 'thinking');
-                const usage = _readUsage(data.usage);
-                return {
-                    content: _stripThink(textBlock?.text || ''),
-                    thinking: _stripThink(thinkBlock?.thinking || ''),
-                    promptTokens: usage.prompt,
-                    responseTokens: usage.completion,
-                    latencyMs: Date.now() - t0,
-                    logprobs: null
-                };
-            }
-        }
+            const response = await httpFetch(url, { method: 'POST', headers, body: JSON.stringify({ ...body, stream: false }), signal });
+            if (!response.ok)
+                throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
+            const data = await response.json();
+            const blocks = Array.isArray(data.content) ? data.content : [];
+            const textOut = blocks.filter((b) => b?.type === 'text').map((b) => b.text || '').join('');
+            const thinkOut = blocks.filter((b) => b?.type === 'thinking').map((b) => b.thinking || '').join('');
+            const usage = _readUsage(data.usage);
+            return {
+                content: _stripThink(textOut),
+                thinking: _stripThink(thinkOut),
+                promptTokens: usage.prompt,
+                responseTokens: usage.completion,
+                latencyMs: Date.now() - t0,
+                logprobs: null,
+            };
+        },
     };
 }
 function buildGeminiClient(opts, apiKey) {
     const key = apiKey || opts.apiKey || process.env.GEMINI_API_KEY || '';
-    const baseUrl = 'https://generativelanguage.googleapis.com/v1beta/openai';
-    // gemini's openai-compat endpoint rejects unknown body fields, so no stream_options
-    return buildOpenAICompatClient({ ...opts, baseUrl, apiKey: key, streamUsage: opts.streamUsage ?? false }, key);
+    return buildOpenAICompatClient({ ...opts, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', apiKey: key, streamUsage: opts.streamUsage ?? false }, key);
 }
 function buildGeminiWebClient(opts, apiKey) {
     const cookie = apiKey || opts.apiKey || process.env.GEMINI_WEB_COOKIE || '';
@@ -427,38 +469,83 @@ function buildGeminiWebClient(opts, apiKey) {
                     geminiInstance = new Bard(cookie);
                 }
                 catch {
-                    throw new Error('bard-ai not found. Please install it using: npm install bard-ai');
+                    throw new Error('bard-ai not found. Install it with: npm install bard-ai');
                 }
             }
             let promptText = '';
-            for (const m of messages) {
-                if (m.role === 'system')
-                    promptText += `[SYSTEM INSTRUCTIONS]\n${m.content}\n\n`;
-                else
-                    promptText += `[${m.role.toUpperCase()}]\n${m.content}\n\n`;
+            for (let i = 0; i < messages.length; i++) {
+                const m = messages[i];
+                promptText += m.role === 'system'
+                    ? `[SYSTEM INSTRUCTIONS]\n${m.content}\n\n`
+                    : `[${m.role.toUpperCase()}]\n${m.content}\n\n`;
             }
             const responseText = await geminiInstance.ask(promptText.trim());
             if (stream && typeof onChunk === 'function')
                 onChunk(responseText, { kind: 'content' });
             return { content: _stripThink(responseText), thinking: '', latencyMs: Date.now() - t0, logprobs: null };
-        }
+        },
     };
 }
+// perplexity retired sonar chat completions on 2026-09-27; useAgentApi targets /v1/agent while keeping legacy default for older mocks
 function buildPerplexityClient(opts, apiKey) {
     const key = apiKey || opts.apiKey || process.env.PERPLEXITY_API_KEY || '';
-    const baseUrl = opts.baseUrl || 'https://api.perplexity.ai';
-    // perplexity is strict about request fields — usage is parsed when it arrives anyway
-    return buildOpenAICompatClient({ ...opts, baseUrl, apiKey: key, streamUsage: opts.streamUsage ?? false }, key);
+    const baseUrl = (opts.baseUrl || 'https://api.perplexity.ai').replace(/\/+$/, '');
+    if (!opts.useAgentApi) {
+        return buildOpenAICompatClient({ ...opts, baseUrl, apiKey: key, streamUsage: opts.streamUsage ?? false }, key);
+    }
+    return {
+        async chat(params) {
+            const { model, messages, stream, options, onChunk, signal } = params;
+            const t0 = Date.now();
+            const instructions = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n').trim();
+            const input = messages.filter((m) => m.role !== 'system').map((m) => `${m.role}: ${m.content}`).join('\n\n');
+            const rawModel = String(model || 'perplexity/sonar');
+            const mappedModel = rawModel.includes('/') ? rawModel : `perplexity/${rawModel}`;
+            const body = {
+                model: mappedModel,
+                input,
+                tools: [{ type: 'web_search' }],
+                ...(instructions && { instructions }),
+                ...(options?.effort && { effort: options.effort }),
+            };
+            const url = await checkedUrl(`${baseUrl}/v1/agent`, opts.blockPrivateIps);
+            const response = await httpFetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, ...(opts.headers || {}) },
+                body: JSON.stringify(body),
+                signal,
+            });
+            if (!response.ok)
+                throw new Error(`${response.status} ${response.statusText}: ${await readErrorCapped(response)}`);
+            const data = await response.json();
+            let text = typeof data.output_text === 'string' ? data.output_text : '';
+            if (!text && Array.isArray(data.output)) {
+                const parts = [];
+                for (let i = 0; i < data.output.length; i++) {
+                    const content = data.output[i]?.content;
+                    if (!Array.isArray(content))
+                        continue;
+                    for (let j = 0; j < content.length; j++) {
+                        if (typeof content[j]?.text === 'string')
+                            parts.push(content[j].text);
+                    }
+                }
+                text = parts.join('');
+            }
+            if (stream && typeof onChunk === 'function' && text)
+                onChunk(text, { kind: 'content' });
+            const usage = _readUsage(data.usage);
+            return { content: _stripThink(text), thinking: '', promptTokens: usage.prompt, responseTokens: usage.completion, latencyMs: Date.now() - t0, logprobs: null };
+        },
+    };
 }
 function buildGrokClient(opts, apiKey) {
     const key = apiKey || opts.apiKey || process.env.XAI_API_KEY || '';
-    const baseUrl = opts.baseUrl || 'https://api.x.ai/v1';
-    return buildOpenAICompatClient({ ...opts, baseUrl, apiKey: key }, key);
+    return buildOpenAICompatClient({ ...opts, baseUrl: opts.baseUrl || 'https://api.x.ai/v1', apiKey: key }, key);
 }
 function buildLMStudioClient(opts, apiKey) {
     const baseUrl = (opts.baseUrl || opts.host || def.lmstudio + '/v1').replace(/\/+$/, '');
-    const key = apiKey || opts.apiKey || 'lm-studio';
-    return buildOpenAICompatClient({ ...opts, baseUrl, apiKey: key }, key);
+    return buildOpenAICompatClient({ ...opts, baseUrl, apiKey: apiKey || opts.apiKey || 'lm-studio' }, apiKey || opts.apiKey || 'lm-studio');
 }
 function buildProviderClient(opts = {}, apiKey = null) {
     const provider = (opts.provider || 'ollama').toLowerCase();
@@ -509,7 +596,7 @@ function _readUsage(usage) {
         return { prompt: null, completion: null };
     return {
         prompt: _numOrNull(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokens),
-        completion: _numOrNull(usage.completion_tokens ?? usage.output_tokens ?? usage.completionTokens)
+        completion: _numOrNull(usage.completion_tokens ?? usage.output_tokens ?? usage.completionTokens),
     };
 }
 function _normalizeLogprobs(raw) {
@@ -517,7 +604,8 @@ function _normalizeLogprobs(raw) {
     if (!list || !list.length)
         return null;
     const out = [];
-    for (const item of list) {
+    for (let i = 0; i < list.length; i++) {
+        const item = list[i];
         if (!item || typeof item !== 'object')
             continue;
         const token = typeof item.token === 'string' ? item.token : '';
@@ -525,92 +613,93 @@ function _normalizeLogprobs(raw) {
         if (!token || !Number.isFinite(logprob))
             continue;
         const topRaw = Array.isArray(item.top_logprobs) ? item.top_logprobs : (Array.isArray(item.topLogprobs) ? item.topLogprobs : null);
-        const top = topRaw ? topRaw.flatMap((t) => {
-            if (!t || typeof t !== 'object')
-                return [];
-            const tk = typeof t.token === 'string' ? t.token : '';
-            const lp = Number(t.logprob);
-            return tk && Number.isFinite(lp) ? [{ token: tk, logprob: lp }] : [];
-        }) : undefined;
+        const top = topRaw
+            ? topRaw.flatMap((t) => {
+                if (!t || typeof t !== 'object')
+                    return [];
+                const tk = typeof t.token === 'string' ? t.token : '';
+                const lp = Number(t.logprob);
+                return tk && Number.isFinite(lp) ? [{ token: tk, logprob: lp }] : [];
+            })
+            : undefined;
         out.push(top && top.length ? { token, logprob, top_logprobs: top } : { token, logprob });
     }
     return out.length ? out : null;
 }
 function _choiceLogprobs(choice) {
-    const lp = choice?.logprobs;
-    if (!lp)
-        return null;
-    return _normalizeLogprobs(lp);
+    return choice?.logprobs ? _normalizeLogprobs(choice.logprobs) : null;
 }
 function _convertMessagesToOpenAI(messages) {
-    return messages.map(m => {
-        if (Array.isArray(m.images) && m.images.length > 0) {
-            return {
-                role: m.role,
-                content: [
-                    { type: 'text', text: m.content || '' },
-                    ...m.images.map(img => ({ type: 'image_url', image_url: { url: img.startsWith('data:') ? img : `data:image/jpeg;base64,${img}` } }))
-                ]
-            };
+    return messages.map((m) => Array.isArray(m.images) && m.images.length > 0
+        ? {
+            role: m.role,
+            content: [
+                { type: 'text', text: m.content || '' },
+                ...m.images.map((img) => ({ type: 'image_url', image_url: { url: img.startsWith('data:') ? img : `data:image/jpeg;base64,${img}` } })),
+            ],
         }
-        return { role: m.role, content: m.content };
-    });
+        : { role: m.role, content: m.content });
 }
 function _convertMessagesToClaude(messages) {
-    return messages.map(m => {
-        if (Array.isArray(m.images) && m.images.length > 0) {
-            return {
-                role: m.role,
-                content: [
-                    ...m.images.map(img => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: img.replace(/^data:[^;]+;base64,/, '') } })),
-                    { type: 'text', text: m.content || '' }
-                ]
-            };
+    return messages.map((m) => Array.isArray(m.images) && m.images.length > 0
+        ? {
+            role: m.role,
+            content: [
+                ...m.images.map((img) => {
+                    const match = /^data:([^;]+);base64,/i.exec(img);
+                    const mediaType = match ? match[1].toLowerCase() : 'image/jpeg';
+                    return { type: 'image', source: { type: 'base64', media_type: mediaType, data: img.replace(/^data:[^;]+;base64,/i, '') } };
+                }),
+                { type: 'text', text: m.content || '' },
+            ],
         }
-        return { role: m.role, content: m.content };
-    });
+        : { role: m.role, content: m.content });
 }
-// shared SSE pump: keeps the decoder flush + final unterminated line, and
-// cancels the body on read errors so the timeout timer can release
 async function _readSSE(response, handle) {
+    if (!response.body)
+        return;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
     const feed = (line) => {
         const trimmed = line.trim();
-        if (!trimmed || trimmed === 'data: [DONE]')
+        if (!trimmed || !trimmed.startsWith('data:'))
             return;
-        if (!trimmed.startsWith('data: '))
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]')
             return;
         try {
-            handle(JSON.parse(trimmed.slice(6)));
+            handle(JSON.parse(payload));
         }
-        catch { /* malformed chunk */ }
+        catch { }
     };
     try {
-        while (true) {
+        for (;;) {
             const { done, value } = await reader.read();
             if (done)
                 break;
             buf += decoder.decode(value, { stream: true });
             const lines = buf.split('\n');
             buf = lines.pop() || '';
-            for (const line of lines)
-                feed(line);
+            if (buf.length > MAX_SSE_LINE_BYTES)
+                throw new Error('SSE line exceeded max buffer size');
+            for (let i = 0; i < lines.length; i++)
+                feed(lines[i]);
         }
         buf += decoder.decode();
-        for (const line of buf.split('\n'))
-            feed(line);
+        const rest = buf.split('\n');
+        for (let i = 0; i < rest.length; i++)
+            feed(rest[i]);
     }
     catch (err) {
         try {
             await reader.cancel();
         }
-        catch { /* already closed */ }
+        catch { }
         throw err;
     }
 }
-async function _readOpenAIStream(response, onChunk, startedAt) {
+async function _readOpenAIStream(response, onChunk, startedAt, onLogprob = null) {
     let text = '';
     let thinking = '';
     let promptTokens = null;
@@ -629,27 +718,25 @@ async function _readOpenAIStream(response, onChunk, startedAt) {
         const th = delta.reasoning_content || delta.reasoning || '';
         if (th) {
             thinking += th;
-            onChunk(th, { kind: 'thinking' });
+            if (typeof onChunk === 'function')
+                onChunk(th, { kind: 'thinking' });
         }
         const ct = delta.content || '';
         if (ct) {
             text += ct;
-            onChunk(ct, { kind: 'content' });
+            if (typeof onChunk === 'function')
+                onChunk(ct, { kind: 'content' });
         }
         const lp = _choiceLogprobs(choice);
-        if (lp)
+        if (lp) {
             streamLogprobs.push(...lp);
+            if (typeof onLogprob === 'function')
+                onLogprob(lp);
+        }
     });
-    return {
-        content: _stripThink(text),
-        thinking: _stripThink(thinking),
-        promptTokens,
-        responseTokens,
-        latencyMs: Date.now() - startedAt,
-        logprobs: streamLogprobs.length ? streamLogprobs : null
-    };
+    return { content: _stripThink(text), thinking: _stripThink(thinking), promptTokens, responseTokens, latencyMs: Date.now() - startedAt, logprobs: streamLogprobs.length ? streamLogprobs : null };
 }
-async function _readCustomStream(response, onChunk, startedAt) {
+async function _readCustomStream(response, onChunk, startedAt, onLogprob = null) {
     let text = '';
     let thinking = '';
     let promptTokens = null;
@@ -664,29 +751,27 @@ async function _readCustomStream(response, onChunk, startedAt) {
         const choice = json.choices?.[0];
         if (!choice)
             return;
-        const deltaObj = choice.delta || {};
-        const th = deltaObj.thinking || deltaObj.reasoning_content || deltaObj.reasoning || '';
+        const delta = choice.delta || {};
+        const th = delta.thinking || delta.reasoning_content || delta.reasoning || '';
         if (th) {
             thinking += th;
-            onChunk(th, { kind: 'thinking' });
+            if (typeof onChunk === 'function')
+                onChunk(th, { kind: 'thinking' });
         }
-        const ct = deltaObj.content || '';
+        const ct = delta.content || '';
         if (ct) {
             text += ct;
-            onChunk(ct, { kind: 'content' });
+            if (typeof onChunk === 'function')
+                onChunk(ct, { kind: 'content' });
         }
         const lp = _choiceLogprobs(choice);
-        if (lp)
+        if (lp) {
             streamLogprobs.push(...lp);
+            if (typeof onLogprob === 'function')
+                onLogprob(lp);
+        }
     });
-    return {
-        content: _stripThink(text),
-        thinking: _stripThink(thinking),
-        promptTokens,
-        responseTokens,
-        latencyMs: Date.now() - startedAt,
-        logprobs: streamLogprobs.length ? streamLogprobs : null
-    };
+    return { content: _stripThink(text), thinking: _stripThink(thinking), promptTokens, responseTokens, latencyMs: Date.now() - startedAt, logprobs: streamLogprobs.length ? streamLogprobs : null };
 }
 async function _readClaudeStream(response, onChunk, startedAt) {
     let text = '';
@@ -720,13 +805,6 @@ async function _readClaudeStream(response, onChunk, startedAt) {
             }
         }
     });
-    return {
-        content: _stripThink(text),
-        thinking: _stripThink(thinking),
-        promptTokens,
-        responseTokens,
-        latencyMs: Date.now() - startedAt,
-        logprobs: null
-    };
+    return { content: _stripThink(text), thinking: _stripThink(thinking), promptTokens, responseTokens, latencyMs: Date.now() - startedAt, logprobs: null };
 }
 export { makeTimeoutFetch, buildProviderClient, buildCustomClient, buildOllamaClient, buildOpenAICompatClient, buildClaudeClient, buildGeminiClient, buildGeminiWebClient, buildPerplexityClient, buildGrokClient, buildLMStudioClient };

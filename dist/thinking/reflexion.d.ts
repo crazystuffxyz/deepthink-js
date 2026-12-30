@@ -1,6 +1,8 @@
 export declare function keyFor(text: string): string;
 export declare function findRelevant<T extends {
     key?: string;
+    uses?: number;
+    wins?: number;
 }>(lessons: T[], input: string, k?: number, threshold?: number): T[];
 type CallChat = (msgs: unknown[], stream: boolean, onChunk: null, opts: Record<string, unknown>) => Promise<{
     content: string;
@@ -13,6 +15,9 @@ export interface Lesson {
     at?: number;
     verified?: boolean;
     skipped?: boolean;
+    uses?: number;
+    wins?: number;
+    lastUsedAt?: number;
 }
 export interface LearnProof {
     verified?: boolean;
@@ -22,6 +27,8 @@ export interface ReflexionStore {
     list(): Lesson[];
     add(l: Lesson): Lesson;
     recall(input: string, k?: number): Lesson[];
+    recordOutcome(lessonKey: string, helped: boolean): void;
+    prune(maxSize?: number): number;
     size(): number;
 }
 export declare function makeReflexionStore(initial?: Lesson[]): ReflexionStore;

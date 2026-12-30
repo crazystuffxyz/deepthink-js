@@ -1,5 +1,5 @@
 // decision/router.ts
-// effort planning and fast decision gates built on batched System One calls.
+// effort planning, synthetic intuition, batched MCTS scoring, and fast decision gates built on System One calls.
 
 import { decide } from './client.js';
 import { entropyOf, withOther } from './schemas.js';
@@ -25,6 +25,44 @@ export type TaskKind =
   | 'other';
 
 export type SamplingProfile = 'code' | 'json' | 'creative' | 'reasoning' | 'verify' | 'planning';
+
+export type IntuitionStrategy =
+  | 'invariant'
+  | 'extremal'
+  | 'working_backward'
+  | 'auxiliary_element'
+  | 'instantiate_patterns'
+  | 'contradiction'
+  | 'decomposition'
+  | 'analogy'
+  | 'direct_compute';
+
+export type ExplorationMode = 'narrow' | 'balanced' | 'divergent';
+
+export interface IntuitionAssessment {
+  ok: boolean;
+  backend: DecisionProviderName;
+  model: string;
+  fallbackUsed: boolean;
+  latencyMs: number;
+  trapRisk: number;
+  strategy: IntuitionStrategy;
+  explorationMode: ExplorationMode;
+  novelty: number;
+  checkFocus: string;
+  bridgeDomains: string[];
+  confidence: number;
+  promptHint: string;
+}
+
+export interface CandidateBatchScore {
+  ok: boolean;
+  backend: DecisionProviderName;
+  model: string;
+  fallbackUsed: boolean;
+  latencyMs: number;
+  scores: number[];
+}
 
 export interface EffortPlan {
   ok: boolean;
@@ -125,7 +163,33 @@ const TASK_KINDS: TaskKind[] = [
   'other',
 ];
 
-const PROOF_HINT_RE = /prove |show that|determine all|find all/i;
+const INTUITION_STRATEGIES: IntuitionStrategy[] = [
+  'invariant',
+  'extremal',
+  'working_backward',
+  'auxiliary_element',
+  'instantiate_patterns',
+  'contradiction',
+  'decomposition',
+  'analogy',
+  'direct_compute',
+];
+
+const EXPLORATION_MODES: ExplorationMode[] = ['narrow', 'balanced', 'divergent'];
+
+const STRATEGY_LABELS: Record<IntuitionStrategy, string> = {
+  invariant: 'find an invariant, symmetry, coloring, or monovariant preserved across moves',
+  extremal: 'pick the extremal element (smallest, largest, first, last, or boundary configuration)',
+  working_backward: 'work backwards from the target conclusion to the given constraints',
+  auxiliary_element: 'introduce an auxiliary construction, variable, dual problem, or simpler analog (Polya)',
+  instantiate_patterns: 'instantiate small cases (n=0,1,2,3,4), spot the pattern/recurrence, then prove it (Ramanujan)',
+  contradiction: 'assume the negation and push to a concrete contradiction or counterexample',
+  decomposition: 'split into independent lemmas or subproblems and solve bottom-up (Tao)',
+  analogy: 'bridge across two distant domains via structural mapping / bisociation (Poincare/Feynman)',
+  direct_compute: 'compute explicitly with exact arithmetic or algebraic manipulation — skip intuition shortcuts',
+};
+
+const PROOF_HINT_RE = /prove |show that|determine all|find all|is it possible/i;
 const STATE_MAX_CHARS = 8000;
 
 interface GateMeta {
@@ -390,28 +454,29 @@ function answerEntropy(ans: DecisionAnswer | undefined): number {
   return clamp(1 - answerConfidence(ans), 0, 1);
 }
 
-const DOMAIN_KEYWORD_SOURCES: Record<string, string> = {
-  algebra: '\\b(algebra\\w*|polynomial\\w*|quadratic|equations?|inequalit\\w*|systems? of equations?|solve for|factoriz\\w*|remainder theorem)\\b',
-  number_theory: '\\b(number theory|primes?|integers?|divisib\\w*|divisors?|modulo|gcd|lcm|coprime|congruen\\w*|remainders?|diophantine|perfect squares?)\\b',
-  geometry: '\\b(geometry|triangles?|circles?|angles?|polygons?|radius|diameter|perimeter|area|volume|sphere|cylinder|cube|coordinates?|parallel lines?|perpendicular|inscribed|circumscribed)\\b',
-  combinatorics: '\\b(combinatori\\w*|permutations?|combinations?|binomial|arrangements?|how many ways|pigeonhole|inclusion[- ]exclusion|graph theory|subsets?|counting)\\b',
-  probability: '\\b(probabilit\\w*|chance|random\\w*|expected value|expectation|dice|coin|flips?|distributions?|odds|likelihood|independent events?)\\b',
-  calculus: '\\b(calculus|derivatives?|differentiat\\w*|integrals?|integrat\\w*|limits?|converge\\w*|diverge\\w*|continuity|continuous|differential equations?|taylor series)\\b',
-  logic: '\\b(logic|logical|propositions?|truth[- ]tellers?|liars?|knights and knaves|riddles?|puzzles?|deduc\\w*|syllogism|satisfiab\\w*|boolean|implication|tautolog\\w*)\\b',
-  algorithms: '\\b(algorithms?|complexity|big[- ]?o|dynamic programming|greedy|shortest path|sorting|binary search|divide and conquer|graph traversal|bfs|dfs|dijkstra|backtracking)\\b',
-  data_structures: '\\b(data structures?|arrays?|linked lists?|heaps?|stacks?|queues?|hash tables?|hash maps?|tries?|binary trees?|binary search trees?|balanced trees?|graphs?|vertices|edges)\\b',
-  linear_algebra: '\\b(linear algebra|matrices|matrix|determinants?|eigenvalues?|eigenvectors?|eigen\\w*|vector spaces?|vectors?|linear systems?|rank of|orthogonal|diagonaliz\\w*)\\b',
-  physics: '\\b(physics|velocity|acceleration|forces?|energy|energies|momentum|quantum|relativity|circuits?|voltage|resistance|frequency|wavelength|thermodynamics?)\\b',
-  statistics: '\\b(statistics?|statistical|median|variance|standard deviation|regression|hypothesis tests?|confidence intervals?|correlation|p[- ]value|bayesian|bayes|sampling distribution)\\b',
+const DOMAIN_KEYWORD_REGEXES: Record<string, RegExp> = {
+  algebra: /\b(algebra\w*|polynomial\w*|quadratic|equations?|inequalit\w*|systems? of equations?|solve for|factoriz\w*|remainder theorem)\b/gi,
+  number_theory: /\b(number theory|primes?|integers?|divisib\w*|divisors?|modulo|gcd|lcm|coprime|congruen\w*|remainders?|diophantine|perfect squares?)\b/gi,
+  geometry: /\b(geometry|triangles?|circles?|angles?|polygons?|radius|diameter|perimeter|area|volume|sphere|cylinder|cube|coordinates?|parallel lines?|perpendicular|inscribed|circumscribed)\b/gi,
+  combinatorics: /\b(combinatori\w*|permutations?|combinations?|binomial|arrangements?|how many ways|pigeonhole|inclusion[- ]exclusion|graph theory|subsets?|counting)\b/gi,
+  probability: /\b(probabilit\w*|chance|random\w*|expected value|expectation|dice|coin|flips?|distributions?|odds|likelihood|independent events?)\b/gi,
+  calculus: /\b(calculus|derivatives?|differentiat\w*|integrals?|integrat\w*|limits?|converge\w*|diverge\w*|continuity|continuous|differential equations?|taylor series)\b/gi,
+  logic: /\b(logic|logical|propositions?|truth[- ]tellers?|liars?|knights and knaves|riddles?|puzzles?|deduc\w*|syllogism|satisfiab\w*|boolean|implication|tautolog\w*)\b/gi,
+  algorithms: /\b(algorithms?|complexity|big[- ]?o|dynamic programming|shortest path|graph traversal|data structures?|binary search|sorting)\b/gi,
+  data_structures: /\b(data structures?|arrays?|linked lists?|heaps?|stacks?|queues?|hash tables?|hash maps?|tries?|binary trees?|binary search trees?|balanced trees?|graphs?|vertices|edges)\b/gi,
+  linear_algebra: /\b(linear algebra|matrices|matrix|determinants?|eigenvalues?|eigenvectors?|eigen\w*|vector spaces?|vectors?|linear systems?|rank of|orthogonal|diagonaliz\w*)\b/gi,
+  physics: /\b(physics|velocity|acceleration|forces?|energy|energies|momentum|quantum|relativity|circuits?|voltage|resistance|frequency|wavelength|thermodynamics?)\b/gi,
+  statistics: /\b(statistics?|statistical|median|variance|standard deviation|regression|hypothesis tests?|confidence intervals?|correlation|p[- ]value|bayesian|bayes|sampling distribution)\b/gi,
 };
 
 function keywordDomains(text: string, max: number): string[] {
   if (!text || max <= 0) return [];
   const hits: Array<{ d: string; n: number }> = [];
   for (const d of PROBE_DOMAINS) {
-    const src = DOMAIN_KEYWORD_SOURCES[d];
-    if (!src) continue;
-    const m = text.match(new RegExp(src, 'gi'));
+    const re = DOMAIN_KEYWORD_REGEXES[d];
+    if (!re) continue;
+    re.lastIndex = 0;
+    const m = text.match(re);
     if (m && m.length) hits.push({ d, n: m.length });
   }
   hits.sort((a, b) => b.n - a.n || PROBE_DOMAINS.indexOf(a.d) - PROBE_DOMAINS.indexOf(b.d));
@@ -444,9 +509,14 @@ function domainsFromAnswers(
 }
 
 function parseLevelChoice(key: string, prefix: string, cap: number): number | null {
-  const m = new RegExp(`^${prefix}(\\d+)$`).exec(key);
-  if (!m) return null;
-  const n = Number(m[1]);
+  if (!key.startsWith(prefix)) return null;
+  const rest = key.slice(prefix.length);
+  if (!rest) return null;
+  for (let i = 0; i < rest.length; i++) {
+    const code = rest.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+  }
+  const n = Number(rest);
   if (!Number.isFinite(n)) return null;
   return clamp(Math.floor(n), 0, cap);
 }
@@ -465,7 +535,7 @@ function samplingProfileFor(taskKind: TaskKind): SamplingProfile {
   return 'reasoning';
 }
 
-const PROOF_KIND_RE = /prove |show that|determine all|find all|disprove|\bfor (?:all|every|each)\b|\bmust be\b/i;
+const PROOF_KIND_RE = /prove |show that|determine all|find all|disprove|is it possible|\bfor (?:all|every|each)\b|\bmust be\b/i;
 const CODE_KIND_RE = /\b(code|coding|program|programming|function|script|javascript|typescript|python|java|c\+\+|rust|sql|regex|api|endpoint|class|method|bug|debug|compile|refactor|implement|npm|node(?:\.js)?|react|html|css|frontend|backend)\b/i;
 const LOGIC_KIND_RE = /\b(logic puzzle|riddle|knights and knaves|truth[- ]teller|liar|sudoku|logic grid|constraint satisfaction|satisfiability|deduce who)\b/i;
 const ALGO_KIND_RE = /\b(algorithms?|complexity|big[- ]?o|dynamic programming|shortest path|graph traversal|data structures?|binary search|sorting)\b/i;
@@ -623,9 +693,17 @@ function mapPlanResult(res: DecisionResult, text: string): EffortPlan {
   const baseScore = scoreValue(a['difficulty']);
   let difficulty = clamp(Math.round(baseScore === null ? 2 : baseScore), 0, 4);
 
+  // only aggregate confidence over keys actually present in the response
   const confidenceKeys = ['difficulty', 'task_kind', 'needs_code_sandbox', 'is_proof', 'recommended_depth', 'recommended_checks'];
-  let confidence = 1;
-  for (const k of confidenceKeys) confidence = Math.min(confidence, answerConfidence(a[k]));
+  let confidence = Infinity;
+  let seenConf = 0;
+  for (const k of confidenceKeys) {
+    if (Object.prototype.hasOwnProperty.call(a, k) && a[k] !== undefined) {
+      confidence = Math.min(confidence, answerConfidence(a[k]));
+      seenConf++;
+    }
+  }
+  if (!seenConf) confidence = 0;
 
   const entropyKeys = ['task_kind', 'recommended_depth', 'recommended_checks', 'sampling_profile', 'difficulty'];
   let entropy = 0;
@@ -713,6 +791,204 @@ export async function planEffortConfig(input: unknown, opts?: PlanOptions): Prom
   });
   if (!hasAnyAnswer(res, ['difficulty', 'task_kind'])) return fallbackPlan(res, text);
   return mapPlanResult(res, text);
+}
+
+// ---------- synthetic intuition (single batched System One forward pass) ----------
+
+const STRATEGY_OPTIONS: Record<string, string | null> = {
+  invariant: 'parity, modular residue, coloring, sum, or preserved quantity',
+  extremal: 'smallest, largest, first, last, or extreme element',
+  working_backward: 'reverse from the desired conclusion or target state',
+  auxiliary_element: 'add a construction, dual form, helper variable, or simpler analog',
+  instantiate_patterns: 'test small concrete cases and spot a recurrence or closed form',
+  contradiction: 'assume the negation and derive a contradiction or counterexample',
+  decomposition: 'break into independent lemmas or subproblems',
+  analogy: 'map structurally to a different domain (physics, graphs, games, geometry)',
+  direct_compute: 'direct exact algebra, calculus, or numeric computation',
+};
+
+const EXPLORATION_OPTIONS: Record<string, string | null> = {
+  narrow: 'routine or precision-sensitive; low temperature tight verification works best',
+  balanced: 'needs moderate exploration of a few standard strategies',
+  divergent: 'non-routine or tricky; high-temperature/top-p/top-k creative leaps and analogies help',
+};
+
+const CHECK_FOCUS_OPTIONS: Record<string, string | null> = {
+  algebra_arithmetic: 'arithmetic slips, signs, rounding, or algebraic manipulation',
+  boundary_cases: 'edge cases: 0, 1, -1, empty, equal, endpoints, domain limits',
+  logic_gaps: 'unjustified leaps, circular steps, or missing cases',
+  misread_constraints: 'constraints misread, omitted, or accidentally assumed',
+  counterexample: 'existence of a concrete counterexample breaking the claim',
+};
+
+const NOVELTY_LEVELS = [
+  'standard lookup or trivial one-liner',
+  'routine textbook exercise',
+  'multi-step requiring careful synthesis',
+  'non-routine contest or creative design problem',
+  'highly novel research-level insight required',
+];
+
+function buildIntuitionQuestions(): DecisionQuestion[] {
+  const qs: DecisionQuestion[] = [
+    noulQuestion('trap_risk', 'Does this problem likely hide an intuitive System-1 trap, trick wording, unit error, base-rate fallacy, or subtle boundary case?'),
+    choiceQuestion('strategy', 'Which mathematical or engineering heuristic is most likely to crack this problem first?', STRATEGY_OPTIONS),
+    choiceQuestion('exploration_mode', 'How divergent should the parallel exploration sampling be?', EXPLORATION_OPTIONS),
+    { id: 'novelty', type: 'score', instructions: 'How non-routine or creative is the insight needed?', criteria: NOVELTY_LEVELS.slice() },
+    choiceQuestion('check_focus', 'Where is an otherwise smart answer most likely to fail?', CHECK_FOCUS_OPTIONS),
+  ];
+  for (const d of PROBE_DOMAINS) {
+    qs.push(noulQuestion(`dom_${d}`, `Could a cross-domain bridge or intuition from ${DOMAIN_LABELS[d] ?? d} help unlock this problem?`));
+  }
+  return qs;
+}
+
+function buildIntuitionHint(
+  strategy: IntuitionStrategy,
+  trapRisk: number,
+  checkFocus: string,
+  bridgeDomains: string[],
+  explorationMode: ExplorationMode
+): string {
+  const parts: string[] = [`lead heuristic (${strategy}): ${STRATEGY_LABELS[strategy]}`];
+  if (trapRisk >= 0.6) {
+    parts.push(`trap alert (${Math.round(trapRisk * 100)}%): distrust your first quick answer; re-read every quantifier, unit, and implicit assumption`);
+  }
+  if (checkFocus && checkFocus !== 'other') {
+    parts.push(`primary failure watch: ${checkFocus.replace(/_/g, ' ')}`);
+  }
+  if (bridgeDomains.length) {
+    parts.push(`cross-domain bridges to test: ${bridgeDomains.map((d) => DOMAIN_LABELS[d] ?? d).join(', ')}`);
+  }
+  if (explorationMode === 'divergent') {
+    parts.push('non-routine problem: try a bold reformulation or dual view before committing');
+  }
+  return parts.join('. ') + '.';
+}
+
+function heuristicIntuition(text: string, res: DecisionResult | null): IntuitionAssessment {
+  const domains = heuristicDomains(text, 3);
+  const strategy: IntuitionStrategy = PROOF_KIND_RE.test(text)
+    ? 'invariant'
+    : MATH_KIND_RE.test(text)
+      ? 'direct_compute'
+      : CODE_KIND_RE.test(text)
+        ? 'decomposition'
+        : 'analogy';
+  const novelty = heuristicDifficulty(text, PROOF_KIND_RE.test(text));
+  const trapRisk = /\b(least|most|except|not|minimum|maximum|at least|at most|without replacement|conditional|given that)\b/i.test(text) ? 0.6 : 0.35;
+  const explorationMode: ExplorationMode = novelty >= 3 ? 'divergent' : novelty <= 1 ? 'narrow' : 'balanced';
+  const checkFocus = 'misread_constraints';
+  return {
+    ...heuristicMeta(res),
+    trapRisk,
+    strategy,
+    explorationMode,
+    novelty,
+    checkFocus,
+    bridgeDomains: domains,
+    confidence: 0.5,
+    promptHint: buildIntuitionHint(strategy, trapRisk, checkFocus, domains, explorationMode),
+  };
+}
+
+function mapIntuitionResult(res: DecisionResult, text: string): IntuitionAssessment {
+  const a = res.answers ?? {};
+  const trapRisk = noulProb(a['trap_risk'], 0.4);
+  const rawStrategy = choiceKey(a['strategy']);
+  const strategy: IntuitionStrategy = (INTUITION_STRATEGIES as string[]).includes(rawStrategy)
+    ? (rawStrategy as IntuitionStrategy)
+    : 'decomposition';
+  const rawMode = choiceKey(a['exploration_mode']);
+  const rawNovelty = scoreValue(a['novelty']);
+  const novelty = clamp(rawNovelty === null ? 2 : rawNovelty, 0, 4);
+  const explorationMode: ExplorationMode = (EXPLORATION_MODES as string[]).includes(rawMode)
+    ? (rawMode as ExplorationMode)
+    : (novelty >= 3 ? 'divergent' : novelty <= 1 ? 'narrow' : 'balanced');
+  const checkFocus = choiceKey(a['check_focus']) || 'logic_gaps';
+  const bridgeDomains = domainsFromAnswers(a, text, 3);
+  const confidence = clamp(
+    Math.min(
+      Object.prototype.hasOwnProperty.call(a, 'trap_risk') ? answerConfidence(a['trap_risk']) : 1,
+      Object.prototype.hasOwnProperty.call(a, 'strategy') ? answerConfidence(a['strategy']) : 1,
+      Object.prototype.hasOwnProperty.call(a, 'exploration_mode') ? answerConfidence(a['exploration_mode']) : 1
+    ),
+    0,
+    1
+  );
+  return {
+    ...resultMeta(res),
+    trapRisk,
+    strategy,
+    explorationMode,
+    novelty,
+    checkFocus,
+    bridgeDomains,
+    confidence,
+    promptHint: buildIntuitionHint(strategy, trapRisk, checkFocus, bridgeDomains, explorationMode),
+  };
+}
+
+export async function assessIntuition(input: unknown, opts?: PlanOptions): Promise<IntuitionAssessment> {
+  const text = inputToText(input);
+  const res = await callDecide(opts, {
+    state: decisionState(text, STATE_MAX_CHARS),
+    questions: buildIntuitionQuestions(),
+    model: opts?.decisionModel ?? opts?.model,
+    provider: opts?.decisionProvider ?? opts?.provider,
+    timeoutMs: opts?.timeoutMs,
+    maxRetries: opts?.maxRetries,
+    signal: opts?.signal,
+    trace: opts?.trace,
+    bypassCache: opts?.bypassCache,
+    baseUrl: opts?.baseUrl,
+    apiKey: opts?.apiKey,
+  });
+  if (!hasAnyAnswer(res, ['trap_risk', 'strategy', 'exploration_mode', 'novelty'])) {
+    return heuristicIntuition(text, res);
+  }
+  return mapIntuitionResult(res, text);
+}
+
+// ---------- batched System One MCTS candidate scoring ----------
+
+const CANDIDATE_QUALITY_LEVELS = [
+  'harmful, wrong, or completely off-goal',
+  'weak or unlikely to advance the goal',
+  'plausible but incomplete or risky step',
+  'strong step likely to advance the goal',
+  'optimal next action with low risk',
+];
+
+export async function scoreToolCandidates(
+  input: { goal: string; candidates: Array<Record<string, unknown> | string>; state?: unknown },
+  opts?: GateOptions
+): Promise<CandidateBatchScore> {
+  const cands = Array.isArray(input?.candidates) ? input.candidates : [];
+  if (!cands.length) {
+    return { ok: false, backend: 'heuristic', model: 'heuristic', fallbackUsed: true, latencyMs: 0, scores: [] };
+  }
+  const stateLines = [`Goal: ${str(input.goal || 'unspecified')}`];
+  if (input.state !== undefined) stateLines.push(`State: ${str(input.state).slice(0, 1800)}`);
+  const candidateBlock = cands.map((c, i) => `[${i}] ${str(c).slice(0, 400)}`).join('\n');
+  stateLines.push(`Candidates:\n${candidateBlock}`);
+  const questions: DecisionQuestion[] = cands.map((_, i) => ({
+    id: `cand_${i}`,
+    type: 'score',
+    instructions: `Rate candidate [${i}] for accomplishing the goal safely and effectively.`,
+    criteria: CANDIDATE_QUALITY_LEVELS.slice(),
+  }));
+  const res = await runGate(opts, decisionState(stateLines.join('\n\n'), STATE_MAX_CHARS), questions);
+  const ids = questions.map((q) => q.id);
+  if (!hasAnyAnswer(res, ids)) {
+    return { ...heuristicMeta(res), scores: [] };
+  }
+  const a = res.answers ?? {};
+  const scores = ids.map((id) => {
+    const s = scoreValue(a[id]);
+    return s === null ? 0.5 : clamp(s / 4, 0, 1);
+  });
+  return { ...resultMeta(res), scores };
 }
 
 function toolRiskQuestions(): DecisionQuestion[] {

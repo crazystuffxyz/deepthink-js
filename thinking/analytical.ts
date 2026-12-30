@@ -1,5 +1,5 @@
 // thinking/analytical.ts
-import { messagesToText, parseDataType, stripCodeFences, stripThinkBlocks } from './dataTypes.js';
+import { messagesToText, parseDataType, stripThinkBlocks } from './dataTypes.js';
 import { tryParseJsonSafe } from '../parse/json.js';
 import { z } from 'zod';
 
@@ -8,6 +8,10 @@ type Generate = (input: unknown, opts: Record<string, unknown>) => Promise<unkno
 type Limiter = { run<T>(fn: () => Promise<T>): Promise<T> };
 type Context = { callChat: CallChat; generate: Generate; limiter: Limiter };
 type OnChunk = ((chunk: string) => void) | null;
+
+const MAX_ANALYTICAL_DEPTH = 4;
+const MAX_SUBPROBLEMS = 4;
+const STRICT_NUM_RE = /^\s*-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*$/;
 
 const DecompSchema = z.union([
   z.object({
@@ -21,6 +25,15 @@ const DecompSchema = z.union([
     subProblems: z.array(z.string()).default([])
   })
 ]);
+
+function checkAborted(opts: Record<string, unknown>): void {
+  const signal = opts.signal as AbortSignal | undefined;
+  if (signal?.aborted) {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
 
 async function analyzeDecomposability(
   callChat: CallChat,
@@ -62,8 +75,10 @@ async function mergeSubResults(
 ): Promise<string> {
   const op = decomp?.mergeOperation;
   if (op === 'add' || op === 'multiply') {
-    const nums = subResults.map(r => parseDataType(String(r), 'double') as number);
-    if (nums.every(n => !isNaN(n) && isFinite(n))) {
+    const cleaned = subResults.map(r => stripThinkBlocks(String(r ?? '')).replace(/(\d),(?=\d{3}(?!\d))/g, '$1'));
+    const allNumeric = cleaned.every(c => STRICT_NUM_RE.test(c));
+    const nums = allNumeric ? cleaned.map(c => Number(c)) : [];
+    if (allNumeric && nums.length > 0 && nums.every(n => Number.isFinite(n))) {
       const result = op === 'add' ? nums.reduce((a, b) => a + b, 0) : nums.reduce((a, b) => a * b, 1);
       log?.('info', `[MERGE] Programmatic ${op}: ${nums.join(op === 'add' ? '+' : '×')} = ${result}`);
       return String(result);
@@ -102,13 +117,18 @@ export async function analyzeAndSolve(
   opts: Record<string, unknown>,
   analyticalDepth = 0
 ): Promise<unknown> {
-  const { callChat, generate, limiter } = ctx;
-  const max = (opts.analyticalMaxDepth as number) ?? 4;
+  checkAborted(opts);
+  const { callChat, generate } = ctx;
+  const requestedMax = Number(opts.analyticalMaxDepth);
+  const max = Number.isFinite(requestedMax) && requestedMax >= 1
+    ? Math.min(Math.floor(requestedMax), MAX_ANALYTICAL_DEPTH)
+    : MAX_ANALYTICAL_DEPTH;
   const inputText = messagesToText(input);
   if (analyticalDepth >= max) {
     return generate(input, { ...opts, type, depth, checks, onChunk, analytical: false });
   }
   const decomp = await analyzeDecomposability(callChat, inputText, analyticalDepth, opts);
+  checkAborted(opts);
   if (!decomp.decomposable || !Array.isArray(decomp.subProblems) || decomp.subProblems.length < 2) {
     return generate(input, {
       ...opts,
@@ -119,12 +139,16 @@ export async function analyzeAndSolve(
       analytical: false
     });
   }
+  const subProblems = decomp.subProblems.slice(0, MAX_SUBPROBLEMS);
+  // do not wrap recursion in ctx.limiter.run: inner callChat calls already use
+  // the same PQueue, and holding slots while awaiting children deadlocks it
   const subResults = await Promise.all(
-    decomp.subProblems.map(sp =>
-      limiter.run(() => analyzeAndSolve(ctx, sp, type, depth, 0, null, { ...opts, analytical: true }, analyticalDepth + 1))
+    subProblems.map(sp =>
+      analyzeAndSolve(ctx, sp, type, depth, 0, null, { ...opts, analytical: true }, analyticalDepth + 1)
     )
   );
-  const merged = await mergeSubResults(callChat, input, decomp.subProblems, subResults as string[], decomp, opts);
+  checkAborted(opts);
+  const merged = await mergeSubResults(callChat, input, subProblems, subResults as string[], decomp, opts);
   return parseDataType(merged, type !== 'string' ? type : 'string');
 }
 

@@ -60,7 +60,7 @@ export interface ToolResultEvent {
 }
 export interface DeepthinkOptions {
     model?: string;
-    provider?: 'ollama' | 'openai' | 'claude' | 'custom' | 'gemini';
+    provider?: 'ollama' | 'openai' | 'claude' | 'anthropic' | 'custom' | 'gemini' | 'google' | 'gemini-web' | 'perplexity' | 'grok' | 'xai' | 'lmstudio' | 'openai-compat';
     apiKey?: string;
     host?: string;
     baseUrl?: string;

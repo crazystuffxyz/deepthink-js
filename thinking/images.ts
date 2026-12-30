@@ -1,171 +1,74 @@
-// thinking/images.ts
-// turns paths / URLs / base64 into data URIs and describes images with a
-// vision model. loadImages: data:image and bare base64 pass; http(s) URLs must
-// be public hosts, image content, size-capped; string paths only in cwd or tmp.
-
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import net from 'node:net';
-import dns from 'node:dns/promises';
-import axios from '../internet/axios.js';
+import { fetchPublicBuffer } from '../internet/netGuard.js';
 
 const MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
-  '.svg': 'image/svg+xml', '.avif': 'image/avif',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
 };
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
-// string paths stay in cwd/tmp unless allowLocalFiles; explicit { path } objects are trusted; onReject gets each drop reason
 export interface LoadImageOptions {
-  allowLocalFiles?: boolean;  // also allow string paths outside cwd/tmp
+  allowLocalFiles?: boolean;
   maxBytes?: number;
   timeoutMs?: number;
   onReject?: (reason: string, source: unknown) => void;
 }
 
 function extMime(name: string): string | null {
-  return MIME_BY_EXT[path.extname(name).toLowerCase()] || null;
+  const ext = path.extname(name).toLowerCase();
+  return Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext] : null;
 }
 
-function ipv6Hextets(a: string): number[] | null {
-  const parts = a.split('::');
-  if (parts.length > 2) return null;
-  const left = parts[0] ? parts[0].split(':') : [];
-  const right = parts.length === 2 && parts[1] ? parts[1].split(':') : [];
-  const fill = parts.length === 2 ? 8 - left.length - right.length : 0;
-  const all = [...left, ...Array(Math.max(0, fill)).fill('0'), ...right];
-  if (all.length !== 8) return null;
-  const nums = all.map((h) => parseInt(h, 16));
-  if (nums.some((n) => !Number.isFinite(n) || n < 0 || n > 0xffff)) return null;
-  return nums;
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  const p = ip.split('.').map(Number);
-  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = p as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a === 192 && (b === 0 || b === 2)) return true;
-  if (a === 198 && b === 51) return true;
-  if (a === 203 && b === 0) return true;
-  return false;
-}
-
-function isPrivateIp(addr: string): boolean {
-  let a = addr.trim().toLowerCase();
-  if (a.startsWith('[') && a.endsWith(']')) a = a.slice(1, -1);
-  const kind = net.isIP(a);
-  if (kind === 4) return isPrivateIpv4(a);
-  if (kind === 6) {
-    const h = ipv6Hextets(a);
-    if (!h) return true;
-    if (h.every((x) => x === 0)) return true; // ::
-    if (h.slice(0, 7).every((x) => x === 0) && h[7] === 1) return true; // ::1
-    if (h.slice(0, 5).every((x) => x === 0) && h[5] === 0xffff) {
-      // IPv4-mapped ::ffff:a.b.c.d
-      return isPrivateIpv4(`${h[6]! >> 8}.${h[6]! & 255}.${h[7]! >> 8}.${h[7]! & 255}`);
-    }
-    if ((h[0]! & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
-    if ((h[0]! & 0xffc0) === 0xfe80) return true; // link-local
-    if ((h[0]! & 0xff00) === 0xff00) return true; // multicast
-    if (h[0] === 0x2001 && h[1] === 0x0db8) return true; // documentation
-    return false;
-  }
-  return true;
-}
-
-async function urlRejectReason(u: URL): Promise<string | null> {
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return `blocked scheme ${u.protocol}`;
-  const host = u.hostname.replace(/^\[|\]$/g, '');
-  if (!host) return 'missing host';
-  let addrs: string[];
-  if (net.isIP(host)) {
-    addrs = [host];
-  } else {
-    try {
-      const res = await dns.lookup(host, { all: true, verbatim: true });
-      addrs = res.map((r) => r.address);
-    } catch {
-      return `cannot resolve ${host}`;
-    }
-  }
-  if (!addrs.length) return `cannot resolve ${host}`;
-  for (const a of addrs) {
-    if (isPrivateIp(a)) return `blocked address ${a}`;
-  }
-  return null;
+function isUnsafeSvg(buf: Buffer): boolean {
+  const text = buf.toString('utf8');
+  return /<\s*(?:[a-z0-9_-]+:)?(?:script|foreignObject|iframe|object|embed|image|feImage|use)\b/i.test(text)
+    || /\son[a-z]+\s*=/i.test(text)
+    || /\b(?:xlink:)?href\s*=\s*["']?\s*(?:javascript:|https?:|file:|data:)/i.test(text)
+    || /@import\b|url\(\s*["']?\s*(?:https?:|javascript:|file:|data:)/i.test(text);
 }
 
 async function fetchImageUrl(rawUrl: string, maxBytes: number, timeoutMs: number): Promise<{ dataUri: string } | { reason: string }> {
-  let current = rawUrl;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    let u: URL;
-    try {
-      u = new URL(current);
-    } catch {
-      return { reason: 'invalid url' };
-    }
-    const bad = await urlRejectReason(u);
-    if (bad) return { reason: bad };
-    let r: any;
-    try {
-      r = await axios.get(u.toString(), {
-        responseType: 'arraybuffer',
-        timeout: timeoutMs,
-        maxRedirects: 0,
-        maxContentLength: maxBytes,
-        maxBodyLength: maxBytes,
-        validateStatus: (s: number) => s >= 200 && s < 400,
-      });
-    } catch (e) {
-      return { reason: `fetch failed: ${(e as Error).message}` };
-    }
-    if (r.status >= 300 && r.status < 400) {
-      const loc = r.headers?.location ?? r.headers?.Location;
-      if (typeof loc !== 'string' || !loc) return { reason: 'redirect without location' };
-      try {
-        current = new URL(loc, u).toString();
-      } catch {
-        return { reason: 'bad redirect target' };
-      }
-      continue;
-    }
-    const ct = String(r.headers?.['content-type'] ?? r.headers?.['Content-Type'] ?? '').split(';')[0].trim().toLowerCase();
-    const declared = Number(r.headers?.['content-length'] ?? r.headers?.['Content-Length']);
-    if (Number.isFinite(declared) && declared > maxBytes) return { reason: 'image too large' };
-    const buf = Buffer.isBuffer(r.data) ? r.data : Buffer.from(r.data as ArrayBuffer);
-    if (buf.length > maxBytes) return { reason: 'image too large' };
-    const ext = extMime(u.pathname);
+  try {
+    const res = await fetchPublicBuffer(rawUrl, { maxBytes, timeoutMs, maxRedirects: MAX_REDIRECTS });
+    if (res.status < 200 || res.status >= 400) return { reason: `fetch failed: http ${res.status}` };
+    const ctRaw = res.headers['content-type'];
+    const ct = String(Array.isArray(ctRaw) ? ctRaw[0] : (ctRaw ?? '')).split(';')[0].trim().toLowerCase();
+    const ext = extMime(new URL(res.url).pathname);
     if (ct) {
       if (!ct.startsWith('image/') && ct !== 'application/octet-stream') return { reason: `not an image (${ct})` };
     } else if (!ext) {
       return { reason: 'no content-type' };
     }
-    if (!ct.startsWith('image/') && !ext) return { reason: `not an image (${ct || 'no content-type'})` };
     const mime = ct.startsWith('image/') ? ct : (ext || 'image/jpeg');
-    return { dataUri: `data:${mime};base64,${buf.toString('base64')}` };
+    if (mime === 'image/svg+xml' && isUnsafeSvg(res.data)) return { reason: 'unsafe svg rejected' };
+    return { dataUri: `data:${mime};base64,${res.data.toString('base64')}` };
+  } catch (e) {
+    return { reason: `fetch failed: ${(e as Error).message}` };
   }
-  return { reason: 'too many redirects' };
 }
 
 function isWithin(child: string, root: string): boolean {
-  const rel = path.relative(path.resolve(root), path.resolve(child));
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rel = path.relative(norm(path.resolve(root)), norm(path.resolve(child)));
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 function localPathAllowed(file: string, allowLocalFiles: boolean): boolean {
   if (allowLocalFiles) return true;
-  return [process.cwd(), os.tmpdir()].some((root) => isWithin(file, root));
+  return [process.cwd(), os.tmpdir()].some((root) => {
+    try { return isWithin(file, fs.realpathSync(root)); } catch { return isWithin(file, root); }
+  });
 }
 
 function readLocalImage(file: string, allowLocalFiles: boolean, maxBytes: number): { dataUri: string } | { reason: string } {
@@ -187,10 +90,10 @@ function readLocalImage(file: string, allowLocalFiles: boolean, maxBytes: number
   if (!st.isFile()) return { reason: 'not a file' };
   if (st.size > maxBytes) return { reason: 'image too large' };
   const buf = fs.readFileSync(real);
+  if (mime === 'image/svg+xml' && isUnsafeSvg(buf)) return { reason: 'unsafe svg rejected' };
   return { dataUri: `data:${mime};base64,${buf.toString('base64')}` };
 }
 
-// bare base64 without a filename look: padded or long enough to be real bytes
 function looksBase64(s: string): boolean {
   return BASE64_RE.test(s) && s.length % 4 === 0 && (s.length >= 16 || s.endsWith('='));
 }
@@ -199,26 +102,44 @@ function fitsCap(encodedLen: number, maxBytes: number): boolean {
   return encodedLen * 0.75 <= maxBytes;
 }
 
-// normalize any image source to a base64 data URI
-export async function loadImages(sources: Array<string | { path?: string; url?: string; data?: string; base64?: string }>, opts: LoadImageOptions = {}): Promise<string[]> {
+function checkDataUri(s: string, maxBytes: number): string | null {
+  if (!/^data:image\//i.test(s)) return 'non-image data URI';
+  if (!fitsCap(s.length, maxBytes)) return 'image too large';
+  if (/^data:image\/svg\+xml/i.test(s)) {
+    const comma = s.indexOf(',');
+    if (comma === -1) return 'malformed svg data URI';
+    const meta = s.slice(0, comma).toLowerCase();
+    const body = s.slice(comma + 1);
+    const buf = meta.includes(';base64') ? Buffer.from(body, 'base64') : Buffer.from(decodeURIComponent(body), 'utf8');
+    if (isUnsafeSvg(buf)) return 'unsafe svg rejected';
+  }
+  return null;
+}
+
+export async function loadImages(
+  sources: Array<string | { path?: string; url?: string; data?: string; base64?: string }>,
+  opts: LoadImageOptions = {}
+): Promise<string[]> {
   const maxBytes = opts.maxBytes ?? MAX_IMAGE_BYTES;
   const timeoutMs = opts.timeoutMs ?? 20000;
   const allowLocalFiles = opts.allowLocalFiles === true;
   const reject = (reason: string, source: unknown): void => { opts.onReject?.(reason, source); };
   const out: string[] = [];
-  for (const src of sources) {
+  for (let i = 0; i < sources.length; i++) {
+    const src = sources[i];
     if (typeof src === 'string') {
       const s = src.trim();
       if (!s) { reject('empty source', src); continue; }
       if (/^data:/i.test(s)) {
-        if (!/^data:image\//i.test(s)) reject('non-image data URI', src);
-        else if (!fitsCap(s.length, maxBytes)) reject('image too large', src);
+        const bad = checkDataUri(s, maxBytes);
+        if (bad) reject(bad, src);
         else out.push(s);
         continue;
       }
       if (/^https?:\/\//i.test(s)) {
         const r = await fetchImageUrl(s, maxBytes, timeoutMs);
-        if ('dataUri' in r) out.push(r.dataUri); else reject(r.reason, src);
+        if ('dataUri' in r) out.push(r.dataUri);
+        else reject(r.reason, src);
         continue;
       }
       const winAbs = /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\');
@@ -228,7 +149,8 @@ export async function loadImages(sources: Array<string | { path?: string; url?: 
       }
       if (fs.existsSync(s)) {
         const r = readLocalImage(s, allowLocalFiles, maxBytes);
-        if ('dataUri' in r) out.push(r.dataUri); else reject(r.reason, src);
+        if ('dataUri' in r) out.push(r.dataUri);
+        else reject(r.reason, src);
         continue;
       }
       if (looksBase64(s)) {
@@ -241,8 +163,8 @@ export async function loadImages(sources: Array<string | { path?: string; url?: 
     }
     if (!src || typeof src !== 'object') continue;
     if (typeof src.data === 'string' && src.data) {
-      if (!/^data:image\//i.test(src.data)) reject('non-image data URI', src);
-      else if (!fitsCap(src.data.length, maxBytes)) reject('image too large', src);
+      const bad = checkDataUri(src.data, maxBytes);
+      if (bad) reject(bad, src);
       else out.push(src.data);
       continue;
     }
@@ -253,37 +175,34 @@ export async function loadImages(sources: Array<string | { path?: string; url?: 
       continue;
     }
     if (typeof src.path === 'string' && src.path) {
-      // explicit object form is opt-in, so skip the cwd/tmp confinement
-      const r = readLocalImage(src.path, true, maxBytes);
-      if ('dataUri' in r) out.push(r.dataUri); else reject(r.reason, src);
+      const r = readLocalImage(src.path, allowLocalFiles, maxBytes);
+      if ('dataUri' in r) out.push(r.dataUri);
+      else reject(r.reason, src);
       continue;
     }
     if (typeof src.url === 'string' && src.url) {
       const r = await fetchImageUrl(src.url, maxBytes, timeoutMs);
-      if ('dataUri' in r) out.push(r.dataUri); else reject(r.reason, src);
-      continue;
+      if ('dataUri' in r) out.push(r.dataUri);
+      else reject(r.reason, src);
     }
   }
   return out;
 }
 
-// describe images with a vision model so a text-only model can reason about
-// them. returns a single text block with one description per image.
 export async function describeImages(callChat: any, images: string[], opts: any = {}): Promise<string> {
   const visionModel = opts.visionModel || process.env.DEEPTHINK_VISION_MODEL;
   const parts: string[] = [];
   for (let i = 0; i < images.length; i++) {
     const r = await callChat(
-      [{ role: 'system', content: 'You are a precise image describer. Describe this image in exhaustive detail: every object, number, text, diagram, chart axis, label, and relationship. If it is a chart or graph, transcribe the exact values. If it is a math problem, transcribe the problem exactly. Do not interpret — transcribe.' },
+      [{ role: 'system', content: 'Describe this image precisely: every object, number, text, diagram, axis, label, and relationship. For charts or math problems, transcribe exact values and wording.' },
        { role: 'user', content: `Image ${i + 1} of ${images.length}.`, images: [images[i]] }],
-      false, null, { ...opts, think: false, autoSystemPrompt: false, model: visionModel || undefined });
+      false, null, { ...opts, think: false, autoSystemPrompt: false, model: visionModel || undefined }
+    );
     parts.push(`[Image ${i + 1}]\n${(r.content || '').trim()}`);
   }
   return parts.join('\n\n');
 }
 
-// a hint only: the real test is whether the provider accepts the image.
-// gemma4 is not listed because an unknown model defaults to "describe".
 export function looksVisionCapable(model: string): boolean {
   const m = String(model || '').toLowerCase();
   return /vision|vl|multimodal|gemma3|llava|qwen2?-?vl|qwen3\.5|minimax-m3|gpt-4o|gpt-5|claude|gemini|pixtral/i.test(m);

@@ -42,6 +42,7 @@ declare function llmJudge(callChat: CallChat, text: string, item: BenchItem, opt
     raw?: string;
     error?: string;
 }>;
+type FailureTag = 'no_code' | 'sandbox_error' | 'wrong_value' | 'wrong_format' | 'missing_ref' | 'judge_low' | 'unknown_kind';
 type ScoreOneOut = {
     itemId: string;
     kind: string;
@@ -52,6 +53,7 @@ type ScoreOneOut = {
     thinkBonus?: number;
     timeOk?: number;
     distOk?: number;
+    failureTag?: FailureTag;
 };
 declare function scoreOne(callChat: CallChat, output: string, item: BenchItem, opts?: Record<string, unknown>): Promise<ScoreOneOut>;
 declare function scoreAgainstBench(callChat: CallChat, outputs: Record<string, string>, bench: BenchItem[], opts?: Record<string, unknown>): Promise<{
@@ -61,5 +63,5 @@ declare function scoreAgainstBench(callChat: CallChat, outputs: Record<string, s
     totalWeighted: number;
 }>;
 export { scoreOne, scoreAgainstBench, extractNumber, extractProbability, extractAllNumbers, multiNumberScore, extractTime, runPythonIfPresent, runCodeTests, llmJudge, numericScore };
-export type { BenchItem, ScoreOneOut };
+export type { BenchItem, ScoreOneOut, FailureTag };
 //# sourceMappingURL=evolvedScoring.d.ts.map

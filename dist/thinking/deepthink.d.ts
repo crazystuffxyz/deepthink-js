@@ -1,10 +1,11 @@
 import { EventEmitter } from 'node:events';
 import PQueue from 'p-queue';
+import { CognitiveMemory } from './cognitive.js';
 import { compareResults } from '../codeGenerator/run.js';
 import { TraceStore } from './trace.js';
 import type { TraceMode } from './trace.js';
 import { AdaptiveConcurrency } from './concurrency.js';
-import type { EffortPlan, CheckTriage } from '../decision/router.js';
+import type { EffortPlan, CheckTriage, IntuitionAssessment } from '../decision/router.js';
 import type { DecisionProviderName } from '../decision/schemas.js';
 declare const SAMPLING: {
     creative: {
@@ -45,11 +46,20 @@ type Check = {
     feedback: string | null;
 };
 type CheckResult = Check;
+type RoleName = 'planner' | 'algebra' | 'geometry' | 'code' | 'bisociation' | 'critic' | 'formalizer' | 'writer' | 'vision';
 type ChatMessage = {
     role: string;
     content: string;
     images?: string[];
     name?: string;
+};
+type LogprobEntry = {
+    token: string;
+    logprob: number;
+    top_logprobs?: Array<{
+        token: string;
+        logprob: number;
+    }>;
 };
 type ChatParams = {
     model?: string;
@@ -63,16 +73,9 @@ type ChatParams = {
     onChunk?: ((chunk: string, meta: {
         kind: 'content' | 'thinking';
     }) => void) | null;
+    onLogprob?: ((entries: LogprobEntry[]) => void) | null;
     ollamaOutput?: boolean;
     signal?: AbortSignal;
-};
-type LogprobEntry = {
-    token: string;
-    logprob: number;
-    top_logprobs?: Array<{
-        token: string;
-        logprob: number;
-    }>;
 };
 type ChatResult = {
     content: string;
@@ -85,7 +88,6 @@ type ChatResult = {
 type ProviderClient = {
     chat: (p: ChatParams) => Promise<ChatResult>;
 };
-/** per-call wire stats feeding the adaptive concurrency scaler */
 type BatchStats = {
     calls: number;
     errors: number;
@@ -93,15 +95,16 @@ type BatchStats = {
     timeouts: number;
     latencies: number[];
 };
-/** one checker persona: base personas respect the checks budget, `full` ones read the whole draft */
 type CheckerPersona = {
     label: string;
     system: string;
     model?: string;
     full?: boolean;
+    specialist?: boolean;
 };
 type DeepthinkOptions = {
     model?: string;
+    roleModels?: Partial<Record<RoleName, string>>;
     type?: string;
     depth?: number;
     checks?: number;
@@ -109,6 +112,7 @@ type DeepthinkOptions = {
     onChunk?: ((chunk: string, meta: {
         kind: 'content' | 'thinking';
     }) => void) | null;
+    onLogprob?: ((entries: LogprobEntry[]) => void) | null;
     mixtureModels?: Array<string | {
         name: string;
         callChat?: (...a: unknown[]) => Promise<unknown>;
@@ -134,6 +138,9 @@ type DeepthinkOptions = {
     _groundTruth?: unknown;
     analytical?: boolean;
     cognitiveFlow?: boolean;
+    cognitiveMemory?: CognitiveMemory;
+    intentFraming?: boolean;
+    prmLogPath?: string;
     _skipAnalytical?: boolean;
     _skipCognitiveFlow?: boolean;
     systemPrompt?: string;
@@ -151,6 +158,8 @@ type DeepthinkOptions = {
     keep_alive?: string;
     max_tokens?: number;
     ollamaOutput?: boolean;
+    replaceThinking?: boolean;
+    thinkingPrefill?: boolean;
     autoChoose?: boolean;
     forceStream?: boolean;
     _globalBudget?: {
@@ -166,6 +175,7 @@ type DeepthinkOptions = {
     _truncatableMessages?: ChatMessage[];
     verbose?: boolean;
     provider?: string;
+    blockPrivateIps?: boolean;
     _trace?: TraceStore;
     _batchStats?: BatchStats;
     _phase?: string;
@@ -183,6 +193,8 @@ type DeepthinkOptions = {
 declare class Brain {
     workingMemory: Array<{
         _failCount?: number;
+        priority?: number;
+        ts?: number;
     } & Record<string, unknown>>;
     semantic: string[];
     capacity: number;
@@ -235,10 +247,10 @@ export interface EffortProfile {
     useSandbox: boolean;
 }
 export declare const EFFORT_PROFILES: Record<EffortTier, EffortProfile>;
-/** ollama /api/show capability probe; null when the probe cannot answer */
 export declare function modelSupportsThinking(model: string, opts?: string | {
     host?: string;
     provider?: string;
+    blockPrivateIps?: boolean;
 }): Promise<boolean | null>;
 export declare class Deepthink extends EventEmitter {
     model: string;
@@ -257,6 +269,7 @@ export declare class Deepthink extends EventEmitter {
     _globalLogBridge: (e: LogEvent) => void;
     _lastTrace: TraceStore | null;
     _lastPlan: EffortPlan | null;
+    _lastIntuition: IntuitionAssessment | null;
     _lastTriage: CheckTriage | null;
     _lastSoundness: number | null;
     _activeCalls: number;
@@ -304,34 +317,22 @@ export declare class Deepthink extends EventEmitter {
         traceMode?: string;
         maxConcurrency?: number;
     });
-    /**
-     * Cleans up global event listeners to prevent memory leaks.
-     * Call this when you are finished with a Deepthink instance in long-running applications.
-     */
     destroy(): void;
+    _modelForRole(role: RoleName, opts: DeepthinkOptions): string;
     _log(level: LogLevel, source: string, msg: string): void;
-    /** synthetic trace event for decision gates that are not LLM calls */
     _traceNote(trace: TraceStore | null | undefined, phase: string, model: string, note: string, response?: string): void;
     _syncConcurrency(): void;
     _newBatch(): BatchStats;
-    /** queue a task on the limiter; p-queue types add `void` for paused queues */
     private _enqueue;
-    /** sibling modules type callChat with unknown[] messages; adapt once */
     private _looseCallChat;
-    /** accumulate per-call stats (attempts that hit the wire) */
     _recordBatchCall(ok: boolean, rateLimited: boolean, timedOut: boolean, latencyMs: number, batch?: BatchStats): void;
-    /** hand one finished batch to the scaler so it can double/hold/halve. */
     _flushBatch(b: BatchStats): void;
-    /** when all in-flight direct calls drain, hand the instance batch to the scaler.
-     *  generate() flows flush their own per-call batch instead (see generate). */
     _maybeFlushBatch(): void;
     getNextApiKey(): Promise<string | null>;
     _markKeyFailure(key: string | null): void;
     _markKeySuccess(key: string | null): void;
     buildClient(key: string | null): ProviderClient;
     normalizeMessages(input: unknown, opts?: DeepthinkOptions): ChatMessage[];
-    /** hyperparameter tuner: bounded and fed a short task summary, never the
-     *  whole prompt; falls back to null (profile defaults) if it won't emit JSON. */
     private _chooseSampling;
     callChat(messages: ChatMessage[], stream?: boolean, onChunk?: ((chunk: string, meta: {
         kind: 'content' | 'thinking';
@@ -341,16 +342,15 @@ export declare class Deepthink extends EventEmitter {
         task?: string;
         tasks?: string[];
     }>;
-    /** the persona roster for one check pass (shared by runChecks and the loop's counts) */
     private _checkerRoster;
-    /** fast triage gate before the checker pass; null unless the model itself answered */
+    private _assessLatentIntent;
+    private _assessIntuition;
     private _triageCheckPass;
     runChecks(input: unknown, response: string, checksCount: number, opts?: DeepthinkOptions, groundTruth?: {
         value: unknown;
         sandboxValidated?: boolean;
     } | null, sandboxPrefix?: ChatMessage[], roster?: CheckerPersona[]): Promise<CheckResult[]>;
     consolidateBrainMemory(brain: Brain, opts?: DeepthinkOptions): Promise<void>;
-    /** effort=auto planning; any failure leaves depth/checks on legacy defaults */
     private _planEffort;
     generate(input: unknown, opts?: DeepthinkOptions): Promise<unknown>;
     private _generateInner;

@@ -8,19 +8,22 @@ import Deepthink from '../dist/index.js';
 
 type Msg = { role: string; content: string };
 type Call = { messages: Msg[]; opts: Record<string, unknown> };
+type StubResult = { content: string; promptTokens: number; responseTokens: number };
+type CallChatFn = (
+  messages: Msg[],
+  stream: boolean,
+  onChunk: unknown,
+  opts: Record<string, unknown>
+) => Promise<StubResult>;
 
 function makeStub(reply = '42') {
   const calls: Call[] = [];
   const dt = new Deepthink('stub-model', [], { provider: 'ollama' });
-  (dt as unknown as { callChat: (...a: unknown[]) => Promise<{ content: string }> }).callChat = async (
-    messages: Msg[],
-    _stream: boolean,
-    _onChunk: unknown,
-    opts: Record<string, unknown>
-  ) => {
+  const stubbed: CallChatFn = async (messages, _stream, _onChunk, opts) => {
     calls.push({ messages, opts });
     return { content: reply, promptTokens: 1, responseTokens: 1 };
   };
+  (dt as unknown as { callChat: CallChatFn }).callChat = stubbed;
   return { dt, calls };
 }
 
@@ -56,50 +59,73 @@ const nonProofInputs = [
   'Find the value of n that satisfies 2n = 10',
 ];
 
-// ---- isProofProblem: proof-only checker personas fire on proof inputs ----
-for (const p of proofInputs) {
+for (let i = 0; i < proofInputs.length; i++) {
+  const p = proofInputs[i];
   const { dt, calls } = makeStub('{"verdict":"YES","reason":"ok"}');
-  await dt.runChecks(p, 'ANSWER: yes', 3, { checkStyle: 'full' });
-  const text = allText(calls);
-  check(
-    `proof personas fire: ${p.slice(0, 44)}`,
-    text.includes('Case Exhaustion Checker') && text.includes('Lemma Validator') && text.includes('Counterexample Hunter')
-  );
-}
-for (const p of nonProofInputs) {
-  const { dt, calls } = makeStub('{"verdict":"YES","reason":"ok"}');
-  await dt.runChecks(p, 'ANSWER: 42', 3, { checkStyle: 'full' });
-  const text = allText(calls);
-  check(
-    `no proof personas: ${p.slice(0, 44)}`,
-    !/Case Exhaustion Checker|Lemma Validator|Counterexample Hunter/.test(text)
-  );
+  try {
+    await dt.runChecks(p, 'ANSWER: yes', 3, { checkStyle: 'full' });
+    const text = allText(calls);
+    check(
+      `proof personas fire: ${p.slice(0, 44)}`,
+      text.includes('Check for missing boundary cases')
+        && text.includes('Flag unjustified')
+        && text.includes('Hunt a counterexample')
+    );
+  } finally {
+    dt.destroy();
+  }
 }
 
-// ---- estimateDifficulty: budget forcing lands on hard proof problems ----
+for (let i = 0; i < nonProofInputs.length; i++) {
+  const p = nonProofInputs[i];
+  const { dt, calls } = makeStub('{"verdict":"YES","reason":"ok"}');
+  try {
+    await dt.runChecks(p, 'ANSWER: 42', 3, { checkStyle: 'full' });
+    const text = allText(calls);
+    check(
+      `no proof personas: ${p.slice(0, 44)}`,
+      !/Check for missing boundary cases|Flag unjustified|Hunt a counterexample/.test(text)
+    );
+  } finally {
+    dt.destroy();
+  }
+}
+
 {
   const hardProof =
     'Prove that for all integers n ≥ 3, if we list the divisors of n! in increasing order, the differences between consecutive divisors form a non-decreasing sequence. Consider the prime factorization and the distribution of divisors, the multiplicative structure of factorials, and construct a rigorous argument by induction for every integer n in the range.';
   const { dt, calls } = makeStub('42');
-  await dt.generate(hardProof, { depth: 0, checks: 0 });
-  const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
-  check('long proof problem gets budget forcing', user.includes('Wait. Let me reconsider this step by step.'));
-  check('enumeration problem gets edge-case directive', user.includes('explicitly list ALL edge cases and boundary values'));
-  check('hard proof fires at least one model call', calls.length >= 1);
+  try {
+    await dt.generate(hardProof, { depth: 0, checks: 0 });
+    const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    check('long proof problem gets re-check directive', user.includes('Re-check this step by step before answering.'));
+    check('enumeration problem gets boundary-values directive', user.includes('Explicitly check boundary values'));
+    check('hard proof fires at least one model call', calls.length >= 1);
+  } finally {
+    dt.destroy();
+  }
 }
 {
   const { dt, calls } = makeStub('42');
-  await dt.generate('Compute 2^100', { depth: 0, checks: 0 });
-  const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
-  check('short compute problem gets no budget forcing', !user.includes('Wait. Let me reconsider this step by step.'));
-  check('non-enumeration gets no edge-case directive', !user.includes('explicitly list ALL edge cases and boundary values'));
+  try {
+    await dt.generate('Compute 2^100', { depth: 0, checks: 0 });
+    const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    check('short compute problem gets no re-check directive', !user.includes('Re-check this step by step before answering.'));
+    check('non-enumeration gets no boundary-values directive', !user.includes('Explicitly check boundary values'));
+  } finally {
+    dt.destroy();
+  }
 }
 {
   const borderline = 'Find all primes p such that p + 2 is also prime';
   const { dt, calls } = makeStub('42');
-  await dt.generate(borderline, { depth: 0, checks: 0 });
-  const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
-  check('enumeration primes question gets edge-case directive', user.includes('explicitly list ALL edge cases and boundary values'));
+  try {
+    await dt.generate(borderline, { depth: 0, checks: 0 });
+    const user = calls[calls.length - 1].messages.filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    check('enumeration primes question gets boundary-values directive', user.includes('Explicitly check boundary values'));
+  } finally {
+    dt.destroy();
+  }
 }
 
 console.log(`\nproofWorkflow: ${pass} passed, ${fail} failed`);

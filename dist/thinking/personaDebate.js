@@ -1,39 +1,52 @@
-// thinking/personaDebate.ts
 import { messagesToText, stripThinkBlocks } from './dataTypes.js';
 import { tryParseJsonSafe } from '../parse/json.js';
 import { z } from 'zod';
 async function debateRound(callChat, topic, persona, priorText, opts) {
     const sys = persona === 'A'
-        ? 'You are Agent A. Make the strongest possible case for the correct answer. Be precise, cite assumptions. If you change your mind, say so explicitly. Keep it under 180 words.'
-        : 'You are Agent B. Argue AGAINST Agent A. Find flaws, missing steps, alternative interpretations. Be specific. If A is right, say so. Keep it under 180 words.';
+        ? 'Argue the strongest case for the right answer. Be clear about assumptions and revise if convinced. Max 180 words.'
+        : 'Critique Agent A directly: find flaws, missing steps, or better interpretations. Agree if A is right. Max 180 words.';
     const user = priorText
-        ? `Topic: ${topic}\n\nOpponent's last statement:\n${priorText}\n\nYour response:`
-        : `Topic: ${topic}\n\nState your opening position in under 180 words:`;
+        ? `Topic: ${topic}\n\nOpponent's last message:\n${priorText}\n\nYour reply:`
+        : `Topic: ${topic}\n\nOpening argument (max 180 words):`;
     const r = await callChat([{ role: 'system', content: sys }, { role: 'user', content: user }], false, null, { ...opts, think: false, autoSystemPrompt: false, samplingProfile: 'reasoning' });
     return stripThinkBlocks(r.content || '').trim();
 }
 const VerdictSchema = z.object({
     winner: z.enum(['A', 'B', 'tie']),
     synthesis: z.string(),
-    reason: z.string().optional()
+    reason: z.string().optional(),
 });
-async function judge(callChat, topic, textA, textB, opts) {
+async function judgeOnce(callChat, topic, first, second, opts) {
     const r = await callChat([
         {
             role: 'system',
-            content: "You are an impartial judge. Compare two agents' answers and pick the stronger one. " +
-                'If neither is good, say so. Output ONLY valid JSON: ' +
-                '{"winner":"A"|"B"|"tie","synthesis":"the final integrated answer","reason":"short reason"}'
+            content: 'Compare the two answers and pick the stronger one based on accuracy and reasoning, never length. Output JSON only: {"winner":"A"|"B"|"tie","synthesis":"merged final answer","reason":"short reason"}.',
         },
-        { role: 'user', content: `Topic: ${topic}\n\nAgent A:\n${textA}\n\nAgent B:\n${textB}\n\nVerdict:` }
+        { role: 'user', content: `Topic: ${topic}\n\nAgent A:\n${first}\n\nAgent B:\n${second}\n\nVerdict:` },
     ], false, null, { ...opts, think: false, autoSystemPrompt: false, samplingProfile: 'verify' });
-    const parsed = tryParseJsonSafe(r.content || '', VerdictSchema);
-    if (parsed)
-        return parsed;
+    return tryParseJsonSafe(r.content || '', VerdictSchema);
+}
+async function judge(callChat, topic, textA, textB, opts) {
+    // run both AB and BA orders so position bias cannot decide the winner
+    const [ab, ba] = await Promise.all([
+        judgeOnce(callChat, topic, textA, textB, opts),
+        judgeOnce(callChat, topic, textB, textA, opts),
+    ]);
+    const flipped = ba ? (ba.winner === 'A' ? 'B' : (ba.winner === 'B' ? 'A' : 'tie')) : null;
+    if (ab && flipped && ab.winner === flipped)
+        return ab;
+    if (ab && !flipped)
+        return { ...ab, winner: 'tie', reason: `single order only (${ab.reason || 'other parse failed'})` };
+    if (ba && !ab)
+        return { winner: 'tie', synthesis: ba.synthesis, reason: `single order only (${ba.reason || 'other parse failed'})` };
+    const merged = await callChat([
+        { role: 'system', content: 'Merge the accurate parts of both answers into one brief final response. No intro.' },
+        { role: 'user', content: `Topic: ${topic}\n\nAnswer 1:\n${textA}\n\nAnswer 2:\n${textB}\n\nFinal answer:` },
+    ], false, null, { ...opts, think: false, autoSystemPrompt: false, samplingProfile: 'verify' });
     return {
-        winner: textA.length >= textB.length ? 'A' : 'B',
-        synthesis: textA.length >= textB.length ? textA : textB,
-        reason: 'json parse failed, fell back to length'
+        winner: 'tie',
+        synthesis: stripThinkBlocks(merged.content || '').trim() || ab?.synthesis || ba?.synthesis || textA,
+        reason: 'judges disagreed across AB/BA order',
     };
 }
 export async function runDebate(callChat, input, opts = {}) {

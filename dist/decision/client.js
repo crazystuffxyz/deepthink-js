@@ -1,9 +1,10 @@
-// decision/client.ts
-// System One decision client: provider resolution, caching, calibration, retries and heuristic fallback.
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { estimateTokens, normalizeAnswers, normalizeQuestions, validateQuestion, validateState, } from './schemas.js';
+import { dirname, resolve } from 'node:path';
+import { assertPublicUrl, safeHttpUrl } from '../internet/netGuard.js';
+import { estimateTokens, normalizeAnswers, normalizeQuestions, validateQuestion, validateState } from './schemas.js';
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
 function isObj(v) {
     return !!v && typeof v === 'object' && !Array.isArray(v);
 }
@@ -11,22 +12,31 @@ function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
 }
 function putKey(obj, key, value) {
+    if (RESERVED.has(key))
+        return;
     Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 }
-function cloneDeep(v) {
+function cloneDeep(v, seen = new WeakSet()) {
     if (v === null || typeof v !== 'object')
         return v;
-    if (Array.isArray(v))
-        return v.map((x) => cloneDeep(x));
+    if (seen.has(v))
+        return null;
+    seen.add(v);
+    if (Array.isArray(v)) {
+        const arr = v.map((x) => cloneDeep(x, seen));
+        seen.delete(v);
+        return arr;
+    }
     const out = {};
     for (const [k, x] of Object.entries(v))
-        putKey(out, k, cloneDeep(x));
+        putKey(out, k, cloneDeep(x, seen));
+    seen.delete(v);
     return out;
 }
 function clamp01(n) {
     if (!Number.isFinite(n))
         return 0;
-    return n < 0 ? 0 : n > 1 ? 1 : n;
+    return n < 0 ? 0 : (n > 1 ? 1 : n);
 }
 function errMsg(err) {
     if (err instanceof Error && err.message)
@@ -62,29 +72,33 @@ function envNum(key) {
 function pickPositive(supplied, fromEnv, fallback) {
     if (typeof supplied === 'number' && Number.isFinite(supplied) && supplied > 0)
         return supplied;
-    if (fromEnv !== null && fromEnv > 0)
-        return fromEnv;
-    return fallback;
+    return fromEnv !== null && fromEnv > 0 ? fromEnv : fallback;
 }
-export function appendCalibration(path, rec) {
-    if (!path)
-        throw new Error('appendCalibration: path required');
-    const dir = dirname(path);
+function checkCalPath(filePath) {
+    const s = String(filePath || '').trim();
+    if (!s || s.includes('\0'))
+        throw new Error('invalid calibration path');
+    return resolve(s);
+}
+export function appendCalibration(filePath, rec) {
+    const full = checkCalPath(filePath);
+    const dir = dirname(full);
     if (dir && dir !== '.')
-        mkdirSync(dir, { recursive: true });
-    appendFileSync(path, JSON.stringify(rec) + '\n', 'utf8');
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+    appendFileSync(full, JSON.stringify(rec) + '\n', { encoding: 'utf8', mode: 0o600 });
 }
-export function readCalibration(path) {
+export function readCalibration(filePath) {
     let text;
     try {
-        text = readFileSync(path, 'utf8');
+        text = readFileSync(checkCalPath(filePath), 'utf8');
     }
     catch {
         return [];
     }
     const out = [];
-    for (const line of text.split(/\r?\n/)) {
-        const t = line.trim();
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        const t = lines[i].trim();
         if (!t)
             continue;
         try {
@@ -92,9 +106,7 @@ export function readCalibration(path) {
             if (isObj(rec))
                 out.push(rec);
         }
-        catch {
-            // one bad line should not hide the rest
-        }
+        catch { }
     }
     return out;
 }
@@ -103,7 +115,8 @@ export function brierScore(preds) {
         return 0;
     let n = 0;
     let sum = 0;
-    for (const it of preds) {
+    for (let i = 0; i < preds.length; i++) {
+        const it = preds[i];
         if (!it || typeof it !== 'object')
             continue;
         const p = Number(it.p);
@@ -122,7 +135,8 @@ export function calibrationSummary(records) {
     let confSum = 0;
     let confN = 0;
     let outcomesFilled = 0;
-    for (const r of list) {
+    for (let i = 0; i < list.length; i++) {
+        const r = list[i];
         if (!isObj(r))
             continue;
         if (typeof r.confidence === 'number' && Number.isFinite(r.confidence)) {
@@ -149,7 +163,8 @@ function buildCalibrationRecord(result) {
     let confN = 0;
     let choiceProb;
     let noulProb;
-    for (const a of entries) {
+    for (let i = 0; i < entries.length; i++) {
+        const a = entries[i];
         if (!a)
             continue;
         if (a.type === 'noul') {
@@ -192,23 +207,17 @@ function recordCalibration(opts, result) {
             try {
                 opts.onCalibration(rec);
             }
-            catch {
-                // callback errors stay local
-            }
+            catch { }
         }
-        const path = (typeof opts?.calibrationPath === 'string' && opts.calibrationPath.trim()) || envStr('DEEPTHINK_DECISION_CALIBRATION');
-        if (path) {
+        const calPath = (typeof opts?.calibrationPath === 'string' && opts.calibrationPath.trim()) || envStr('DEEPTHINK_DECISION_CALIBRATION');
+        if (calPath) {
             try {
-                appendCalibration(path, rec);
+                appendCalibration(calPath, rec);
             }
-            catch {
-                // calibration is best effort
-            }
+            catch { }
         }
     }
-    catch {
-        // never let calibration break a decision
-    }
+    catch { }
 }
 const DEFAULT_CACHE_TTL_MS = 300_000;
 const DEFAULT_CACHE_MAX = 256;
@@ -229,9 +238,7 @@ function canonicalJson(v) {
     if (Array.isArray(v))
         return '[' + v.map((x) => (x === undefined ? 'null' : canonicalJson(x))).join(',') + ']';
     const obj = v;
-    const keys = Object.keys(obj)
-        .filter((k) => obj[k] !== undefined && typeof obj[k] !== 'function' && typeof obj[k] !== 'symbol')
-        .sort();
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && typeof obj[k] !== 'function' && typeof obj[k] !== 'symbol').sort();
     return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(obj[k])).join(',') + '}';
 }
 export function decisionCacheKey(input) {
@@ -244,10 +251,9 @@ export function decisionCacheKey(input) {
             qMap = input.questions;
     }
     const ids = Object.keys(qMap).sort();
-    const questions = ids.map((id) => [id, qMap[id]]);
     const payload = {
         state: input.state,
-        questions,
+        questions: ids.map((id) => [id, qMap[id]]),
         model: input.model ?? '',
         provider: input.provider ?? '',
     };
@@ -268,9 +274,7 @@ export class DecisionCache {
     maxEntries;
     constructor(opts = {}) {
         this.ttlOverride = typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0 ? opts.ttlMs : null;
-        this.maxEntries = typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries > 0
-            ? Math.floor(opts.maxEntries)
-            : DEFAULT_CACHE_MAX;
+        this.maxEntries = typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries > 0 ? Math.floor(opts.maxEntries) : DEFAULT_CACHE_MAX;
     }
     get ttlMs() {
         if (this.ttlOverride !== null)
@@ -283,9 +287,7 @@ export class DecisionCache {
         }
         return DEFAULT_CACHE_TTL_MS;
     }
-    get size() {
-        return this.store.size;
-    }
+    get size() { return this.store.size; }
     get(key) {
         const hit = this.store.get(key);
         if (!hit)
@@ -310,17 +312,11 @@ export class DecisionCache {
             this.store.delete(oldest.value);
         }
     }
-    delete(key) {
-        return this.store.delete(key);
-    }
-    clear() {
-        this.store.clear();
-    }
+    delete(key) { return this.store.delete(key); }
+    clear() { this.store.clear(); }
 }
 export const decisionCache = new DecisionCache();
-export function resetDecisionCache() {
-    decisionCache.clear();
-}
+export function resetDecisionCache() { decisionCache.clear(); }
 class DecisionError extends Error {
     status;
     retryable;
@@ -345,45 +341,65 @@ function extractErrorMessage(text) {
             if (typeof j.error === 'string' && j.error)
                 return j.error;
             if (isObj(j.error) && typeof j.error.message === 'string' && j.error.message) {
-                // openrouter {error:{code,message}} keeps the code visible
                 return j.error.code != null ? `${j.error.code}: ${j.error.message}` : j.error.message;
             }
             if (typeof j.message === 'string' && j.message)
                 return j.message;
             if (Array.isArray(j.errors) && j.errors.length) {
-                return j.errors
-                    .map((e) => {
+                return j.errors.map((e) => {
                     if (typeof e === 'string')
                         return e;
                     if (isObj(e) && typeof e.message === 'string')
                         return e.code != null ? `${e.code}: ${e.message}` : e.message;
                     return safeJson(e);
-                })
-                    .join('; ');
+                }).join('; ');
             }
         }
     }
-    catch {
-        // plain text body
-    }
+    catch { }
     return t.slice(0, 300);
 }
-async function postOnce(url, bodyText, headers, timeoutMs, outer) {
+async function readTextCapped(res, maxBytes) {
+    if (!res.body)
+        return await res.text();
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                await reader.cancel().catch(() => { });
+                throw new DecisionError(`response too large (> ${maxBytes} bytes)`, { retryable: false });
+            }
+            chunks.push(value);
+        }
+        return Buffer.concat(chunks).toString('utf8');
+    }
+    catch (err) {
+        await reader.cancel().catch(() => { });
+        throw err;
+    }
+}
+async function postOnce(url, bodyText, headers, timeoutMs, outer, blockPrivate) {
+    if (!safeHttpUrl(url))
+        throw new DecisionError(`blocked or invalid url: ${url}`, { retryable: false });
+    if (blockPrivate)
+        await assertPublicUrl(url);
     if (outer?.aborted)
         throw new DecisionError('aborted by caller', { aborted: true });
     const ctrl = new AbortController();
     let timedOut = false;
-    const timer = setTimeout(() => {
-        timedOut = true;
-        ctrl.abort();
-    }, Math.max(1, timeoutMs));
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, Math.max(1, timeoutMs));
     const onAbort = () => ctrl.abort();
     if (outer)
         outer.addEventListener('abort', onAbort, { once: true });
     try {
         const res = await fetch(url, { method: 'POST', headers, body: bodyText, signal: ctrl.signal });
-        const text = await res.text();
-        return { status: res.status, text };
+        return { status: res.status, text: await readTextCapped(res, MAX_RESPONSE_BYTES) };
     }
     catch (err) {
         if (err instanceof DecisionError)
@@ -400,78 +416,104 @@ async function postOnce(url, bodyText, headers, timeoutMs, outer) {
             outer.removeEventListener('abort', onAbort);
     }
 }
-async function postJson(url, bodyText, headers, timeoutMs, maxRetries, outer, label) {
+async function postJson(url, bodyText, headers, timeoutMs, maxRetries, outer, label, blockPrivate) {
     const attempts = 1 + Math.max(0, Math.floor(maxRetries));
     let last = null;
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    for (let i = 0; i < attempts; i++) {
         try {
-            const res = await postOnce(url, bodyText, headers, timeoutMs, outer);
+            const res = await postOnce(url, bodyText, headers, timeoutMs, outer, blockPrivate);
             if (res.status >= 200 && res.status < 300) {
                 try {
                     return JSON.parse(res.text);
                 }
                 catch {
-                    throw new DecisionError(`${label}: malformed response (invalid JSON)`, { status: res.status, retryable: false });
+                    throw new DecisionError(`${label}: invalid JSON response`, { status: res.status, retryable: false });
                 }
             }
-            const detail = extractErrorMessage(res.text);
-            const retryable = res.status >= 500;
-            throw new DecisionError(`${label} HTTP ${res.status}: ${detail}`, { status: res.status, retryable });
+            throw new DecisionError(`${label} HTTP ${res.status}: ${extractErrorMessage(res.text)}`, { status: res.status, retryable: res.status >= 500 });
         }
         catch (err) {
             const de = err instanceof DecisionError ? err : new DecisionError(errMsg(err), { retryable: true });
             last = de;
-            if (!de.retryable || de.aborted || outer?.aborted || attempt === attempts - 1)
+            if (!de.retryable || de.aborted || outer?.aborted || i === attempts - 1)
                 throw de;
         }
     }
     throw last ?? new DecisionError(`${label}: request failed`, { retryable: false });
 }
 const discoveryCache = new Map();
+const discoveryFailures = new Map();
 const DISCOVERY_TTL_MS = 60_000;
-const DISCOVERY_PREFERRED = ['clef-2:cloud', 'clef:cloud'];
-async function discoverOllama(host, timeoutMs, outer) {
+const DISCOVERY_FAIL_TTL_MS = 30_000;
+const DISCOVERY_PREFERRED = ['clef-2:cloud', 'clef:cloud', 'clef-2', 'clef-flash', 'clef'];
+let discoveryFailTtlOverride = null;
+export function setDecisionDiscoveryFailTtlMs(ms) {
+    discoveryFailTtlOverride = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+function discoveryFailTtlMs() {
+    return discoveryFailTtlOverride ?? DISCOVERY_FAIL_TTL_MS;
+}
+function markDiscoveryFailure(host) {
+    discoveryCache.delete(host);
+    discoveryFailures.set(host, Date.now());
+    while (discoveryFailures.size > 8) {
+        const oldest = discoveryFailures.keys().next();
+        if (oldest.done)
+            break;
+        discoveryFailures.delete(oldest.value);
+    }
+}
+async function discoverOllama(host, timeoutMs, outer, blockPrivate) {
     const hit = discoveryCache.get(host);
     if (hit && Date.now() - hit.at < DISCOVERY_TTL_MS) {
         discoveryCache.delete(host);
         discoveryCache.set(host, hit);
         return { ok: true, models: hit.models, model: hit.model };
     }
-    if (outer?.aborted)
+    const failedAt = discoveryFailures.get(host);
+    if (failedAt !== undefined) {
+        const failTtl = discoveryFailTtlMs();
+        if (failTtl > 0 && Date.now() - failedAt < failTtl)
+            return { ok: false, models: [], model: null };
+        discoveryFailures.delete(host);
+    }
+    if (outer?.aborted || !safeHttpUrl(host))
         return { ok: false, models: [], model: null };
+    if (blockPrivate) {
+        try {
+            await assertPublicUrl(host);
+        }
+        catch {
+            return { ok: false, models: [], model: null };
+        }
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutMs));
     const onAbort = () => ctrl.abort();
     outer?.addEventListener('abort', onAbort, { once: true });
     try {
         const res = await fetch(`${host}/api/tags`, { method: 'GET', signal: ctrl.signal });
-        const text = await res.text();
-        if (res.status < 200 || res.status >= 300)
+        const text = await readTextCapped(res, MAX_RESPONSE_BYTES);
+        if (res.status < 200 || res.status >= 300) {
+            markDiscoveryFailure(host);
             return { ok: false, models: [], model: null };
+        }
         const json = JSON.parse(text);
         const list = isObj(json) && Array.isArray(json.models) ? json.models : [];
         const names = [];
-        for (const m of list) {
+        for (let i = 0; i < list.length; i++) {
+            const m = list[i];
             if (!isObj(m))
                 continue;
-            const name = typeof m.name === 'string' && m.name ? m.name : typeof m.model === 'string' && m.model ? m.model : '';
-            if (!name)
-                continue;
+            const name = typeof m.name === 'string' && m.name ? m.name : (typeof m.model === 'string' && m.model ? m.model : '');
             const caps = Array.isArray(m.capabilities) ? m.capabilities : [];
-            if (caps.includes('decision'))
+            if (name && caps.includes('decision'))
                 names.push(name);
         }
-        let model = null;
-        for (const pref of DISCOVERY_PREFERRED) {
-            if (names.includes(pref)) {
-                model = pref;
-                break;
-            }
-        }
-        if (!model && names.length)
-            model = names[0];
+        const model = DISCOVERY_PREFERRED.find((p) => names.includes(p)) ?? names[0] ?? null;
         discoveryCache.delete(host);
         discoveryCache.set(host, { at: Date.now(), models: names, model });
+        discoveryFailures.delete(host);
         while (discoveryCache.size > 8) {
             const oldest = discoveryCache.keys().next();
             if (oldest.done)
@@ -481,6 +523,8 @@ async function discoverOllama(host, timeoutMs, outer) {
         return { ok: true, models: names, model };
     }
     catch {
+        if (!outer?.aborted)
+            markDiscoveryFailure(host);
         return { ok: false, models: [], model: null };
     }
     finally {
@@ -490,13 +534,12 @@ async function discoverOllama(host, timeoutMs, outer) {
 }
 export function resetDecisionDiscoveryCache() {
     discoveryCache.clear();
+    discoveryFailures.clear();
 }
 const PROVIDER_NAMES = ['ollama', 'cloudflare', 'openrouter', 'typesafe', 'compat', 'heuristic'];
 function ollamaHost(baseUrl) {
     const raw = (typeof baseUrl === 'string' && baseUrl.trim()) || envStr('OLLAMA_HOST') || 'http://localhost:11434';
-    let h = raw;
-    if (!/^https?:\/\//i.test(h))
-        h = `http://${h}`;
+    const h = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
     return h.replace(/\/api\/?$/i, '').replace(/\/+$/, '');
 }
 function stripBase(raw) {
@@ -506,8 +549,8 @@ function isLocalBase(base) {
     const raw = String(base || '').trim();
     const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
     try {
-        const host = new URL(candidate).hostname.toLowerCase();
-        return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === '0.0.0.0';
+        const h = new URL(candidate).hostname.toLowerCase();
+        return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h === '0.0.0.0';
     }
     catch {
         return false;
@@ -516,21 +559,15 @@ function isLocalBase(base) {
 const CLOUDFLARE_DEFAULT_MODEL = 'clef-2';
 const OPENROUTER_DEFAULT_MODEL = 'cloudflare/clef-flash';
 function shortCloudflareModel(model) {
-    let m = String(model || '').trim();
-    m = m.replace(/^@cf\/cloudflare\//i, '');
-    m = m.replace(/:cloud$/i, '').replace(/-cloud$/i, '');
-    return m || CLOUDFLARE_DEFAULT_MODEL;
+    return String(model || '').trim().replace(/^@cf\/cloudflare\//i, '').replace(/:cloud$/i, '').replace(/-cloud$/i, '') || CLOUDFLARE_DEFAULT_MODEL;
 }
-// model id shape names the provider when none was given
 function inferProvider(model) {
     const m = model.trim();
     if (/^@cf\//i.test(m))
         return 'cloudflare';
     if (m.includes('/'))
         return 'openrouter';
-    if (m.includes(':'))
-        return 'ollama';
-    return null;
+    return m.includes(':') ? 'ollama' : null;
 }
 function hasCloudflareCreds(opts) {
     const optKey = typeof opts.apiKey === 'string' ? opts.apiKey.trim() : '';
@@ -551,7 +588,7 @@ async function resolveTarget(opts, timeoutMs, signal) {
             if (explicitModel)
                 return { provider, model: explicitModel };
             const host = ollamaHost(opts.baseUrl);
-            const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal);
+            const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal, opts.blockPrivateIps);
             if (disc.model)
                 return { provider, model: disc.model };
             return { error: disc.ok ? `ollama: no decision-capable model on daemon at ${host}` : `ollama: daemon unreachable at ${host}` };
@@ -569,7 +606,7 @@ async function resolveTarget(opts, timeoutMs, signal) {
         return { provider: hasCloudflareCreds(opts) ? 'cloudflare' : 'ollama', model: explicitModel };
     }
     const host = ollamaHost(opts.baseUrl);
-    const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal);
+    const disc = await discoverOllama(host, Math.min(timeoutMs, 2000), signal, opts.blockPrivateIps);
     if (disc.ok && disc.model)
         return { provider: 'ollama', model: disc.model };
     if (hasCloudflareCreds(opts))
@@ -577,20 +614,16 @@ async function resolveTarget(opts, timeoutMs, signal) {
     if ((typeof opts.apiKey === 'string' && opts.apiKey.trim()) || envStr('OPENROUTER_API_KEY')) {
         return { provider: 'openrouter', model: OPENROUTER_DEFAULT_MODEL };
     }
-    return { error: 'no decision provider available (no ollama decision model, cloudflare, or openrouter credentials)' };
+    return { error: 'no decision provider available' };
 }
 const POSITIVE_RE = /\b(yes|true|correct|valid|safe|healthy|good|works|working|success|successful|pass|passed|ok|clean|present|supports?|contains?)\b/gi;
 const NEGATIVE_RE = /\b(no|not|false|incorrect|invalid|unsafe|unhealthy|bad|broken|wrong|fail|fails|failed|failure|error|errors|crash|crashes|crashed|missing|absent)\b/gi;
 function heuristicNoul(instructions) {
     const pos = (instructions.match(POSITIVE_RE) || []).length;
     const neg = (instructions.match(NEGATIVE_RE) || []).length;
-    if (pos > neg)
-        return 0.7;
-    if (neg > pos)
-        return 0.3;
-    return 0.5;
+    return pos > neg ? 0.7 : (neg > pos ? 0.3 : 0.5);
 }
-export function heuristicAnswers(state, questions) {
+export function heuristicAnswers(_state, questions) {
     let map;
     try {
         map = normalizeQuestions(questions);
@@ -604,8 +637,7 @@ export function heuristicAnswers(state, questions) {
             return null;
         const text = typeof q.instructions === 'string' ? q.instructions : '';
         if (q.type === 'noul') {
-            const ans = { type: 'noul', noul: heuristicNoul(text) };
-            putKey(out, id, ans);
+            putKey(out, id, { type: 'noul', noul: heuristicNoul(text) });
         }
         else if (q.type === 'choice') {
             const keys = isObj(q.criteria) ? Object.keys(q.criteria) : [];
@@ -613,25 +645,22 @@ export function heuristicAnswers(state, questions) {
                 return null;
             const p = 1 / keys.length;
             const probs = {};
-            for (const k of keys)
-                putKey(probs, k, p);
-            const ans = { type: 'choice', choice: keys[0], probabilities: probs, confidence: keys.length > 1 ? 0 : 1 };
-            putKey(out, id, ans);
+            for (let i = 0; i < keys.length; i++)
+                putKey(probs, keys[i], p);
+            putKey(out, id, { type: 'choice', choice: keys[0], probabilities: probs, confidence: keys.length > 1 ? 0 : 1 });
         }
         else if (q.type === 'score') {
             const crit = Array.isArray(q.criteria) ? q.criteria : [];
             if (!crit.length)
                 return null;
-            const n = crit.length;
-            const p = 1 / n;
+            const p = 1 / crit.length;
             const legend = {};
             const probs = {};
-            for (let i = 0; i < n; i++) {
+            for (let i = 0; i < crit.length; i++) {
                 putKey(legend, String(i), String(crit[i]));
                 putKey(probs, String(i), p);
             }
-            const ans = { type: 'score', score: (n - 1) / 2, legend, probabilities: probs, confidence: n > 1 ? 0 : 1 };
-            putKey(out, id, ans);
+            putKey(out, id, { type: 'score', score: (crit.length - 1) / 2, legend, probabilities: probs, confidence: crit.length > 1 ? 0 : 1 });
         }
         else {
             return null;
@@ -640,7 +669,7 @@ export function heuristicAnswers(state, questions) {
     return out;
 }
 function computeHeuristicAnswers(opts, state, questionsMap) {
-    if (opts && typeof opts.heuristic === 'function') {
+    if (typeof opts?.heuristic === 'function') {
         try {
             const raw = opts.heuristic(state, questionsMap);
             if (raw && typeof raw === 'object') {
@@ -649,9 +678,7 @@ function computeHeuristicAnswers(opts, state, questionsMap) {
                     return norm;
             }
         }
-        catch {
-            // custom heuristic failed; use generic below
-        }
+        catch { }
     }
     try {
         return heuristicAnswers(state, questionsMap);
@@ -666,25 +693,17 @@ function toWireQuestion(q) {
         if (q.criteria && typeof q.criteria === 'object')
             w.criteria = q.criteria;
     }
-    else {
+    else
         w.criteria = q.criteria;
-    }
     return w;
 }
 function prepareForModel(model, questions, quirks) {
     const isNimble = quirks && /nimble/i.test(model);
     const isTev = quirks && !isNimble && /tev1/i.test(model);
-    const out = {
-        mode: isNimble ? 'nimble' : isTev ? 'tev1' : 'default',
-        wireQuestions: {},
-        scoreSources: new Map(),
-    };
+    const out = { mode: isNimble ? 'nimble' : (isTev ? 'tev1' : 'default'), wireQuestions: {}, scoreSources: new Map() };
     for (const [id, q] of Object.entries(questions)) {
-        if (isNimble || isTev) {
-            if (q.type === 'choice' && isObj(q.criteria) && Object.keys(q.criteria).length > 26) {
-                const n = Object.keys(q.criteria).length;
-                throw new DecisionError(`question "${id}": choice criteria has ${n} options (max 26 for ${isNimble ? 'nimble' : 'tev1'})`, { retryable: false });
-            }
+        if ((isNimble || isTev) && q.type === 'choice' && isObj(q.criteria) && Object.keys(q.criteria).length > 26) {
+            throw new DecisionError(`question "${id}": choice criteria exceeds 26 options for ${isNimble ? 'nimble' : 'tev1'}`, { retryable: false });
         }
         if (isTev && q.type === 'score') {
             const crit = {};
@@ -699,9 +718,7 @@ function prepareForModel(model, questions, quirks) {
     return out;
 }
 function choiceToScore(raw, q) {
-    if (!isObj(raw))
-        return raw;
-    if (raw.type === 'score')
+    if (!isObj(raw) || raw.type === 'score')
         return raw;
     const n = q.criteria.length;
     const src = isObj(raw.probabilities) ? raw.probabilities : {};
@@ -728,38 +745,38 @@ function choiceToScore(raw, q) {
 }
 function chunkQuestionMaps(entries, makeBody, maxPayloadBytes, maxPerChunk) {
     const chunks = [];
+    const baseBytes = Buffer.byteLength(JSON.stringify(makeBody({})), 'utf8');
     let ids = [];
     let subset = {};
+    let curBytes = baseBytes;
     const flush = () => {
         if (!ids.length)
             return;
         chunks.push({ ids, text: JSON.stringify(makeBody(subset)) });
         ids = [];
         subset = {};
+        curBytes = baseBytes;
     };
-    for (const [id, q] of entries) {
-        const next = { ...subset };
-        putKey(next, id, q);
-        const trialText = JSON.stringify(makeBody(next));
-        const trialBytes = Buffer.byteLength(trialText, 'utf8');
-        if (trialBytes > maxPayloadBytes) {
+    for (let i = 0; i < entries.length; i++) {
+        const [id, q] = entries[i];
+        const entryBytes = Buffer.byteLength(JSON.stringify(id) + ':' + JSON.stringify(q), 'utf8');
+        const sep = ids.length > 0 ? 1 : 0;
+        if (curBytes + sep + entryBytes > maxPayloadBytes) {
             if (!ids.length)
-                throw new DecisionError(`payload_too_large: ${trialBytes} bytes > ${maxPayloadBytes} bytes`, { retryable: false });
+                throw new DecisionError(`payload_too_large: ${baseBytes + entryBytes} > ${maxPayloadBytes}`, { retryable: false });
             flush();
-            const solo = {};
-            putKey(solo, id, q);
-            const soloText = JSON.stringify(makeBody(solo));
-            const soloBytes = Buffer.byteLength(soloText, 'utf8');
-            if (soloBytes > maxPayloadBytes)
-                throw new DecisionError(`payload_too_large: ${soloBytes} bytes > ${maxPayloadBytes} bytes`, { retryable: false });
+            if (baseBytes + entryBytes > maxPayloadBytes)
+                throw new DecisionError(`payload_too_large: ${baseBytes + entryBytes} > ${maxPayloadBytes}`, { retryable: false });
             ids = [id];
-            subset = solo;
+            putKey(subset, id, q);
+            curBytes = baseBytes + entryBytes;
             if (ids.length >= maxPerChunk)
                 flush();
             continue;
         }
         ids.push(id);
-        subset = next;
+        putKey(subset, id, q);
+        curBytes += sep + entryBytes;
         if (ids.length >= maxPerChunk)
             flush();
     }
@@ -771,7 +788,7 @@ function numOrNull(v) {
 }
 function parseSystemOneEnvelope(json, label) {
     if (!isObj(json))
-        throw new DecisionError(`${label}: malformed response (not an object)`, { retryable: false });
+        throw new DecisionError(`${label}: response is not an object`, { retryable: false });
     let answers = json.answers;
     let inner = null;
     if (!isObj(answers) && isObj(json.response)) {
@@ -780,26 +797,22 @@ function parseSystemOneEnvelope(json, label) {
             answers = inner.answers;
     }
     if (!isObj(answers))
-        throw new DecisionError(`${label}: malformed response (missing answers)`, { retryable: false });
+        throw new DecisionError(`${label}: missing answers`, { retryable: false });
     const model = typeof json.model === 'string' && json.model
         ? json.model
-        : inner && typeof inner.model === 'string' && inner.model
-            ? inner.model
-            : null;
-    const usage = isObj(json.usage) ? json.usage : inner && isObj(inner.usage) ? inner.usage : null;
-    const inputTokens = usage ? numOrNull(usage.input_tokens) ?? numOrNull(usage.prompt_tokens) : null;
-    return { answers, model, inputTokens };
+        : (inner && typeof inner.model === 'string' && inner.model ? inner.model : null);
+    const usage = isObj(json.usage) ? json.usage : (inner && isObj(inner.usage) ? inner.usage : null);
+    return { answers, model, inputTokens: usage ? (numOrNull(usage.input_tokens) ?? numOrNull(usage.prompt_tokens)) : null };
 }
 function parseCloudflareEnvelope(json) {
     if (!isObj(json))
-        throw new DecisionError('cloudflare: malformed response (not an object)', { retryable: false });
-    if (json.success === false) {
+        throw new DecisionError('cloudflare: response is not an object', { retryable: false });
+    if (json.success === false)
         throw new DecisionError(`cloudflare: ${extractErrorMessage(JSON.stringify(json))}`, { retryable: false });
-    }
     const result = isObj(json.result) ? json.result : json;
     let answers = result.answers;
     let inner = null;
-    let model = typeof result.model === 'string' && result.model ? result.model : typeof json.model === 'string' && json.model ? json.model : null;
+    let model = typeof result.model === 'string' && result.model ? result.model : (typeof json.model === 'string' && json.model ? json.model : null);
     if (!isObj(answers) && result.response !== undefined) {
         let resp = result.response;
         if (typeof resp === 'string') {
@@ -807,7 +820,7 @@ function parseCloudflareEnvelope(json) {
                 resp = JSON.parse(resp);
             }
             catch {
-                throw new DecisionError('cloudflare: malformed response (unparseable response string)', { retryable: false });
+                throw new DecisionError('cloudflare: unparseable response string', { retryable: false });
             }
         }
         if (isObj(resp)) {
@@ -818,15 +831,13 @@ function parseCloudflareEnvelope(json) {
         }
     }
     if (!isObj(answers))
-        throw new DecisionError('cloudflare: malformed response (missing answers)', { retryable: false });
-    const usage = isObj(result.usage) ? result.usage : isObj(json.usage) ? json.usage : inner && isObj(inner.usage) ? inner.usage : null;
-    const inputTokens = usage ? numOrNull(usage.input_tokens) ?? numOrNull(usage.prompt_tokens) : null;
-    return { answers, model, inputTokens };
+        throw new DecisionError('cloudflare: missing answers', { retryable: false });
+    const usage = isObj(result.usage) ? result.usage : (isObj(json.usage) ? json.usage : (inner && isObj(inner.usage) ? inner.usage : null));
+    return { answers, model, inputTokens: usage ? (numOrNull(usage.input_tokens) ?? numOrNull(usage.prompt_tokens)) : null };
 }
 async function sendQuestions(ctx, cfg) {
-    const entries = Object.entries(ctx.prepared.wireQuestions);
-    const chunks = chunkQuestionMaps(entries, cfg.makeBody, ctx.maxPayloadBytes, cfg.maxPerChunk);
-    const results = await Promise.allSettled(chunks.map((c) => postJson(cfg.url, c.text, cfg.headers, ctx.timeoutMs, ctx.maxRetries, ctx.signal, cfg.label)));
+    const chunks = chunkQuestionMaps(Object.entries(ctx.prepared.wireQuestions), cfg.makeBody, ctx.maxPayloadBytes, cfg.maxPerChunk);
+    const results = await Promise.allSettled(chunks.map((c) => postJson(cfg.url, c.text, cfg.headers, ctx.timeoutMs, ctx.maxRetries, ctx.signal, cfg.label, ctx.blockPrivateIps)));
     let firstErr = null;
     const parsed = [];
     for (let i = 0; i < results.length; i++) {
@@ -849,12 +860,14 @@ async function sendQuestions(ctx, cfg) {
     const merged = {};
     let model = cfg.defaultModel;
     let tokens = null;
-    for (const { chunk, env } of parsed) {
+    for (let i = 0; i < parsed.length; i++) {
+        const { chunk, env } = parsed[i];
         if (env.model)
             model = env.model;
         if (typeof env.inputTokens === 'number')
             tokens = (tokens ?? 0) + env.inputTokens;
-        for (const id of chunk.ids) {
+        for (let j = 0; j < chunk.ids.length; j++) {
+            const id = chunk.ids[j];
             if (env.answers && hasOwn(env.answers, id))
                 putKey(merged, id, env.answers[id]);
         }
@@ -867,7 +880,6 @@ function makeWireBody(ctx, subset, opts) {
         body.keep_alive = '5m';
     return body;
 }
-// docs carry images as image_url parts inside state
 function openrouterState(state, images) {
     if (!Array.isArray(images))
         return state;
@@ -875,18 +887,17 @@ function openrouterState(state, images) {
     if (!urls.length)
         return state;
     const parts = Array.isArray(state) ? state.slice() : [state];
-    for (const url of urls)
-        parts.push({ type: 'image_url', image_url: { url } });
+    for (let i = 0; i < urls.length; i++)
+        parts.push({ type: 'image_url', image_url: { url: urls[i] } });
     return parts;
 }
 async function callBackend(ctx) {
-    const provider = ctx.provider;
-    if (provider === 'cloudflare') {
+    const p = ctx.provider;
+    if (p === 'cloudflare') {
         const accountId = (typeof ctx.accountId === 'string' && ctx.accountId.trim()) || envStr('CLOUDFLARE_ACCOUNT_ID');
         const token = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || envStr('CLOUDFLARE_API_TOKEN');
-        if (!accountId || !token) {
-            throw new DecisionError('cloudflare: missing account id or api token (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN)', { retryable: false });
-        }
+        if (!accountId || !token)
+            throw new DecisionError('cloudflare: missing account id or api token', { retryable: false });
         const base = stripBase(ctx.baseUrl || 'https://api.cloudflare.com/client/v4');
         const short = shortCloudflareModel(ctx.model);
         const url = `${base}/accounts/${encodeURIComponent(accountId)}/ai/run/@cf/cloudflare/${encodeURIComponent(short)}`;
@@ -905,45 +916,42 @@ async function callBackend(ctx) {
             parse: parseCloudflareEnvelope,
         });
     }
-    if (provider === 'ollama' || provider === 'openrouter' || provider === 'typesafe' || provider === 'compat') {
+    if (p === 'ollama' || p === 'openrouter' || p === 'typesafe' || p === 'compat') {
         const headers = { 'content-type': 'application/json' };
         let url;
         let keepAlive = false;
         let state = ctx.state;
-        if (provider === 'ollama') {
+        if (p === 'ollama') {
             url = `${ollamaHost(ctx.baseUrl)}/v1/systemone`;
             keepAlive = true;
         }
-        else if (provider === 'openrouter') {
+        else if (p === 'openrouter') {
             const key = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || envStr('OPENROUTER_API_KEY');
             if (!key)
                 throw new DecisionError('openrouter: missing OPENROUTER_API_KEY', { retryable: false });
-            // documented route; same body and response shape as systemone
             url = `${stripBase(ctx.baseUrl || 'https://openrouter.ai/api')}/v1/decisions`;
             headers.authorization = `Bearer ${key}`;
             state = openrouterState(ctx.state, ctx.images);
         }
         else {
             const base = stripBase((typeof ctx.baseUrl === 'string' && ctx.baseUrl.trim()) || envStr('DEEPTHINK_DECISION_BASE_URL') || envStr('TYPESAFE_BASE_URL'));
-            if (!base) {
-                throw new DecisionError(`${provider}: missing baseUrl (opts.baseUrl, DEEPTHINK_DECISION_BASE_URL or TYPESAFE_BASE_URL)`, { retryable: false });
-            }
-            const key = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || (provider === 'typesafe' ? envStr('TYPESAFE_API_KEY') : '');
-            if (provider === 'typesafe' && !key && !isLocalBase(base)) {
-                throw new DecisionError('typesafe: missing api key (TYPESAFE_API_KEY or opts.apiKey)', { retryable: false });
-            }
+            if (!base)
+                throw new DecisionError(`${p}: missing baseUrl`, { retryable: false });
+            const key = (typeof ctx.apiKey === 'string' && ctx.apiKey.trim()) || (p === 'typesafe' ? envStr('TYPESAFE_API_KEY') : '');
+            if (p === 'typesafe' && !key && !isLocalBase(base))
+                throw new DecisionError('typesafe: missing api key', { retryable: false });
             if (key)
                 headers.authorization = `Bearer ${key}`;
             url = `${base}/v1/systemone`;
         }
         const outcome = await sendQuestions(ctx, {
-            label: provider,
+            label: p,
             url,
             headers,
             maxPerChunk: ctx.prepared.mode === 'nimble' ? 1 : 64,
             defaultModel: ctx.model,
             makeBody: (subset) => makeWireBody(ctx, subset, { keepAlive, state }),
-            parse: (json) => parseSystemOneEnvelope(json, provider),
+            parse: (json) => parseSystemOneEnvelope(json, p),
         });
         if (ctx.prepared.mode === 'tev1' && ctx.prepared.scoreSources.size) {
             for (const [id, orig] of ctx.prepared.scoreSources) {
@@ -953,12 +961,10 @@ async function callBackend(ctx) {
         }
         return outcome;
     }
-    throw new DecisionError(`${provider}: unsupported provider`, { retryable: false });
+    throw new DecisionError(`${p}: unsupported provider`, { retryable: false });
 }
 function traceOf(trace) {
-    if (!isObj(trace))
-        return null;
-    return typeof trace.begin === 'function' && typeof trace.end === 'function' ? trace : null;
+    return isObj(trace) && typeof trace.begin === 'function' && typeof trace.end === 'function' ? trace : null;
 }
 function traceBegin(trace, model, prompt) {
     const t = traceOf(trace);
@@ -980,27 +986,15 @@ function traceEnd(trace, id, patch) {
     try {
         t.end(id, patch);
     }
-    catch {
-        // trace must never break a decision
-    }
+    catch { }
 }
 function buildPromptSummary(provider, model, state, questions) {
-    let stateText;
-    if (typeof state === 'string') {
-        stateText = state.slice(0, 1000);
-    }
-    else {
-        stateText = safeJson(state).slice(0, 1000);
-    }
+    const stateText = typeof state === 'string' ? state.slice(0, 1000) : safeJson(state).slice(0, 1000);
     const preview = {};
     for (const [id, q] of Object.entries(questions)) {
-        putKey(preview, id, {
-            type: q.type,
-            instructions: typeof q.instructions === 'string' ? q.instructions.slice(0, 200) : q.instructions,
-        });
+        putKey(preview, id, { type: q.type, instructions: typeof q.instructions === 'string' ? q.instructions.slice(0, 200) : q.instructions });
     }
-    const text = safeJson({ provider, model, state: stateText, questions: preview });
-    return text.slice(0, 2000);
+    return safeJson({ provider, model, state: stateText, questions: preview }).slice(0, 2000);
 }
 function failedResult(backend, model, latencyMs, error) {
     return { ok: false, backend, model, answers: {}, latencyMs, inputTokens: null, fallbackUsed: true, cached: false, error };
@@ -1015,32 +1009,18 @@ function fallbackResult(opts, t0, reason, questionsMap) {
             map = null;
         }
     }
-    let answers = null;
-    if (map && opts && typeof opts === 'object') {
-        answers = computeHeuristicAnswers(opts, opts.state, map);
-    }
+    const answers = map && opts && typeof opts === 'object' ? computeHeuristicAnswers(opts, opts.state, map) : null;
     const latencyMs = Date.now() - t0;
     if (answers) {
-        const res = {
-            ok: true,
-            backend: 'heuristic',
-            model: 'heuristic',
-            answers,
-            latencyMs,
-            inputTokens: null,
-            fallbackUsed: true,
-            cached: false,
-            error: reason,
-        };
+        const res = { ok: true, backend: 'heuristic', model: 'heuristic', answers, latencyMs, inputTokens: null, fallbackUsed: true, cached: false, error: reason };
         recordCalibration(opts, res);
         return res;
     }
     return failedResult('heuristic', 'heuristic', latencyMs, reason);
 }
 async function decideInner(opts, t0) {
-    if (!opts || typeof opts !== 'object') {
+    if (!opts || typeof opts !== 'object')
         return failedResult('heuristic', 'heuristic', Date.now() - t0, 'decide: options object required');
-    }
     let questionsMap;
     try {
         questionsMap = normalizeQuestions(opts.questions);
@@ -1049,52 +1029,39 @@ async function decideInner(opts, t0) {
         return fallbackResult(opts, t0, `invalid questions: ${errMsg(err)}`);
     }
     const ids = Object.keys(questionsMap);
-    if (!ids.length) {
+    if (!ids.length)
         return failedResult('heuristic', 'heuristic', Date.now() - t0, 'no questions provided');
-    }
     const stateErr = validateState(opts.state);
     if (stateErr)
         return fallbackResult(opts, t0, stateErr, questionsMap);
-    for (const id of ids) {
+    for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
         const qErr = validateQuestion({ ...questionsMap[id], id });
         if (qErr)
             return fallbackResult(opts, t0, qErr, questionsMap);
     }
     const timeoutMs = pickPositive(opts.timeoutMs, envNum('DEEPTHINK_DECISION_TIMEOUT_MS'), 8000);
     const maxPayloadBytes = pickPositive(opts.maxPayloadBytes, envNum('DEEPTHINK_DECISION_MAX_BYTES'), 65536);
-    const maxRetries = typeof opts.maxRetries === 'number' && Number.isFinite(opts.maxRetries) && opts.maxRetries >= 0
-        ? Math.floor(opts.maxRetries)
-        : 1;
+    const maxRetries = typeof opts.maxRetries === 'number' && Number.isFinite(opts.maxRetries) && opts.maxRetries >= 0 ? Math.floor(opts.maxRetries) : 1;
     if (opts.signal?.aborted)
         return fallbackResult(opts, t0, 'aborted by caller', questionsMap);
     const target = await resolveTarget(opts, timeoutMs, opts.signal);
     if ('error' in target)
         return fallbackResult(opts, t0, target.error, questionsMap);
-    const provider = target.provider;
-    const model = target.model;
+    const { provider, model } = target;
     if (provider === 'heuristic') {
         const answers = computeHeuristicAnswers(opts, opts.state, questionsMap);
         if (!answers)
             return failedResult('heuristic', 'heuristic', Date.now() - t0, 'heuristic could not answer all questions');
-        const res = {
-            ok: true,
-            backend: 'heuristic',
-            model: 'heuristic',
-            answers,
-            latencyMs: Date.now() - t0,
-            inputTokens: null,
-            fallbackUsed: false,
-            cached: false,
-        };
+        const res = { ok: true, backend: 'heuristic', model: 'heuristic', answers, latencyMs: Date.now() - t0, inputTokens: null, fallbackUsed: false, cached: false };
         recordCalibration(opts, res);
         return res;
     }
     const cacheKey = decisionCacheKey({ state: opts.state, questions: questionsMap, model, provider, images: opts.images });
     if (!opts.bypassCache) {
         const hit = decisionCache.get(cacheKey);
-        if (hit) {
+        if (hit)
             return { ...hit, cached: true, latencyMs: Date.now() - t0 };
-        }
     }
     if (opts.signal?.aborted)
         return fallbackResult(opts, t0, 'aborted by caller', questionsMap);
@@ -1107,83 +1074,31 @@ async function decideInner(opts, t0) {
         return fallbackResult(opts, t0, errMsg(err), questionsMap);
     }
     if (prepared.mode === 'tev1' && estimateTokens(opts.state, prepared.wireQuestions) > 2050) {
-        return {
-            ok: false,
-            backend: provider,
-            model,
-            answers: {},
-            latencyMs: Date.now() - t0,
-            inputTokens: null,
-            fallbackUsed: true,
-            cached: false,
-            error: 'tev1_input_limit',
-        };
+        return { ok: false, backend: provider, model, answers: {}, latencyMs: Date.now() - t0, inputTokens: null, fallbackUsed: true, cached: false, error: 'tev1_input_limit' };
     }
     const ctx = {
-        provider,
-        model,
-        state: opts.state,
-        questionsMap,
-        prepared,
-        images: opts.images,
-        timeoutMs,
-        maxRetries,
-        maxPayloadBytes,
-        signal: opts.signal,
-        baseUrl: opts.baseUrl,
-        apiKey: opts.apiKey,
-        accountId: opts.accountId,
+        provider, model, state: opts.state, questionsMap, prepared, images: opts.images,
+        timeoutMs, maxRetries, maxPayloadBytes, blockPrivateIps: opts.blockPrivateIps,
+        signal: opts.signal, baseUrl: opts.baseUrl, apiKey: opts.apiKey, accountId: opts.accountId,
     };
-    const promptSummary = buildPromptSummary(provider, model, opts.state, questionsMap);
-    const traceId = traceBegin(opts.trace, model, promptSummary);
+    const traceId = traceBegin(opts.trace, model, buildPromptSummary(provider, model, opts.state, questionsMap));
     let outcome;
     try {
         outcome = await callBackend(ctx);
     }
     catch (err) {
         const de = err instanceof DecisionError ? err : new DecisionError(errMsg(err), { retryable: false });
-        const reason = de.message;
-        traceEnd(opts.trace, traceId, {
-            latencyMs: Date.now() - t0,
-            status: de.aborted ? 'aborted' : de.timeout ? 'timeout' : 'error',
-            error: reason,
-            response: '',
-            promptTokens: null,
-            responseTokens: 0,
-        });
-        return fallbackResult(opts, t0, reason, questionsMap);
+        traceEnd(opts.trace, traceId, { latencyMs: Date.now() - t0, status: de.aborted ? 'aborted' : (de.timeout ? 'timeout' : 'error'), error: de.message, response: '', promptTokens: null, responseTokens: 0 });
+        return fallbackResult(opts, t0, de.message, questionsMap);
     }
     const answers = normalizeAnswers(outcome.answers, questionsMap);
     if (!answers) {
-        const msg = `${provider}: malformed response (incomplete or invalid answers)`;
-        traceEnd(opts.trace, traceId, {
-            latencyMs: Date.now() - t0,
-            status: 'error',
-            error: msg,
-            response: '',
-            promptTokens: outcome.inputTokens ?? null,
-            responseTokens: 0,
-        });
+        const msg = `${provider}: incomplete or invalid answers`;
+        traceEnd(opts.trace, traceId, { latencyMs: Date.now() - t0, status: 'error', error: msg, response: '', promptTokens: outcome.inputTokens ?? null, responseTokens: 0 });
         return fallbackResult(opts, t0, msg, questionsMap);
     }
-    const result = {
-        ok: true,
-        backend: provider,
-        model: outcome.model || model,
-        answers,
-        latencyMs: Date.now() - t0,
-        inputTokens: outcome.inputTokens ?? null,
-        fallbackUsed: false,
-        cached: false,
-    };
-    traceEnd(opts.trace, traceId, {
-        latencyMs: result.latencyMs,
-        status: 'ok',
-        error: null,
-        response: safeJson(answers).slice(0, 2000),
-        promptTokens: result.inputTokens,
-        responseTokens: 0,
-    });
+    const result = { ok: true, backend: provider, model: outcome.model || model, answers, latencyMs: Date.now() - t0, inputTokens: outcome.inputTokens ?? null, fallbackUsed: false, cached: false };
+    traceEnd(opts.trace, traceId, { latencyMs: result.latencyMs, status: 'ok', error: null, response: safeJson(answers).slice(0, 2000), promptTokens: result.inputTokens, responseTokens: 0 });
     if (!opts.bypassCache)
         decisionCache.set(cacheKey, result);
     recordCalibration(opts, result);

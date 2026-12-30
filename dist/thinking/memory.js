@@ -1,27 +1,59 @@
-// thinking/memory.ts
-import fs from 'fs';
-import path from 'path';
-import os from 'os';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 export const DEFAULT_PATH = path.join(os.homedir(), '.deepthink-js', 'memory.json');
-// a missing file starts fresh; an unparseable one is quarantined and the
-// store goes read-only so a later flush can never overwrite the old bytes
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_KEYS = 500;
+const MAX_LIST_ITEMS = 200;
+const MAX_VALUE_BYTES = 512 * 1024;
+function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+function sleepSync(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function renameOver(from, to) {
+    for (let i = 0; i < 4; i++) {
+        try {
+            fs.renameSync(from, to);
+            return true;
+        }
+        catch (e) {
+            const code = e.code;
+            if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')
+                return false;
+            sleepSync(5 * (i + 1));
+        }
+    }
+    return false;
+}
 function loadStore(file) {
     let raw;
     try {
         raw = fs.readFileSync(file, 'utf-8');
     }
     catch (e) {
-        if (e.code === 'ENOENT') {
-            return { state: {}, readOnly: false, quarantined: null, error: null };
-        }
-        return { state: {}, readOnly: true, quarantined: null, error: e };
+        return {
+            state: Object.create(null),
+            readOnly: e.code !== 'ENOENT',
+            quarantined: null,
+            error: e.code === 'ENOENT' ? null : e,
+        };
     }
     try {
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             throw new Error('memory store root is not an object');
         }
-        return { state: parsed, readOnly: false, quarantined: null, error: null };
+        const clean = Object.create(null);
+        const entries = Object.entries(parsed);
+        for (let i = 0; i < entries.length && Object.keys(clean).length < MAX_KEYS; i++) {
+            const [k, v] = entries[i];
+            if (!RESERVED.has(k))
+                clean[k] = v;
+        }
+        return { state: clean, readOnly: false, quarantined: null, error: null };
     }
     catch (e) {
         const dest = `${file}.corrupt-${Date.now()}`;
@@ -35,11 +67,61 @@ function loadStore(file) {
                 fs.copyFileSync(file, dest);
                 quarantined = dest;
             }
-            catch {
-                // still read-only: the unparsed file stays where it is
-            }
+            catch { }
         }
-        return { state: {}, readOnly: true, quarantined, error: e };
+        return { state: Object.create(null), readOnly: true, quarantined, error: e };
+    }
+}
+function tokenize(text) {
+    return String(text || '').toLowerCase().match(/[a-z0-9]{2,}/g) || [];
+}
+function bm25Hits(items, query, limit) {
+    const qToks = tokenize(query);
+    if (!qToks.length || !items.length)
+        return [];
+    const docs = items.map((v) => {
+        const toks = tokenize(typeof v === 'string' ? v : JSON.stringify(v));
+        const tf = new Map();
+        for (let i = 0; i < toks.length; i++)
+            tf.set(toks[i], (tf.get(toks[i]) || 0) + 1);
+        return { v, len: toks.length || 1, tf };
+    });
+    const avgLen = docs.reduce((s, d) => s + d.len, 0) / docs.length;
+    const df = new Map();
+    for (let i = 0; i < docs.length; i++) {
+        for (const q of qToks) {
+            if (docs[i].tf.has(q))
+                df.set(q, (df.get(q) || 0) + 1);
+        }
+    }
+    const scored = [];
+    const k1 = 1.2;
+    const b = 0.75;
+    for (let i = 0; i < docs.length; i++) {
+        const d = docs[i];
+        let score = 0;
+        for (let j = 0; j < qToks.length; j++) {
+            const q = qToks[j];
+            const f = d.tf.get(q) || 0;
+            if (!f)
+                continue;
+            const n = df.get(q) || 1;
+            const idf = Math.log(1 + (docs.length - n + 0.5) / (n + 0.5));
+            score += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * d.len) / avgLen)));
+        }
+        if (score > 0)
+            scored.push({ value: d.v, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, limit);
+}
+function withinValueCap(val) {
+    try {
+        const raw = JSON.stringify(val);
+        return raw === undefined || Buffer.byteLength(raw, 'utf8') <= MAX_VALUE_BYTES;
+    }
+    catch {
+        return false;
     }
 }
 export function makeStore(file = DEFAULT_PATH, opts = {}) {
@@ -53,20 +135,29 @@ export function makeStore(file = DEFAULT_PATH, opts = {}) {
     let flushTimer = null;
     let retryDelay = 200;
     const MAX_RETRY_DELAY = 5000;
-    const tmp = file + '.tmp';
-    // true only when the rename landed; callers keep dirty set on false
-    function attemptWrite() {
-        try {
-            fs.mkdirSync(path.dirname(file), { recursive: true });
-            fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf-8');
-            fs.renameSync(tmp, file);
+    function enforceKeyCap(key) {
+        if (hasOwn(state, key))
             return true;
+        return Object.keys(state).length < MAX_KEYS;
+    }
+    function attemptWrite() {
+        const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+        try {
+            fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+            fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf-8', flag: 'wx', mode: 0o600 });
+            if (renameOver(tmp, file))
+                return true;
+            try {
+                fs.unlinkSync(tmp);
+            }
+            catch { }
+            return false;
         }
         catch (e) {
             try {
                 fs.unlinkSync(tmp);
             }
-            catch { /* nothing to clean */ }
+            catch { }
             opts.onError?.(e);
             return false;
         }
@@ -89,33 +180,47 @@ export function makeStore(file = DEFAULT_PATH, opts = {}) {
             retryDelay = Math.min(MAX_RETRY_DELAY, retryDelay * 2);
             scheduleFlush(retryDelay, true);
         }, delay);
-        // retries must not pin the event loop when the target stays locked
         if (isRetry)
             flushTimer.unref?.();
     }
     return {
         path: file,
         get(key, fallback) {
+            if (RESERVED.has(key) || !hasOwn(state, key))
+                return fallback;
             return state[key] ?? fallback;
         },
         set(key, val) {
+            if (RESERVED.has(key) || !enforceKeyCap(key) || !withinValueCap(val))
+                return;
             state[key] = val;
             scheduleFlush();
         },
         add(key, val) {
-            const arr = Array.isArray(state[key]) ? state[key] : [];
+            if (RESERVED.has(key) || !enforceKeyCap(key) || !withinValueCap(val))
+                return;
+            const arr = hasOwn(state, key) && Array.isArray(state[key]) ? state[key] : [];
             arr.push({ ...val, at: Date.now() });
-            state[key] = arr.slice(-200);
+            state[key] = arr.slice(-MAX_LIST_ITEMS);
             scheduleFlush();
         },
         push(key, val) {
-            const arr = Array.isArray(state[key]) ? state[key] : [];
+            if (RESERVED.has(key) || !enforceKeyCap(key) || !withinValueCap(val))
+                return;
+            const arr = hasOwn(state, key) && Array.isArray(state[key]) ? state[key] : [];
             arr.push(val);
-            state[key] = arr.slice(-200);
+            state[key] = arr.slice(-MAX_LIST_ITEMS);
             scheduleFlush();
         },
         list(key) {
+            if (RESERVED.has(key) || !hasOwn(state, key))
+                return [];
             return Array.isArray(state[key]) ? [...state[key]] : [];
+        },
+        search(key, query, limit = 10) {
+            if (RESERVED.has(key) || !hasOwn(state, key) || !Array.isArray(state[key]))
+                return [];
+            return bm25Hits(state[key], query, limit).map((h) => h.value);
         },
         flush() {
             if (readOnly || !dirty)
@@ -139,29 +244,40 @@ export function makeStore(file = DEFAULT_PATH, opts = {}) {
         },
         stats() {
             return { keys: Object.keys(state).length, dirty, file, readOnly, quarantined };
-        }
+        },
     };
 }
 export function makeEphemeralStore() {
-    const state = {};
+    const state = Object.create(null);
     return {
         path: '<ephemeral>',
-        get: (k, d) => state[k] ?? d,
+        get: (k, d) => (RESERVED.has(k) || !hasOwn(state, k) ? d : (state[k] ?? d)),
         set: (k, v) => {
+            if (RESERVED.has(k) || (!hasOwn(state, k) && Object.keys(state).length >= MAX_KEYS) || !withinValueCap(v))
+                return;
             state[k] = v;
         },
         add: (k, v) => {
-            const arr = Array.isArray(state[k]) ? state[k] : [];
+            if (RESERVED.has(k) || (!hasOwn(state, k) && Object.keys(state).length >= MAX_KEYS) || !withinValueCap(v))
+                return;
+            const arr = hasOwn(state, k) && Array.isArray(state[k]) ? state[k] : [];
             arr.push({ ...v, at: Date.now() });
-            state[k] = arr.slice(-200);
+            state[k] = arr.slice(-MAX_LIST_ITEMS);
         },
         push: (k, v) => {
-            const arr = Array.isArray(state[k]) ? state[k] : [];
+            if (RESERVED.has(k) || (!hasOwn(state, k) && Object.keys(state).length >= MAX_KEYS) || !withinValueCap(v))
+                return;
+            const arr = hasOwn(state, k) && Array.isArray(state[k]) ? state[k] : [];
             arr.push(v);
-            state[k] = arr.slice(-200);
+            state[k] = arr.slice(-MAX_LIST_ITEMS);
         },
-        list: (k) => (Array.isArray(state[k]) ? [...state[k]] : []),
+        list: (k) => (!RESERVED.has(k) && hasOwn(state, k) && Array.isArray(state[k]) ? [...state[k]] : []),
+        search: (k, query, limit = 10) => {
+            if (RESERVED.has(k) || !hasOwn(state, k) || !Array.isArray(state[k]))
+                return [];
+            return bm25Hits(state[k], query, limit).map((h) => h.value);
+        },
         flush: () => { },
-        stats: () => ({ keys: Object.keys(state).length, dirty: false, file: '<ephemeral>' })
+        stats: () => ({ keys: Object.keys(state).length, dirty: false, file: '<ephemeral>' }),
     };
 }

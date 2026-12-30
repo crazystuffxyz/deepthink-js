@@ -1,19 +1,3 @@
-// scripts/benchmarks/verify.js
-// sympy-backed math equivalence check. exposed as a function so the
-// benchmark runner can call it per row.
-//
-//   verify({ row, modelText }) -> { ok, reason, ungraded? }
-//
-//   row.kind   'math-aime' | 'math-proof' | 'int-definite' | 'int-indefinite'
-//   row.answer  the gold answer (sympy-parseable string)
-//   row.integrand + row.lo + row.hi (int-definite) or row.integrand (int-indefinite)
-//
-// model answers are UNTRUSTED: they are parsed by a Python AST whitelist that
-// builds sympy objects directly (no sympify/eval on model text). proof rows
-// without a numeric key are ungraded — keyword hits must never count as solved.
-// when python/sympy is missing, simple numeric answers fall back to the shared
-// JS evaluator and everything else returns ok=false with an explicit reason.
-
 import { spawnSync } from 'child_process';
 import fs from 'node:fs';
 import { numEval } from '../../dist/thinking/safeMath.js';
@@ -21,60 +5,57 @@ import { numEval } from '../../dist/thinking/safeMath.js';
 const PY = process.env.PYTHON || 'python';
 
 function runPython(script, args = []) {
-  const r = spawnSync(PY, ['-c', script, ...args], {
+  const r = spawnSync(PY, ['-I', '-c', script, ...args], {
     encoding: 'utf-8',
     timeout: 30_000,
     maxBuffer: 8 * 1024 * 1024,
   });
-  if (r.error) {
-    return { ok: false, reason: `python (${PY}) not runnable: ${r.error.code || r.error.message}`, backendDown: true };
-  }
+  if (r.error) return { ok: false, reason: `python (${PY}) not runnable: ${r.error.code || r.error.message}`, backendDown: true };
   if (r.status !== 0) {
     const err = String(r.stderr || '').slice(0, 400);
-    const down = /No module named ['"]?sympy|ModuleNotFoundError/.test(err);
-    return { ok: false, reason: `python exit ${r.status}: ${err}`, backendDown: down };
+    return { ok: false, reason: `python exit ${r.status}: ${err}`, backendDown: /No module named ['"]?sympy|ModuleNotFoundError/.test(err) };
   }
   const out = (r.stdout || '').trim();
-  try {
-    return JSON.parse(out);
-  } catch (e) {
-    return { ok: false, reason: `python returned non-json: ${out.slice(0, 200)}` };
-  }
+  try { return JSON.parse(out); }
+  catch { return { ok: false, reason: `python returned non-json: ${out.slice(0, 200)}` }; }
 }
 
 let backend = null;
 export function pythonBackend() {
   if (backend) return backend;
-  const r = spawnSync(PY, ['-c', 'import sympy'], { encoding: 'utf-8', timeout: 20_000 });
-  if (r.error) {
-    backend = { ok: false, reason: `python interpreter "${PY}" not runnable (${r.error.code || r.error.message})` };
-  } else if (r.status !== 0) {
-    const tail = String(r.stderr || '').trim().split('\n').pop().slice(0, 120);
-    backend = { ok: false, reason: `sympy not installed for "${PY}" (${tail})` };
-  } else {
-    backend = { ok: true };
-  }
+  const r = spawnSync(PY, ['-I', '-c', 'import sympy'], { encoding: 'utf-8', timeout: 20_000 });
+  if (r.error) backend = { ok: false, reason: `python interpreter "${PY}" not runnable (${r.error.code || r.error.message})` };
+  else if (r.status !== 0) backend = { ok: false, reason: `sympy not installed for "${PY}"` };
+  else backend = { ok: true };
   return backend;
 }
 
-export function resetBackendProbe() {
-  backend = null;
-}
+export function resetBackendProbe() { backend = null; }
 
 function b64(s) {
   return Buffer.from(String(s), 'utf-8').toString('base64');
 }
 
-// shared python prelude: AST whitelist -> sympy (never sympify on model text)
+// all inputs (gold, pred, integrand, bounds) go strictly through the AST whitelist — never sympify()
 const PY_PRELUDE = `
 import sys, json, base64, ast
-from sympy import Integer, Float, Rational, pi, E, I, sqrt, sin, cos, tan, asin, acos, atan, log, exp, Abs, factorial, simplify, nsimplify, sympify, integrate, diff, Symbol
+from sympy import Integer, Float, Rational, pi, E, I, oo, sqrt, sin, cos, tan, asin, acos, atan, log, exp, Abs, factorial, simplify, nsimplify, integrate, diff, Symbol
 
 def b64(s):
     return base64.b64decode(s).decode('utf-8')
 
-ALLOWED_FUNCS = {'sqrt': sqrt, 'sin': sin, 'cos': cos, 'tan': tan, 'asin': asin, 'acos': acos, 'atan': atan, 'log': log, 'ln': log, 'exp': exp, 'abs': Abs, 'Abs': Abs, 'factorial': factorial}
-ALLOWED_CONSTS = {'pi': pi, 'E': E, 'e': E, 'I': I}
+def _safe_factorial(n):
+    try:
+        iv = int(n)
+    except Exception:
+        raise ValueError('factorial arg not integer')
+    if n != iv or iv < 0 or iv > 500:
+        raise ValueError('factorial arg out of range')
+    return factorial(iv)
+
+ALLOWED_FUNCS = {'sqrt': sqrt, 'sin': sin, 'cos': cos, 'tan': tan, 'asin': asin, 'acos': acos, 'atan': atan, 'log': log, 'ln': log, 'exp': exp, 'abs': Abs, 'Abs': Abs, 'factorial': _safe_factorial}
+ALLOWED_CONSTS = {'pi': pi, 'E': E, 'e': E, 'I': I, 'oo': oo, 'inf': oo}
+VAR_X = Symbol('x')
 
 class NodeBudget(object):
     def __init__(self):
@@ -84,10 +65,10 @@ class NodeBudget(object):
         if self.n > 200:
             raise ValueError('expression too large')
 
-def to_sympy(node, b):
+def to_sympy(node, b, allow_x=False):
     b.tick()
     if isinstance(node, ast.Expression):
-        return to_sympy(node.body, b)
+        return to_sympy(node.body, b, allow_x)
     if isinstance(node, ast.Constant):
         v = node.value
         if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -96,19 +77,21 @@ def to_sympy(node, b):
             raise ValueError('integer literal too large')
         return Integer(v) if isinstance(v, int) else Float(v)
     if isinstance(node, ast.Name):
+        if allow_x and node.id == 'x':
+            return VAR_X
         if node.id in ALLOWED_CONSTS:
             return ALLOWED_CONSTS[node.id]
         raise ValueError('unknown name: ' + node.id)
     if isinstance(node, ast.UnaryOp):
-        v = to_sympy(node.operand, b)
+        v = to_sympy(node.operand, b, allow_x)
         if isinstance(node.op, ast.USub):
             return -v
         if isinstance(node.op, ast.UAdd):
             return v
         raise ValueError('unsupported unary op')
     if isinstance(node, ast.BinOp):
-        a = to_sympy(node.left, b)
-        c = to_sympy(node.right, b)
+        a = to_sympy(node.left, b, allow_x)
+        c = to_sympy(node.right, b, allow_x)
         if isinstance(node.op, ast.Add):
             return a + c
         if isinstance(node.op, ast.Sub):
@@ -122,11 +105,13 @@ def to_sympy(node, b):
                 bf = float(c)
             except Exception:
                 raise ValueError('exponent not numeric')
-            if bf != bf or abs(bf) > 1000:
+            if bf != bf or abs(bf) > 200:
                 raise ValueError('exponent out of range')
             try:
                 af = abs(complex(a))
-                if af > 1e6 and abs(bf) > 100:
+                if af > 1e6 and abs(bf) >= 100:
+                    raise ValueError('power too large')
+                if af > 1e9 and abs(bf) > 20:
                     raise ValueError('power too large')
             except ValueError:
                 raise
@@ -139,121 +124,91 @@ def to_sympy(node, b):
             raise ValueError('unsupported call')
         if node.keywords:
             raise ValueError('keyword args not allowed')
-        args = [to_sympy(x, b) for x in node.args]
+        args = [to_sympy(arg, b, allow_x) for arg in node.args]
         if len(args) > 2:
             raise ValueError('too many args')
         return ALLOWED_FUNCS[node.func.id](*args)
     raise ValueError('unsupported syntax: ' + type(node).__name__)
 
-def safe_parse(text):
+def safe_parse(text, allow_x=False):
     t = (text or '').strip()
     if not t or len(t) > 400:
         raise ValueError('empty or too long')
-    tree = ast.parse(t, mode='eval')
-    return to_sympy(tree, NodeBudget())
-
-def parse_gold(text):
-    try:
-        return safe_parse(text)
-    except Exception:
-        return sympify(text, evaluate=True)
+    return to_sympy(ast.parse(t, mode='eval'), NodeBudget(), allow_x)
 `;
 
 const SCRIPT_AIME = PY_PRELUDE + `
 try:
-    gold = parse_gold(b64(sys.argv[1]))
+    gold = safe_parse(b64(sys.argv[1]))
     pred = safe_parse(b64(sys.argv[2]))
-    diff = simplify(pred - gold)
-    ok = diff == 0
+    diff_expr = simplify(pred - gold)
+    ok = diff_expr == 0
     if not ok:
         try:
-            ok = abs(float(nsimplify(diff))) < 1e-9
+            ok = abs(float(nsimplify(diff_expr))) < 1e-9
         except Exception:
             pass
-    print(json.dumps({'ok': bool(ok), 'reason': str(diff) if not ok else 'exact'}))
+    print(json.dumps({'ok': bool(ok), 'reason': str(diff_expr) if not ok else 'exact'}))
 except Exception as e:
     print(json.dumps({'ok': False, 'reason': 'parse: ' + str(e)}))
 `;
 
 const SCRIPT_INT_DEFINITE = PY_PRELUDE + `
-pred_expr = None
 try:
+    integrand = safe_parse(b64(sys.argv[1]), allow_x=True)
+    lo = safe_parse(b64(sys.argv[2]))
+    hi = safe_parse(b64(sys.argv[3]))
     pred_expr = safe_parse(b64(sys.argv[4]))
+    gold = b64(sys.argv[5])
+    actual = integrate(integrand, (VAR_X, lo, hi))
+    diff_expr = simplify(actual - pred_expr)
+    ok = diff_expr == 0
+    if not ok:
+        try:
+            ok = abs(float(nsimplify(diff_expr))) < 1e-9
+        except Exception:
+            pass
+    print(json.dumps({'ok': bool(ok), 'reason': 'integrate = ' + str(actual) + ' (gold ' + gold + ')'}))
 except Exception as e:
-    print(json.dumps({'ok': False, 'reason': 'parse: ' + str(e)}))
-if pred_expr is not None:
-    try:
-        integrand = b64(sys.argv[1])
-        lo = b64(sys.argv[2])
-        hi = b64(sys.argv[3])
-        gold = b64(sys.argv[5])
-        x = Symbol('x')
-        actual = integrate(sympify(integrand), (x, sympify(lo), sympify(hi)))
-        diff = simplify(actual - pred_expr)
-        ok = diff == 0
-        if not ok:
-            try:
-                ok = abs(float(nsimplify(diff))) < 1e-9
-            except Exception:
-                pass
-        print(json.dumps({'ok': bool(ok), 'reason': 'integrate(' + integrand + ') = ' + str(actual) + ' (gold ' + gold + ')'}))
-    except Exception as e:
-        print(json.dumps({'ok': False, 'reason': 'int-def: ' + str(e)}))
+    print(json.dumps({'ok': False, 'reason': 'int-def: ' + str(e)}))
 `;
 
 const SCRIPT_INT_INDEFINITE = PY_PRELUDE + `
-pred_expr = None
 try:
-    pred_expr = safe_parse(b64(sys.argv[2]))
+    integrand = safe_parse(b64(sys.argv[1]), allow_x=True)
+    pred_expr = safe_parse(b64(sys.argv[2]), allow_x=True)
+    dFdx = simplify(diff(pred_expr, VAR_X))
+    diff_expr = simplify(dFdx - integrand)
+    ok = diff_expr == 0
+    if not ok:
+        try:
+            ok = abs(float(nsimplify(diff_expr))) < 1e-9
+        except Exception:
+            pass
+    print(json.dumps({'ok': bool(ok), 'reason': 'd/dx = ' + str(dFdx)}))
 except Exception as e:
-    print(json.dumps({'ok': False, 'reason': 'parse: ' + str(e)}))
-if pred_expr is not None:
-    try:
-        integrand = b64(sys.argv[1])
-        x = Symbol('x')
-        dFdx = simplify(diff(pred_expr, x))
-        expected = sympify(integrand)
-        diff_expr = simplify(dFdx - expected)
-        ok = diff_expr == 0
-        if not ok:
-            try:
-                ok = abs(float(nsimplify(diff_expr))) < 1e-9
-            except Exception:
-                pass
-        print(json.dumps({'ok': bool(ok), 'reason': 'd/dx[' + b64(sys.argv[2]) + '] = ' + str(dFdx) + ' (gold ' + integrand + ')'}))
-    except Exception as e:
-        print(json.dumps({'ok': False, 'reason': 'int-indef: ' + str(e)}))
+    print(json.dumps({'ok': False, 'reason': 'int-indef: ' + str(e)}))
 `;
 
-// strip a model's answer to the bit we care about.
-// order: \boxed{...} > \[...\] > [N] > "Final answer:" > last line.
 function stripBrackets(s) {
-  if (!s) return s;
-  let t = String(s).trim();
-  t = t.replace(/^\\\[\s*/, '').replace(/\s*\\\]$/, '');
-  t = t.replace(/^\[\s*/, '').replace(/\s*\]\.?$/, '');
-  return t.trim();
+  return s ? String(s).trim().replace(/^\\\[\s*/, '').replace(/\s*\\\]$/, '').replace(/^\[\s*/, '').replace(/\s*\]\.?$/, '').trim() : s;
 }
 
 function extractCandidate(modelText) {
   if (!modelText) return '';
-  let t = String(modelText);
+  const t = String(modelText);
   const box = t.match(/\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/);
   if (box) return stripBrackets(box[1]);
   const disp = t.match(/\\\[\s*([^\[\]]+?)\s*\\\]/g);
-  if (disp) {
-    const last = disp[disp.length - 1];
-    return stripBrackets(last);
-  }
-  const allBrackets = [...t.matchAll(/\[\s*([^\[\]]+?)\s*\]/g)].map((m) => m[1].trim());
-  if (allBrackets.length) return stripBrackets(allBrackets[allBrackets.length - 1]);
+  if (disp) return stripBrackets(disp[disp.length - 1]);
+  const brackets = [...t.matchAll(/\[\s*([^\[\]]+?)\s*\]/g)].map((m) => m[1].trim());
+  if (brackets.length) return stripBrackets(brackets[brackets.length - 1]);
   const fa = t.match(/(?:^|\n)\s*(?:final\s*answer|answer\s*(?:is|:))\s*[:=]?\s*([^\n]+)/i);
   if (fa) return stripBrackets(fa[1]);
   const lines = t.split(/\n/).map((l) => l.trim()).filter(Boolean);
   return lines.length ? stripBrackets(lines[lines.length - 1]) : '';
 }
 
-// model tokens -> python/sympy tokens (sugar only; the AST whitelist is the gate)
 function normalizeForSympy(s) {
   return String(s)
     .replace(/−/g, '-')
@@ -275,15 +230,9 @@ export function extractLastNumber(text) {
   return m ? m[m.length - 1].trim() : '';
 }
 
-// ---- JS numeric fallback (no sympy) ------------------------------------
-
 function tryNumEval(text) {
-  try {
-    const v = numEval(String(text || ''));
-    return typeof v === 'number' && Number.isFinite(v) ? v : null;
-  } catch {
-    return null;
-  }
+  try { const v = numEval(String(text || '')); return typeof v === 'number' && Number.isFinite(v) ? v : null; }
+  catch { return null; }
 }
 
 function numericCompare(goldText, predText) {
@@ -291,9 +240,8 @@ function numericCompare(goldText, predText) {
   if (g === null) return null;
   const p = tryNumEval(normalizeForSympy(predText));
   if (p === null) return null;
-  const exactInts = Number.isInteger(g) && Number.isInteger(p);
   const diff = Math.abs(g - p);
-  const ok = exactInts ? g === p : diff < 1e-6 || diff / Math.max(Math.abs(g), Math.abs(p), 1) < 1e-6;
+  const ok = Number.isInteger(g) && Number.isInteger(p) ? g === p : (diff < 1e-6 || diff / Math.max(Math.abs(g), Math.abs(p), 1) < 1e-6);
   return { ok, reason: ok ? 'numeric match (no sympy)' : `numeric mismatch: got ${p}, expected ${g} (no sympy)`, fallback: true };
 }
 
@@ -303,19 +251,17 @@ function jsAimeFallback(gold, norm, modelText, why) {
   const num = normalizeForSympy(extractLastNumber(modelText));
   if (num && num !== norm) {
     const r2 = numericCompare(gold, num);
-    if (r2 && r2.ok) return r2;
+    if (r2?.ok) return r2;
   }
-  return { ok: false, reason: `sympy unavailable (${why}); numeric fallback could not compare "${norm.slice(0, 60)}"`, fallback: true };
+  return { ok: false, reason: `sympy unavailable (${why}); could not compare "${norm.slice(0, 60)}"`, fallback: true };
 }
 
 function runAime(gold, norm, modelText) {
   const be = pythonBackend();
   if (!be.ok) return jsAimeFallback(gold, norm, modelText, be.reason);
   const attempt = (n) => {
-    const r = runPython(SCRIPT_AIME, [b64(gold), b64(n)]);
-    if (r.backendDown) {
-      backend = { ok: false, reason: r.reason };
-    }
+    const r = runPython(SCRIPT_AIME, [b64(normalizeForSympy(gold)), b64(n)]);
+    if (r.backendDown) backend = { ok: false, reason: r.reason };
     return r;
   };
   let r = attempt(norm);
@@ -323,42 +269,26 @@ function runAime(gold, norm, modelText) {
     const num = normalizeForSympy(extractLastNumber(modelText));
     if (num && num !== norm) r = attempt(num);
   }
-  if (!backend.ok) return jsAimeFallback(gold, norm, modelText, backend.reason);
-  return r;
+  return backend.ok ? r : jsAimeFallback(gold, norm, modelText, backend.reason);
 }
 
-// proof rows without an objective numeric key are never auto-graded
 export function isUngradedRow(row) {
   if (!row) return false;
   if (row.graded === false) return true;
-  if (row.kind !== 'math-proof') return false;
-  return !/^[+-]?\d+$/.test(String(row.answer ?? '').trim());
+  return row.kind === 'math-proof' && !/^[+-]?\d+$/.test(String(row.answer ?? '').trim());
 }
 
 function verify({ row, modelText }) {
-  const cand = extractCandidate(modelText);
-  const norm = normalizeForSympy(cand);
-
+  const norm = normalizeForSympy(extractCandidate(modelText));
   if (row.kind === 'math-aime' || row.kind === 'math-aime-short') {
-    if (!norm) return { ok: false, reason: 'no model answer' };
-    return runAime(row.answer, norm, modelText);
+    return norm ? runAime(row.answer, norm, modelText) : { ok: false, reason: 'no model answer' };
   }
-
   if (row.kind === 'int-definite') {
     if (!norm) return { ok: false, reason: 'no model answer' };
     const be = pythonBackend();
-    if (!be.ok) {
-      const g = numericCompare(row.gold || row.answer, norm);
-      return g || { ok: false, reason: `sympy unavailable (${be.reason}); integral fallback could not evaluate "${norm.slice(0, 60)}"`, fallback: true };
-    }
+    if (!be.ok) return numericCompare(row.gold || row.answer, norm) || { ok: false, reason: `sympy unavailable (${be.reason})`, fallback: true };
     const attempt = (n) => {
-      const r = runPython(SCRIPT_INT_DEFINITE, [
-        b64(row.integrand),
-        b64(String(row.lo ?? 0)),
-        b64(String(row.hi ?? 0)),
-        b64(n),
-        b64(row.gold || row.answer),
-      ]);
+      const r = runPython(SCRIPT_INT_DEFINITE, [b64(normalizeForSympy(row.integrand)), b64(normalizeForSympy(row.lo ?? 0)), b64(normalizeForSympy(row.hi ?? 0)), b64(n), b64(row.gold || row.answer)]);
       if (r.backendDown) backend = { ok: false, reason: r.reason };
       return r;
     };
@@ -367,46 +297,29 @@ function verify({ row, modelText }) {
       const num = normalizeForSympy(extractLastNumber(modelText));
       if (num && num !== norm) r = attempt(num);
     }
-    if (!backend.ok) {
-      const g = numericCompare(row.gold || row.answer, norm);
-      return g || { ok: false, reason: `sympy unavailable (${backend.reason}); integral fallback could not evaluate "${norm.slice(0, 60)}"`, fallback: true };
-    }
-    return r;
+    return backend.ok ? r : (numericCompare(row.gold || row.answer, norm) || { ok: false, reason: `sympy unavailable (${backend.reason})`, fallback: true });
   }
-
   if (row.kind === 'int-indefinite') {
     if (!norm) return { ok: false, reason: 'no model answer' };
     const be = pythonBackend();
-    if (!be.ok) {
-      return { ok: false, reason: `sympy unavailable (${be.reason}); indefinite-integral check needs sympy`, fallback: true };
-    }
-    const r = runPython(SCRIPT_INT_INDEFINITE, [b64(row.integrand), b64(norm)]);
+    if (!be.ok) return { ok: false, reason: `sympy unavailable (${be.reason})`, fallback: true };
+    const r = runPython(SCRIPT_INT_INDEFINITE, [b64(normalizeForSympy(row.integrand)), b64(norm)]);
     if (r.backendDown) backend = { ok: false, reason: r.reason };
     return r;
   }
-
   if (row.kind === 'math-proof') {
-    if (isUngradedRow(row)) {
-      return { ok: false, ungraded: true, reason: 'ungraded proof row: no objective answer key' };
-    }
-    if (!norm) return { ok: false, reason: 'no model answer' };
-    return runAime(row.answer, norm, modelText);
+    if (isUngradedRow(row)) return { ok: false, ungraded: true, reason: 'ungraded proof row' };
+    return norm ? runAime(row.answer, norm, modelText) : { ok: false, reason: 'no model answer' };
   }
-
   return { ok: false, reason: `unknown kind: ${row.kind}` };
 }
 
-// CLI: `node verify.js <row.json> <modelAnswer.txt>` for debugging
 if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('verify.js')) {
   const [, , rowPath, txtPath] = process.argv;
-  if (!rowPath) {
-    console.error('usage: node verify.js <row.json> <modelAnswer.txt>');
-    process.exit(2);
-  }
+  if (!rowPath) { console.error('usage: node verify.js <row.json> <modelAnswer.txt>'); process.exit(2); }
   const row = JSON.parse(fs.readFileSync(rowPath, 'utf-8'));
   const text = txtPath ? fs.readFileSync(txtPath, 'utf-8') : fs.readFileSync(0, 'utf-8');
-  const r = verify({ row, modelText: text });
-  console.log(JSON.stringify(r, null, 2));
+  console.log(JSON.stringify(verify({ row, modelText: text }), null, 2));
 }
 
 export { verify, extractCandidate, normalizeForSympy };

@@ -1,12 +1,7 @@
-// thinking/sets.ts
-// SETS candidate budget, answer canonicalization, verifier-guided selection
-// and co-refine control. pure module: only safeMath helpers.
-
 import { evalMathExpr, numEval } from './safeMath.js';
 
 export type CoRefineAction = 'HALT' | 'RETHINK' | 'ALTERNATIVE';
 
-// local copy keeps sets.ts free of a confidenceDynamics import
 export interface ConfidenceMetrics {
   signalSource: 'logprobs' | 'decision_model' | 'heuristic';
   tokenCount: number;
@@ -46,13 +41,10 @@ export interface SetsBudget {
 export type SetsEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 const TEMPS = [0.3, 0.5, 0.7, 0.9, 0.6, 0.8, 0.4, 0.2];
-
-// same names and order as the think.ts probe roster
 const PARADIGMS = [
   'scratchpad', 'compute', 'strategy', 'backward', 'invariant',
-  'instantiate', 'system2', 'code', 'constraint', 'analogy'
+  'instantiate', 'system2', 'code', 'constraint', 'analogy',
 ];
-
 const EFFORT_TABLE: Record<SetsEffort, { candidates: number; refineRounds: number; useSandbox: boolean; useBlindVerify: boolean }> = {
   off: { candidates: 0, refineRounds: 0, useSandbox: false, useBlindVerify: false },
   minimal: { candidates: 1, refineRounds: 0, useSandbox: false, useBlindVerify: false },
@@ -60,11 +52,11 @@ const EFFORT_TABLE: Record<SetsEffort, { candidates: number; refineRounds: numbe
   medium: { candidates: 3, refineRounds: 1, useSandbox: true, useBlindVerify: false },
   high: { candidates: 4, refineRounds: 1, useSandbox: true, useBlindVerify: true },
   xhigh: { candidates: 6, refineRounds: 2, useSandbox: true, useBlindVerify: true },
-  max: { candidates: 8, refineRounds: 3, useSandbox: true, useBlindVerify: true }
+  max: { candidates: 8, refineRounds: 3, useSandbox: true, useBlindVerify: true },
 };
 
 export function setsBudgetForEffort(effort: SetsEffort): SetsBudget {
-  const row = EFFORT_TABLE[effort] || EFFORT_TABLE.off;
+  const row = Object.hasOwn(EFFORT_TABLE, effort) ? EFFORT_TABLE[effort] : EFFORT_TABLE.off;
   const n = row.candidates;
   return {
     candidates: n,
@@ -73,7 +65,7 @@ export function setsBudgetForEffort(effort: SetsEffort): SetsBudget {
     useSandbox: row.useSandbox,
     useBlindVerify: row.useBlindVerify,
     temperatureSchedule: TEMPS.slice(0, n),
-    paradigms: PARADIGMS.slice(0, n)
+    paradigms: PARADIGMS.slice(0, n),
   };
 }
 
@@ -108,17 +100,11 @@ export function extractFinalAnswer(text: string | null | undefined): string | nu
   if (!t.trim()) return null;
   const pick = { at: -1, value: '' };
   const offer = (at: number, raw: string, dropTrailBackslash = false) => {
-    let v = raw;
-    if (dropTrailBackslash) v = v.replace(/\\\s*$/, '');
+    let v = dropTrailBackslash ? raw.replace(/\\\s*$/, '') : raw;
     v = stripBold(stripWrapping(v));
-    if (!v) return;
-    if (at >= pick.at) {
-      pick.at = at;
-      pick.value = v;
-    }
+    if (v && at >= pick.at) { pick.at = at; pick.value = v; }
   };
 
-  // balanced scan so \boxed{\frac{1}{2}} keeps its nested braces
   const boxRe = /\\boxed\s*\{/g;
   for (let m = boxRe.exec(t); m; m = boxRe.exec(t)) {
     const open = m.index + m[0].length - 1;
@@ -128,7 +114,9 @@ export function extractFinalAnswer(text: string | null | undefined): string | nu
       if (t[i] === '{') depth++;
       else if (t[i] === '}') { depth--; if (depth === 0) { end = i; break; } }
     }
-    if (end > open) offer(m.index, t.slice(open + 1, end));
+    if (end === -1) break;
+    offer(m.index, t.slice(open + 1, end));
+    boxRe.lastIndex = end + 1;
   }
 
   const verRe = /\*\*\s*Verified\s+Answer\s*:\s*([^\n*]+)/gi;
@@ -139,7 +127,6 @@ export function extractFinalAnswer(text: string | null | undefined): string | nu
     const rest = t.slice(m.index + m[0].length);
     const end = rest.search(/\bANSWER\s*:|[\r\n]/i);
     let raw = end === -1 ? rest : rest.slice(0, end);
-    // Verified Answer also matches ANSWER:; cut at the closing bold
     if (/Verified\s+$/i.test(t.slice(Math.max(0, m.index - 12), m.index))) {
       const star = raw.indexOf('*');
       if (star !== -1) raw = raw.slice(0, star);
@@ -183,20 +170,17 @@ function fracToParens(src: string): string {
       const len = fracCmdLen(s, i);
       if (len > 0) {
         const a = readBrace(s, i + len);
-        if (a) {
-          let k = a.end + 1;
-          while (k < s.length && s[k] === ' ') k++;
-          const b = readBrace(s, k);
-          if (b) {
-            out += `(${a.body})/(${b.body})`;
-            i = b.end + 1;
-            changed = true;
-            continue;
-          }
-        }
+        if (!a) { out += s.slice(i); break; }
+        let k = a.end + 1;
+        while (k < s.length && s[k] === ' ') k++;
+        const b = readBrace(s, k);
+        if (!b) { out += s.slice(i); break; }
+        out += `(${a.body})/(${b.body})`;
+        i = b.end + 1;
+        changed = true;
+        continue;
       }
-      out += s[i];
-      i++;
+      out += s[i++];
     }
     if (!changed) break;
     s = out;
@@ -205,8 +189,7 @@ function fracToParens(src: string): string {
 }
 
 function normalizeLatex(input: string): string {
-  let s = fracToParens(input);
-  s = s
+  return fracToParens(input)
     .replace(/\\sqrt\s*\{([^{}]*)\}/g, 'sqrt($1)')
     .replace(/\\pi\b/g, 'π')
     .replace(/\\cdot\b/g, '*')
@@ -221,7 +204,6 @@ function normalizeLatex(input: string): string {
     .replace(/[${}]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return s;
 }
 
 type Rat = { n: bigint; d: bigint };
@@ -229,11 +211,7 @@ type Rat = { n: bigint; d: bigint };
 function gcd(a: bigint, b: bigint): bigint {
   let x = a < 0n ? -a : a;
   let y = b < 0n ? -b : b;
-  while (y) {
-    const t = x % y;
-    x = y;
-    y = t;
-  }
+  while (y) { const t = x % y; x = y; y = t; }
   return x || 1n;
 }
 
@@ -266,18 +244,17 @@ function lastTopLevelSlash(s: string): number {
   return found;
 }
 
-function parseRat(input: string): Rat | null {
-  const s = input.replace(/\s+/g, '');
-  if (!s) return null;
-  let t = s;
+function parseRat(input: string, depth = 0): Rat | null {
+  if (depth > 64) return null;
+  let t = input.replace(/\s+/g, '');
+  if (!t) return null;
   while (t.length >= 2 && t[0] === '(' && matchingParen(t, 0) === t.length - 1) t = t.slice(1, -1);
   if (!t) return null;
   const slash = lastTopLevelSlash(t);
   if (slash !== -1) {
-    const a = parseRat(t.slice(0, slash));
-    const b = parseRat(t.slice(slash + 1));
-    if (!a || !b) return null;
-    return normRat(a.n * b.d, a.d * b.n);
+    const a = parseRat(t.slice(0, slash), depth + 1);
+    const b = parseRat(t.slice(slash + 1), depth + 1);
+    return a && b ? normRat(a.n * b.d, a.d * b.n) : null;
   }
   const m = /^([+-]?)(\d+)(?:\.(\d*))?$/.exec(t) || /^([+-]?)(\d*)\.(\d+)$/.exec(t);
   if (!m) return null;
@@ -286,8 +263,7 @@ function parseRat(input: string): Rat | null {
   const fracPart = m[3] || '';
   if (intPart.length + fracPart.length > 400) return null;
   const digits = (intPart + fracPart).replace(/^0+(?=\d)/, '');
-  const n = BigInt(digits || '0') * sign;
-  return normRat(n, 10n ** BigInt(fracPart.length));
+  return normRat(BigInt(digits || '0') * sign, 10n ** BigInt(fracPart.length));
 }
 
 function formatRat(r: Rat): string {
@@ -301,6 +277,7 @@ function numKey(v: number): string {
 
 const RAT_LIMIT = 10n ** 300n;
 const RAT_EXPR = /^[\d\s+\-*/^().%]+$/;
+const MAX_RAT_DEPTH = 64;
 
 function ratBounded(r: Rat | null): Rat | null {
   if (!r) return null;
@@ -334,13 +311,11 @@ function ratPow(a: Rat, e: bigint): Rat | null {
   return out;
 }
 
-// exact BigInt rational arithmetic so 2+3 and 5 land on the same key
 function evalRatExpr(src: string): Rat | null {
   let i = 0;
-
-  function fail(): never {
-    throw new Error('rat');
-  }
+  let depth = 0;
+  function fail(msg = 'rat'): never { throw new Error(msg); }
+  function enter(): void { if (++depth > MAX_RAT_DEPTH) fail(); }
   function within(r: Rat | null): Rat {
     const v = ratBounded(r);
     if (!v) fail();
@@ -352,10 +327,11 @@ function evalRatExpr(src: string): Rat | null {
   function primary(): Rat {
     skip();
     const c = src[i];
-    let v: Rat;
+    let v: Rat = { n: 0n, d: 1n };
     if (c === '(') {
       i++;
-      v = sum();
+      enter();
+      try { v = sum(); } finally { depth--; }
       skip();
       if (src[i] !== ')') fail();
       i++;
@@ -375,10 +351,7 @@ function evalRatExpr(src: string): Rat | null {
       fail();
     }
     skip();
-    if (src[i] === '%') {
-      i++;
-      v = within(normRat(v.n, v.d * 100n));
-    }
+    if (src[i] === '%') { i++; v = within(normRat(v.n, v.d * 100n)); }
     return v;
   }
   function power(): Rat {
@@ -386,8 +359,9 @@ function evalRatExpr(src: string): Rat | null {
     skip();
     if (src[i] === '^' || (src[i] === '*' && src[i + 1] === '*')) {
       i += src[i] === '^' ? 1 : 2;
-      const ex = unary();
-      // non-integer exponents are irrational, leave them to the symbolic path
+      enter();
+      let ex: Rat;
+      try { ex = unary(); } finally { depth--; }
       if (ex.d !== 1n) fail();
       return within(ratPow(base, ex.n));
     }
@@ -396,8 +370,16 @@ function evalRatExpr(src: string): Rat | null {
   function unary(): Rat {
     skip();
     const c = src[i];
-    if (c === '+') { i++; return unary(); }
-    if (c === '-') { i++; const v = unary(); return { n: -v.n, d: v.d }; }
+    if (c === '+' || c === '-') {
+      i++;
+      enter();
+      try {
+        const v = unary();
+        return c === '-' ? { n: -v.n, d: v.d } : v;
+      } finally {
+        depth--;
+      }
+    }
     return power();
   }
   function term(): Rat {
@@ -405,24 +387,9 @@ function evalRatExpr(src: string): Rat | null {
     for (;;) {
       skip();
       const c = src[i];
-      if (c === '*' && src[i + 1] !== '*') {
-        i++;
-        const b = unary();
-        v = within(normRat(v.n * b.n, v.d * b.d));
-        continue;
-      }
-      if (c === '/') {
-        i++;
-        const b = unary();
-        if (b.n === 0n) fail();
-        v = within(normRat(v.n * b.d, v.d * b.n));
-        continue;
-      }
-      if (c === '(') {
-        const b = unary();
-        v = within(normRat(v.n * b.n, v.d * b.d));
-        continue;
-      }
+      if (c === '*' && src[i + 1] !== '*') { i++; const b = unary(); v = within(normRat(v.n * b.n, v.d * b.d)); continue; }
+      if (c === '/') { i++; const b = unary(); if (b.n === 0n) fail(); v = within(normRat(v.n * b.d, v.d * b.n)); continue; }
+      if (c === '(') { const b = unary(); v = within(normRat(v.n * b.n, v.d * b.d)); continue; }
       return v;
     }
   }
@@ -431,35 +398,23 @@ function evalRatExpr(src: string): Rat | null {
     for (;;) {
       skip();
       const c = src[i];
-      if (c === '+') {
-        i++;
-        const b = term();
-        v = within(normRat(v.n * b.d + b.n * v.d, v.d * b.d));
-        continue;
-      }
-      if (c === '-') {
-        i++;
-        const b = term();
-        v = within(normRat(v.n * b.d - b.n * v.d, v.d * b.d));
-        continue;
-      }
+      if (c === '+') { i++; const b = term(); v = within(normRat(v.n * b.d + b.n * v.d, v.d * b.d)); continue; }
+      if (c === '-') { i++; const b = term(); v = within(normRat(v.n * b.d - b.n * v.d, v.d * b.d)); continue; }
       return v;
     }
   }
-
   try {
     const v = sum();
     skip();
-    if (i !== src.length) return null;
-    return within(v);
+    return i === src.length ? within(v) : null;
   } catch {
     return null;
   }
 }
 
 function evalNumeric(latex: string, plain: string): number | null {
-  for (const candidate of [latex, plain]) {
-    const v = evalMathExpr(candidate);
+  for (const cand of [latex, plain]) {
+    const v = evalMathExpr(cand);
     if (v !== null && Number.isFinite(v)) return v;
   }
   const nv = numEval(latex);
@@ -472,10 +427,8 @@ export function canonicalAnswer(text: string | null | undefined): string {
   if (!source.trim()) return '';
   const extracted = extractFinalAnswer(source);
   let raw = unifyMinus(extracted != null ? extracted : source).trim();
-  raw = stripWrapping(raw).replace(/(\d),(?=\d{3}(?!\d))/g, '$1');
-  raw = raw.replace(/[.,;]+$/, '').trim();
+  raw = stripWrapping(raw).replace(/(\d),(?=\d{3}(?!\d))/g, '$1').replace(/[.,;]+$/, '').trim();
   if (!raw) return '';
-
   const latex = normalizeLatex(raw);
   if (latex) {
     const pct = /^(.+)%$/.exec(latex.replace(/\s+/g, ''));
@@ -495,7 +448,6 @@ export function canonicalAnswer(text: string | null | undefined): string {
     const v = evalNumeric(latex, raw);
     if (v !== null) return numKey(v);
   }
-
   return (latex || raw).toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 }
 
@@ -514,15 +466,13 @@ type Stat = Group & { minIndex: number; maxConf: number; verifiedTrue: boolean; 
 export function groupByAnswer(cands: SetsCandidate[]): Array<{ answer: string; members: SetsCandidate[]; weight: number; count: number }> {
   const out: Group[] = [];
   const at = new Map<string, Group>();
-  for (const c of cands || []) {
+  const list = cands || [];
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
     const raw = c.answer != null && String(c.answer).trim() !== '' ? c.answer : c.text;
     const key = canonicalAnswer(raw);
     let g = at.get(key);
-    if (!g) {
-      g = { answer: key, members: [], weight: 0, count: 0 };
-      at.set(key, g);
-      out.push(g);
-    }
+    if (!g) { g = { answer: key, members: [], weight: 0, count: 0 }; at.set(key, g); out.push(g); }
     g.members.push(c);
     g.count += 1;
     g.weight += confOf(c);
@@ -535,26 +485,16 @@ export function vgSearchSelect(cands: SetsCandidate[], opts?: { discardBottomFra
   const n = arr.length;
   if (n === 0) return [];
   let f = opts && typeof opts.discardBottomFraction === 'number' ? opts.discardBottomFraction : 0.25;
-  if (!Number.isFinite(f)) f = 0.25;
-  f = Math.min(Math.max(f, 0), 1);
-  let drop = 0;
-  if (n >= 4) drop = Math.min(Math.floor(n * f), n - 2);
+  f = Number.isFinite(f) ? Math.min(Math.max(f, 0), 1) : 0.25;
+  const drop = n >= 4 ? Math.min(Math.floor(n * f), n - 2) : 0;
   const entries = arr.map((c, i) => ({ c, i, conf: confOf(c) }));
   entries.sort((a, b) => (b.conf - a.conf) || (a.i - b.i));
   return entries.slice(0, n - drop).map((e) => e.c);
 }
 
-export function coRefineAction(state: {
-  verified: boolean;
-  confidence: number;
-  round: number;
-  maxRounds: number;
-  flawedFeedback?: string | null;
-}): CoRefineAction {
-  if (state.verified) return 'HALT';
-  if (state.round >= state.maxRounds) return 'HALT';
-  if (state.confidence >= 0.55) return 'RETHINK';
-  return 'ALTERNATIVE';
+export function coRefineAction(state: { verified: boolean; confidence: number; round: number; maxRounds: number; flawedFeedback?: string | null }): CoRefineAction {
+  if (state.verified || state.round >= state.maxRounds) return 'HALT';
+  return state.confidence >= 0.55 ? 'RETHINK' : 'ALTERNATIVE';
 }
 
 function betterMember(a: SetsCandidate, b: SetsCandidate, posOf: Map<SetsCandidate, number>): boolean {
@@ -572,21 +512,21 @@ function betterMember(a: SetsCandidate, b: SetsCandidate, posOf: Map<SetsCandida
 
 function pickMember(members: SetsCandidate[], posOf: Map<SetsCandidate, number>): SetsCandidate {
   let best = members[0] as SetsCandidate;
-  for (const m of members) {
-    if (betterMember(m, best, posOf)) best = m;
+  for (let i = 1; i < members.length; i++) {
+    if (betterMember(members[i], best, posOf)) best = members[i];
   }
   return best;
 }
 
 function statsOf(groups: Group[], posOf: Map<SetsCandidate, number>): Stat[] {
   return groups.map((g) => {
-    let minIndex = Number.POSITIVE_INFINITY;
-    let maxConf = Number.NEGATIVE_INFINITY;
+    let minIndex = Infinity;
+    let maxConf = -Infinity;
     let verifiedTrue = false;
     let allNotFalse = true;
-    for (const m of g.members) {
-      const pos = posOf.get(m) ?? 0;
-      minIndex = Math.min(minIndex, indexOf(m, pos));
+    for (let i = 0; i < g.members.length; i++) {
+      const m = g.members[i];
+      minIndex = Math.min(minIndex, indexOf(m, posOf.get(m) ?? 0));
       maxConf = Math.max(maxConf, confOf(m));
       if (m.verified === true) verifiedTrue = true;
       if (m.verified === false) allNotFalse = false;
@@ -598,22 +538,15 @@ function statsOf(groups: Group[], posOf: Map<SetsCandidate, number>): Stat[] {
 export function selectWinner(
   cands: SetsCandidate[],
   opts?: { sandboxCrossValidated?: boolean }
-): {
-  winner: SetsCandidate;
-  reason: 'sandbox' | 'unanimous' | 'weighted' | 'tiebreak';
-  groups: Array<{ answer: string; weight: number; count: number }>;
-} {
-  if (!Array.isArray(cands) || cands.length === 0) {
-    throw new Error('selectWinner: candidates must be a non-empty array');
-  }
+): { winner: SetsCandidate; reason: 'sandbox' | 'unanimous' | 'weighted' | 'tiebreak'; groups: Array<{ answer: string; weight: number; count: number }> } {
+  if (!Array.isArray(cands) || cands.length === 0) throw new Error('selectWinner: candidates must be a non-empty array');
   const posOf = new Map<SetsCandidate, number>();
-  cands.forEach((c, i) => posOf.set(c, i));
+  for (let i = 0; i < cands.length; i++) posOf.set(cands[i], i);
 
   const allStats = statsOf(groupByAnswer(cands), posOf);
   allStats.sort((a, b) => (b.weight - a.weight) || (a.minIndex - b.minIndex));
   const summary = allStats.map((g) => ({ answer: g.answer, weight: g.weight, count: g.count }));
 
-  // cross-validated callers treat untagged candidates as sandbox-verified
   const cross = opts?.sandboxCrossValidated === true;
   const sandboxPool = cands.filter((c) => (cross ? c.sandboxOk !== false : c.sandboxOk === true));
   if (sandboxPool.length) {
@@ -629,28 +562,24 @@ export function selectWinner(
   }
 
   const top = allStats[0];
-  if (allStats.length === 1) {
-    return { winner: pickMember(top.members, posOf), reason: 'weighted', groups: summary };
-  }
+  if (allStats.length === 1) return { winner: pickMember(top.members, posOf), reason: 'weighted', groups: summary };
   const w1 = top.weight;
   const w2 = allStats[1].weight;
   const eps = 1e-9;
   const nearTie = w1 === 0 ? Math.abs(w2) <= eps : (w1 - w2) <= 0.1 * w1 + eps;
-  if (!nearTie) {
-    return { winner: pickMember(top.members, posOf), reason: 'weighted', groups: summary };
-  }
+  if (!nearTie) return { winner: pickMember(top.members, posOf), reason: 'weighted', groups: summary };
 
   let pool = allStats.filter((g) => g === top || (w1 === 0 ? Math.abs(g.weight) <= eps : (w1 - g.weight) <= 0.1 * w1 + eps));
   const verifiedPool = pool.filter((g) => g.verifiedTrue);
   if (verifiedPool.length) pool = verifiedPool;
   if (pool.length > 1) {
-    let bestConf = Number.NEGATIVE_INFINITY;
-    for (const g of pool) bestConf = Math.max(bestConf, g.maxConf);
+    let bestConf = -Infinity;
+    for (let i = 0; i < pool.length; i++) bestConf = Math.max(bestConf, pool[i].maxConf);
     pool = pool.filter((g) => g.maxConf === bestConf);
   }
   let chosen = pool[0];
-  for (const g of pool) {
-    if (g.minIndex < chosen.minIndex) chosen = g;
+  for (let i = 1; i < pool.length; i++) {
+    if (pool[i].minIndex < chosen.minIndex) chosen = pool[i];
   }
   return { winner: pickMember(chosen.members, posOf), reason: 'tiebreak', groups: summary };
 }

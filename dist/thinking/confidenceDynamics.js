@@ -11,26 +11,25 @@ function intOpt(v, fallback, min) {
 function finiteOrNull(v) {
     return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
+// with k>=2 top_logprobs, -mean(log P) is DeepConf confidence (higher = sharper);
+// with k=1, -log P is surprisal (inverted!), so convert to P(token) in [0, 1].
 export function perTokenConfidence(t) {
     const top = t?.top_logprobs;
-    const k = top && top.length ? top.length : 1;
-    let sum = 0;
-    if (top && top.length) {
+    if (Array.isArray(top) && top.length >= 2) {
+        let sum = 0;
         for (const entry of top) {
             const lp = entry?.logprob;
             if (!Number.isFinite(lp))
                 return 0;
             sum += lp;
         }
+        const conf = -sum / top.length;
+        return conf > 0 ? conf : 0;
     }
-    else {
-        const lp = t?.logprob;
-        if (!Number.isFinite(lp))
-            return 0;
-        sum = lp;
-    }
-    const conf = -sum / k;
-    return conf > 0 ? conf : 0;
+    const lp = Array.isArray(top) && top.length === 1 ? top[0]?.logprob : t?.logprob;
+    if (!Number.isFinite(lp))
+        return 0;
+    return Math.min(1, Math.exp(lp));
 }
 // 0.5 + 0.5 * sign(rise) * |rise| / (|rise| + 0.25), so rising lands above 0.5
 const RISE_SCALE = 0.25;
@@ -99,33 +98,50 @@ export function analyzeTrajectory(logprobs, opts = {}) {
             tokenCount: 0,
             meanConf: 0,
             lowestGroupConf: 0,
+            bottom10GroupConf: 0,
             tailConf: 0,
             consilience: 0,
             groupSize,
             earlyAbort: false,
-            abortAt: null
+            abortAt: null,
+            confScale: 'probability'
         };
     }
+    let hasTopK = false;
     const confs = new Array(n);
-    for (let i = 0; i < n; i++)
-        confs[i] = perTokenConfidence(list[i]);
-    // prefix sums keep the sliding-window minimum linear
-    const prefix = new Array(n + 1);
-    prefix[0] = 0;
+    for (let i = 0; i < n; i++) {
+        const item = list[i];
+        if (Array.isArray(item?.top_logprobs) && item.top_logprobs.length >= 2)
+            hasTopK = true;
+        confs[i] = perTokenConfidence(item);
+    }
+    // prefix sums keep sliding-window means linear
+    const prefix = new Float64Array(n + 1);
     for (let i = 0; i < n; i++)
         prefix[i + 1] = prefix[i] + confs[i];
     const meanConf = prefix[n] / n;
     let lowestGroupConf;
+    let bottom10GroupConf;
     if (n <= groupSize) {
         lowestGroupConf = meanConf;
+        bottom10GroupConf = meanConf;
     }
     else {
+        const count = n - groupSize + 1;
+        const groupMeans = new Float64Array(count);
         lowestGroupConf = Infinity;
-        for (let i = 0; i + groupSize <= n; i++) {
+        for (let i = 0; i < count; i++) {
             const m = (prefix[i + groupSize] - prefix[i]) / groupSize;
+            groupMeans[i] = m;
             if (m < lowestGroupConf)
                 lowestGroupConf = m;
         }
+        groupMeans.sort();
+        const k = Math.max(1, Math.ceil(count * 0.1));
+        let bSum = 0;
+        for (let i = 0; i < k; i++)
+            bSum += groupMeans[i];
+        bottom10GroupConf = bSum / k;
     }
     const tf = typeof opts.tailFraction === 'number' && Number.isFinite(opts.tailFraction) ? opts.tailFraction : 0.2;
     const tailN = Math.min(n, Math.max(1, Math.ceil(n * tf)));
@@ -137,11 +153,13 @@ export function analyzeTrajectory(logprobs, opts = {}) {
         tokenCount: n,
         meanConf,
         lowestGroupConf,
+        bottom10GroupConf,
         tailConf,
         consilience,
         groupSize,
         earlyAbort: abort.abort,
-        abortAt: abort.at
+        abortAt: abort.at,
+        confScale: hasTopK ? 'deepconf' : 'probability'
     };
 }
 export function makeEarlyAbort(opts = {}) {

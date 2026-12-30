@@ -1,9 +1,16 @@
-// thinking/safeMath.ts
-// arithmetic over model-written answers without eval/Function. anything outside
-// the whitelisted grammar returns null instead of reaching the JS engine.
 const PI = Math.PI;
 const E = Math.E;
 const OPS = new Set(['+', '-', '*', '/', '^', '(', ')', '{', '}', '.']);
+const MAX_DEPTH = 128;
+const MAX_SYMBOLIC_CANDS = 64;
+const MAX_EXPAND_CHARS = 128;
+const MATH_FNS = {
+    sqrt: Math.sqrt,
+    exp: Math.exp,
+    log: Math.log,
+    ln: Math.log,
+    abs: Math.abs,
+};
 function tokenize(src) {
     const out = [];
     const n = src.length;
@@ -43,7 +50,6 @@ function tokenize(src) {
                 while (j < n && src[j] >= '0' && src[j] <= '9')
                     j++;
             }
-            // only consume an exponent when digits actually follow
             if (j < n && (src[j] === 'e' || src[j] === 'E')) {
                 let k = j + 1;
                 if (k < n && (src[k] === '+' || src[k] === '-'))
@@ -92,26 +98,22 @@ class ExprParser {
     toks;
     pos = 0;
     depth = 0;
-    // tracks whether the primary just parsed was the constant e, so e^x can
-    // take the exp() path instead of a plain power
     eConst = false;
     constructor(toks) {
         this.toks = toks;
     }
     peek() { return this.toks[this.pos]; }
     next() { return this.toks[this.pos++]; }
-    isOp(tok, v) {
-        return !!tok && tok.t === 'op' && tok.v === v;
+    isOp(tok, v) { return !!tok && tok.t === 'op' && tok.v === v; }
+    enter() {
+        if (++this.depth > MAX_DEPTH)
+            throw new Error('too deep');
     }
     parse() {
         const v = this.parseSum();
         if (this.pos !== this.toks.length)
             throw new Error('trailing input');
         return v;
-    }
-    enter() {
-        if (++this.depth > 128)
-            throw new Error('too deep');
     }
     parseSum() {
         let v = this.parseTerm();
@@ -138,10 +140,7 @@ class ExprParser {
         const startsValue = nxt.t === 'num' || nxt.t === 'id' || (nxt.t === 'op' && (nxt.v === '(' || nxt.v === '{'));
         if (!startsValue)
             return false;
-        // "2 3" is two numbers, not 2*3; everything else adjacent is implicit product
-        if (prev.t === 'num')
-            return nxt.t !== 'num';
-        return true;
+        return prev.t === 'num' ? nxt.t !== 'num' : true;
     }
     parseTerm() {
         let v = this.parseUnary();
@@ -166,21 +165,24 @@ class ExprParser {
     }
     parseUnary() {
         const tk = this.peek();
-        if (this.isOp(tk, '+')) {
+        if (this.isOp(tk, '+') || this.isOp(tk, '-')) {
+            const neg = tk.v === '-';
             this.pos++;
-            return this.parseUnary();
-        }
-        if (this.isOp(tk, '-')) {
-            this.pos++;
-            return -this.parseUnary();
+            this.enter();
+            try {
+                const v = this.parseUnary();
+                return neg ? -v : v;
+            }
+            finally {
+                this.depth--;
+            }
         }
         return this.parsePower();
     }
     parsePower() {
         const base = this.parsePrimary();
         const wasE = this.eConst;
-        const tk = this.peek();
-        if (this.isOp(tk, '^')) {
+        if (this.isOp(this.peek(), '^')) {
             this.pos++;
             const ex = this.parseUnary();
             return wasE ? Math.exp(ex) : Math.pow(base, ex);
@@ -198,12 +200,16 @@ class ExprParser {
         if (tk.t === 'op' && (tk.v === '(' || tk.v === '{')) {
             const close = tk.v === '(' ? ')' : '}';
             this.enter();
-            const v = this.parseSum();
-            this.depth--;
-            if (!this.isOp(this.next(), close))
-                throw new Error('missing ' + close);
-            this.eConst = false;
-            return v;
+            try {
+                const v = this.parseSum();
+                if (!this.isOp(this.next(), close))
+                    throw new Error('missing ' + close);
+                this.eConst = false;
+                return v;
+            }
+            finally {
+                this.depth--;
+            }
         }
         if (tk.t === 'id') {
             const name = tk.v.toLowerCase();
@@ -239,25 +245,21 @@ class ExprParser {
         return this.applyFn(name);
     }
     applyFn(name) {
-        const fns = {
-            sqrt: Math.sqrt,
-            exp: Math.exp,
-            log: Math.log,
-            ln: Math.log,
-            abs: Math.abs
-        };
-        const fn = fns[name];
-        if (!fn)
+        if (!Object.hasOwn(MATH_FNS, name))
             throw new Error('unknown identifier ' + name);
         if (!this.isOp(this.next(), '('))
             throw new Error('expected (');
         this.enter();
-        const v = this.parseSum();
-        this.depth--;
-        if (!this.isOp(this.next(), ')'))
-            throw new Error('missing )');
-        this.eConst = false;
-        return fn(v);
+        try {
+            const v = this.parseSum();
+            if (!this.isOp(this.next(), ')'))
+                throw new Error('missing )');
+            this.eConst = false;
+            return MATH_FNS[name](v);
+        }
+        finally {
+            this.depth--;
+        }
     }
 }
 export function evalMathExpr(expr) {
@@ -274,11 +276,10 @@ export function evalMathExpr(expr) {
         return null;
     }
 }
-// same notation cleanup as the scorers: \frac{a}{b} → (a)/(b), \pi → π, ...
 function normalizeMath(s) {
     let t = String(s || '');
     for (let i = 0; i < 3; i++) {
-        const n = t.replace(/\\frac\{([^{}]*)\}\{([^{}]*)\}/g, (m, a, b) => `${a}/${b}`);
+        const n = t.replace(/\\frac\{([^{}]*)\}\{([^{}]*)\}/g, (_m, a, b) => `${a}/${b}`);
         if (n === t)
             break;
         t = n;
@@ -305,9 +306,8 @@ function normalizeMath(s) {
         .replace(/_/g, '')
         .replace(/\s+/g, ' ');
 }
-// balanced-brace \frac scan: the regex form dies on nested braces
 function fracToParens(s) {
-    function readBalanced(start) {
+    const readBalanced = (start) => {
         let d = 0;
         for (let i = start; i < s.length; i++) {
             if (s[i] === '{')
@@ -319,18 +319,24 @@ function fracToParens(s) {
             }
         }
         return null;
-    }
+    };
     let out = '';
     for (let i = 0; i < s.length; i++) {
         if (s.startsWith('\\frac{', i)) {
-            const a = readBalanced(i + 5); // the { of \frac{ sits at i+5
-            if (a && s[a.end + 1] === '{') {
+            const a = readBalanced(i + 5);
+            if (!a) {
+                out += s.slice(i);
+                break;
+            }
+            if (s[a.end + 1] === '{') {
                 const b = readBalanced(a.end + 1);
-                if (b) {
-                    out += `(${a.body})/(${b.body})`;
-                    i = b.end;
-                    continue;
+                if (!b) {
+                    out += s.slice(i);
+                    break;
                 }
+                out += `(${a.body})/(${b.body})`;
+                i = b.end;
+                continue;
             }
         }
         out += s[i];
@@ -338,40 +344,35 @@ function fracToParens(s) {
     return out;
 }
 export function evalSymbolicMatch(text, ref, tol = 0.01) {
-    let s = fracToParens(String(text || ''));
-    s = normalizeMath(s);
+    const s = normalizeMath(fracToParens(String(text || '')));
     const groups = [];
+    const stack = [];
     for (let i = 0; i < s.length; i++) {
-        if (s[i] !== '(')
-            continue;
-        let d = 0;
-        for (let j = i; j < s.length; j++) {
-            if (s[j] === '(')
-                d++;
-            else if (s[j] === ')') {
-                d--;
-                if (d === 0) {
-                    groups.push({ start: i, end: j });
-                    break;
-                }
-            }
+        if (s[i] === '(')
+            stack.push(i);
+        else if (s[i] === ')' && stack.length) {
+            groups.push({ start: stack.pop(), end: i });
+            if (groups.length >= MAX_SYMBOLIC_CANDS)
+                break;
         }
     }
+    groups.sort((a, b) => a.start - b.start);
     const cands = [];
-    for (const g of groups) {
-        // maximal span: extend through math tokens so implicit products and
-        // trailing chains evaluate as one expression
-        let a = g.start, b = g.end;
-        while (a > 0 && /[0-9πe.\-*/^()]/.test(s[a - 1]))
+    for (let i = 0; i < groups.length; i++) {
+        let a = groups[i].start;
+        let b = groups[i].end;
+        const minA = Math.max(0, a - MAX_EXPAND_CHARS);
+        const maxB = Math.min(s.length - 1, b + MAX_EXPAND_CHARS);
+        while (a > minA && /[0-9πe.\-*/^()]/.test(s[a - 1]))
             a--;
-        while (b < s.length - 1 && /[0-9πe.\-*/^()]/.test(s[b + 1]))
+        while (b < maxB && /[0-9πe.\-*/^()]/.test(s[b + 1]))
             b++;
         cands.push(s.slice(a, b + 1));
     }
-    // bare answers with no parens (-1/2, 1/π): try the short whole text
     if (s.length <= 80 && /\d/.test(s))
         cands.push(s);
-    for (const span of cands) {
+    for (let i = 0; i < cands.length; i++) {
+        const span = cands[i];
         if (!/\d/.test(span))
             continue;
         const v = evalMathExpr(span);

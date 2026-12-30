@@ -1,4 +1,31 @@
 import { stripCodeFences, stripThinkBlocks } from '../thinking/dataTypes.js';
+function extractFencedBlocks(clean) {
+    const blocks = [];
+    let pos = 0;
+    while (pos < clean.length) {
+        const open = clean.indexOf('```', pos);
+        if (open === -1)
+            break;
+        const afterOpen = open + 3;
+        const close = clean.indexOf('```', afterOpen);
+        if (close === -1)
+            break;
+        const bodyRaw = clean.slice(afterOpen, close);
+        const nl = bodyRaw.indexOf('\n');
+        let body;
+        if (nl !== -1) {
+            const firstLine = bodyRaw.slice(0, nl).trim();
+            body = /^[a-zA-Z0-9_+#.-]*$/.test(firstLine) ? bodyRaw.slice(nl + 1) : bodyRaw;
+        }
+        else {
+            body = bodyRaw.replace(/^json\b\s*/i, '');
+        }
+        if (body)
+            blocks.push(body);
+        pos = close + 3;
+    }
+    return blocks;
+}
 // every fenced block plus every balanced {...}/[...] span, in reading order
 function jsonCandidates(text) {
     const clean = stripThinkBlocks(text);
@@ -11,12 +38,8 @@ function jsonCandidates(text) {
         seen.add(t);
         out.push(t);
     };
-    const fence = /```(?:json)?\s*([\s\S]*?)```/gi;
-    let m;
-    while ((m = fence.exec(clean)) !== null) {
-        if (m[1])
-            add(m[1]);
-    }
+    for (const block of extractFencedBlocks(clean))
+        add(block);
     // one pass with a stack of open positions; the sort keeps the old
     // opener-order candidate sequence without rescanning from each open
     const MAX_SPANS = 500;
@@ -126,25 +149,175 @@ export function extractJsonCandidate(text) {
     }
     return firstAny ?? cands[0];
 }
-// LLM LaTeX leaks into JSON strings: \mu, \sigma, \sqrt are invalid JSON
-// escapes and JSON.parse throws "Bad escaped character" (run 18: the math
-// critic quoted the report's formulas). a run of backslashes before a
-// non-escape char must be EVEN (each pair = one literal backslash); odd
-// runs get one more backslash. already-escaped runs (\\sigma) stay put.
+// LLM LaTeX leaks into JSON strings: \mu, \sigma, \sqrt, \uZZZ are invalid
+// JSON escapes. linear scan avoids regex backtracking and actually repairs \uZZZ.
 function repairBadEscapes(s) {
-    return s.replace(/(\\+)(?![\\"\/bfnrtu]|u[0-9a-fA-F]{4})/g, (m) => m + (m.length % 2 ? '\\' : ''));
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        if (s[i] !== '\\') {
+            out += s[i];
+            continue;
+        }
+        let j = i;
+        while (j < s.length && s[j] === '\\')
+            j++;
+        const run = j - i;
+        const next = s[j] || '';
+        const validEscape = next === '"' || next === '\\' || next === '/' ||
+            next === 'b' || next === 'f' || next === 'n' ||
+            next === 'r' || next === 't' ||
+            (next === 'u' && /^[0-9a-fA-F]{4}$/.test(s.slice(j + 1, j + 5)));
+        out += s.slice(i, j);
+        if (run % 2 === 1 && !validEscape)
+            out += '\\';
+        i = j - 1;
+    }
+    return out;
+}
+function stripTrailingCommas(s) {
+    let out = '';
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (inStr) {
+            out += c;
+            if (esc)
+                esc = false;
+            else if (c === '\\')
+                esc = true;
+            else if (c === '"')
+                inStr = false;
+            continue;
+        }
+        if (c === '"') {
+            inStr = true;
+            out += c;
+            continue;
+        }
+        if (c === ',') {
+            let j = i + 1;
+            while (j < s.length && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r'))
+                j++;
+            if (s[j] === '}' || s[j] === ']')
+                continue;
+        }
+        out += c;
+    }
+    return out;
+}
+function skipWs(s, pos) {
+    let i = pos;
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r'))
+        i++;
+    return i;
+}
+function scanBalanced(s, start, openCh, closeCh) {
+    if (s[start] !== openCh)
+        return -1;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < s.length; i++) {
+        const c = s[i];
+        if (inStr) {
+            if (esc)
+                esc = false;
+            else if (c === '\\')
+                esc = true;
+            else if (c === '"')
+                inStr = false;
+            continue;
+        }
+        if (c === '"') {
+            inStr = true;
+            continue;
+        }
+        if (c === openCh)
+            depth++;
+        else if (c === closeCh) {
+            depth--;
+            if (depth === 0)
+                return i;
+        }
+    }
+    return -1;
 }
 // {"issues": [a], b, c] — the model closed the array early and appended the
 // remaining items as sibling objects, then closed with the array's bracket.
-// fold the trailing objects back into the array. only matches strings that
-// END with ] (valid JSON ends with }), so it can't corrupt valid output.
+// fold the trailing objects back into the array in O(n) with no backtracking.
 function repairEscapedArrayObjects(s) {
-    const m = s.match(/^(\{[\s\S]*?"([^"]+)":\s*\[)([\s\S]*?)(\])((?:,\s*\{[\s\S]*?\})*)\]$/);
-    if (!m)
+    if (!s.startsWith('{') || !s.endsWith(']'))
         return null;
-    const [, head, , inner, , tail] = m;
-    const folded = tail.replace(/^,\s*/, '');
-    return `${head}${inner}${folded ? ',' + folded : ''}]}`;
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (inStr) {
+            if (esc)
+                esc = false;
+            else if (c === '\\')
+                esc = true;
+            else if (c === '"')
+                inStr = false;
+            continue;
+        }
+        if (c === '"') {
+            inStr = true;
+            continue;
+        }
+        if (c === '{') {
+            braceDepth++;
+            continue;
+        }
+        if (c === '}') {
+            braceDepth--;
+            continue;
+        }
+        if (c === '[') {
+            bracketDepth++;
+            continue;
+        }
+        if (c === ']') {
+            bracketDepth--;
+            continue;
+        }
+        if (c === ':' && braceDepth === 1 && bracketDepth === 0) {
+            const arrOpen = skipWs(s, i + 1);
+            if (s[arrOpen] !== '[')
+                continue;
+            const arrClose = scanBalanced(s, arrOpen, '[', ']');
+            if (arrClose === -1 || arrClose >= s.length - 1)
+                return null;
+            let pos = skipWs(s, arrClose + 1);
+            const end = s.length - 1;
+            const extraStart = pos;
+            let objCount = 0;
+            let ok = true;
+            while (pos < end) {
+                if (s[pos] !== ',') {
+                    ok = false;
+                    break;
+                }
+                pos = skipWs(s, pos + 1);
+                const objEnd = scanBalanced(s, pos, '{', '}');
+                if (objEnd === -1 || objEnd >= end) {
+                    ok = false;
+                    break;
+                }
+                objCount++;
+                pos = skipWs(s, objEnd + 1);
+            }
+            if (ok && objCount >= 1) {
+                const tail = s.slice(extraStart, end).replace(/^,\s*/, '');
+                return `${s.slice(0, arrClose)},${tail}]}`;
+            }
+            i = arrClose;
+        }
+    }
+    return null;
 }
 function parseCandidate(candidate) {
     try {
@@ -159,6 +332,11 @@ function parseCandidate(candidate) {
     const repaired2 = repairEscapedArrayObjects(repaired) ?? repaired;
     try {
         return { ok: true, raw: JSON.parse(repaired2) };
+    }
+    catch { /* try trailing comma strip */ }
+    const noTrailing = stripTrailingCommas(repaired2);
+    try {
+        return { ok: true, raw: JSON.parse(noTrailing) };
     }
     catch { /* legacy fence strip */ }
     try {

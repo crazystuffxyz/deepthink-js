@@ -1,8 +1,3 @@
-// src/mcp-server/worker.js
-// persistent pool of node subprocesses for running agent JS snippets.
-// spawning a node process per eval costs ~100-300ms; keeping 2-4 warm
-// workers alive drops that to ~1ms. workers are disposable — a crash or
-// timeout just kills + respawns one, the server never notices.
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -10,24 +5,36 @@ import { fileURLToPath } from 'node:url';
 const WORKER = fileURLToPath(new URL('./worker-child.js', import.meta.url));
 const DEFAULT_SIZE = Math.max(1, Math.min(4, os.cpus().length - 1 || 2));
 const DEFAULT_TIMEOUT = 15000;
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
 
 export class JsWorkerPool {
   constructor({ size = DEFAULT_SIZE, timeout = DEFAULT_TIMEOUT } = {}) {
     this.size = size;
     this.timeout = timeout;
-    this.workers = []; // { proc, busy, pending: Map<id, {resolve, reject, timer}> }
+    this.workers = [];
+    this._waiters = [];
+    this._waitHead = 0;
     this._nextId = 1;
     this._closed = false;
+  }
+
+  _failWorker(w, reason) {
+    for (const p of w.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(reason));
+    }
+    w.pending.clear();
+    w.busy = false;
+    w.dead = true;
+    this._drainWaiters();
   }
 
   _spawn() {
     const proc = spawn(process.execPath, [WORKER], {
       stdio: ['pipe', 'pipe', 'inherit'],
-      // minimal env — the worker needs nothing, and this keeps api keys
-      // out of reach even if sandboxed code finds a way to read env
       env: { NODE_OPTIONS: '' },
     });
-    const w = { proc, busy: false, pending: new Map() };
+    const w = { proc, busy: false, dead: false, pending: new Map() };
     let buf = '';
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk) => {
@@ -38,83 +45,38 @@ export class JsWorkerPool {
         buf = buf.slice(idx + 1);
         if (line) this._onLine(w, line);
       }
-    });
-    proc.on('exit', () => {
-      // fail anything still waiting, then let the pool respawn on demand
-      for (const p of w.pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(new Error('js worker exited unexpectedly'));
+      if (Buffer.byteLength(buf, 'utf8') > MAX_LINE_BYTES) {
+        buf = '';
+        try { proc.kill('SIGKILL'); } catch {}
+        this._failWorker(w, 'js worker output line exceeded limit');
       }
-      w.pending.clear();
-      w.dead = true;
     });
-    proc.on('error', () => {
-      w.dead = true;
-    });
+    proc.on('exit', () => this._failWorker(w, 'js worker exited unexpectedly'));
+    proc.on('error', (err) => this._failWorker(w, `js worker error: ${err.message}`));
     return w;
   }
 
   _onLine(w, line) {
     let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return; // garbage line — ignore
-    }
+    try { msg = JSON.parse(line); } catch { return; }
     const p = w.pending.get(msg.id);
     if (!p) return;
     w.pending.delete(msg.id);
     clearTimeout(p.timer);
     w.busy = false;
-    if (msg.ok) p.resolve({ ok: true, result: msg.result, state: msg.state, output: msg.output });
-    else p.resolve({ ok: false, error: msg.error, stack: msg.stack, state: msg.state, output: msg.output });
+    p.resolve(msg.ok
+      ? { ok: true, result: msg.result, state: msg.state, output: msg.output }
+      : { ok: false, error: msg.error, stack: msg.stack, state: msg.state, output: msg.output });
+    this._drainWaiters();
   }
 
-  // run code with `state` in scope. resolves {ok, result, state, error}.
-  async eval(code, state = {}, { timeout = this.timeout } = {}) {
-    if (this._closed) throw new Error('worker pool closed');
-    const id = this._nextId++;
-    let payload;
-    try {
-      payload = JSON.stringify({ id, code, state, timeout }) + '\n';
-    } catch (e) {
-      throw new Error(`js worker payload not serializable: ${e.message}`);
-    }
-    const w = await this._acquire();
-
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        // hung — mark dead, kill, fail. next _acquire sees dead=true and
-        // respawns instead of reusing a dying worker.
-        w.pending.delete(id);
-        w.busy = false;
-        w.dead = true;
-        try {
-          w.proc.kill('SIGKILL');
-        } catch {}
-        reject(new Error(`js eval timed out after ${timeout}ms`));
-      }, timeout);
-      w.pending.set(id, { resolve, reject, timer });
-      w.proc.stdin.write(payload, (err) => {
-        if (err) {
-          clearTimeout(timer);
-          w.pending.delete(id);
-          w.busy = false;
-          reject(new Error(`js worker write failed: ${err.message}`));
-        }
-      });
-    });
-  }
-
-  _acquire() {
-    // reuse a free live worker
-    for (const w of this.workers) {
-      if (!w.dead && !w.busy) {
-        w.busy = true;
-        return w;
+  _takeWorker() {
+    for (let i = 0; i < this.workers.length; i++) {
+      if (!this.workers[i].dead && !this.workers[i].busy) {
+        this.workers[i].busy = true;
+        return this.workers[i];
       }
     }
-    // respawn dead slots, then grow up to size
     for (let i = 0; i < this.workers.length; i++) {
       if (this.workers[i].dead) {
         const w = this._spawn();
@@ -129,55 +91,90 @@ export class JsWorkerPool {
       w.busy = true;
       return w;
     }
-    // all busy — wait for a free one, respawning dead slots as they surface
+    return null;
+  }
+
+  _shiftWaiter() {
+    if (this._waitHead >= this._waiters.length) return null;
+    const item = this._waiters[this._waitHead++];
+    if (this._waitHead > 64 && this._waitHead * 2 >= this._waiters.length) {
+      this._waiters = this._waiters.slice(this._waitHead);
+      this._waitHead = 0;
+    }
+    return item;
+  }
+
+  _drainWaiters() {
+    if (this._closed) {
+      let waiter;
+      while ((waiter = this._shiftWaiter())) waiter.reject(new Error('worker pool closed'));
+      return;
+    }
+    while (this._waitHead < this._waiters.length) {
+      const w = this._takeWorker();
+      if (!w) break;
+      this._shiftWaiter().resolve(w);
+    }
+  }
+
+  async eval(code, state = {}, { timeout = this.timeout } = {}) {
+    if (this._closed) throw new Error('worker pool closed');
+    const id = this._nextId++;
+    let payload;
+    try { payload = JSON.stringify({ id, code, state, timeout }) + '\n'; }
+    catch (e) { throw new Error(`js worker payload not serializable: ${e.message}`); }
+    const w = await this._acquire();
     return new Promise((resolve, reject) => {
-      const poll = setInterval(() => {
-        if (this._closed) {
-          clearInterval(poll);
-          reject(new Error('worker pool closed'));
-          return;
-        }
-        for (let i = 0; i < this.workers.length; i++) {
-          const w = this.workers[i];
-          if (w.dead) {
-            const fresh = this._spawn();
-            this.workers[i] = fresh;
-            fresh.busy = true;
-            clearInterval(poll);
-            resolve(fresh);
-            return;
-          }
-          if (!w.busy) {
-            clearInterval(poll);
-            w.busy = true;
-            resolve(w);
-            return;
-          }
-        }
-      }, 5);
+      const timer = setTimeout(() => {
+        w.pending.delete(id);
+        w.busy = false;
+        w.dead = true;
+        try { w.proc.kill('SIGKILL'); } catch {}
+        this._drainWaiters();
+        reject(new Error(`js eval timed out after ${timeout}ms`));
+      }, timeout);
+      w.pending.set(id, { resolve, reject, timer });
+      w.proc.stdin.write(payload, (err) => {
+        if (!err) return;
+        clearTimeout(timer);
+        w.pending.delete(id);
+        w.busy = false;
+        w.dead = true;
+        try { w.proc.kill('SIGKILL'); } catch {}
+        this._drainWaiters();
+        reject(new Error(`js worker write failed: ${err.message}`));
+      });
+    });
+  }
+
+  _acquire() {
+    const w = this._takeWorker();
+    if (w) return Promise.resolve(w);
+    return new Promise((resolve, reject) => {
+      if (this._closed) { reject(new Error('worker pool closed')); return; }
+      this._waiters.push({ resolve, reject });
     });
   }
 
   close() {
     this._closed = true;
-    for (const w of this.workers) {
-      try {
-        w.proc.kill('SIGTERM');
-      } catch {}
+    this._drainWaiters();
+    for (let i = 0; i < this.workers.length; i++) {
+      const w = this.workers[i];
+      for (const p of w.pending.values()) { clearTimeout(p.timer); p.reject(new Error('worker pool closed')); }
+      w.pending.clear();
+      try { w.proc.kill('SIGTERM'); } catch {}
     }
     this.workers = [];
   }
 }
 
-// singleton — the whole server shares one pool
 let shared = null;
 export function getPool(opts) {
   if (!shared) shared = new JsWorkerPool(opts);
   return shared;
 }
 
-// tool entry — run args.code with args.state in scope, ship the mutated
-// state back so the caller can resume a retry
 export default {
   deepthink_js_execute: async (args, ctx) => {
     const out = await ctx.pool.eval(args.code, args.state || {}, { timeout: args.timeout });

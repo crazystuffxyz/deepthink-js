@@ -7,6 +7,7 @@ export type QueryOptions = {
     model?: string;
     youtubeUrl?: string;
     files?: string[];
+    allowLocalFiles?: boolean;
     signal?: AbortSignal;
     timeoutMs?: number;
 };

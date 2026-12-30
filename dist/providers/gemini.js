@@ -1,12 +1,13 @@
-// providers/gemini.ts
-// direct Gemini Web API via cookies, no SDK.
-import { readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 const GEMINI_APP_URL = 'https://gemini.google.com/app';
 const GEMINI_STREAM_GENERATE_URL = 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate';
 const GEMINI_UPLOAD_URL = 'https://content-push.googleapis.com/upload';
 const GEMINI_UPLOAD_PUSH_ID = 'feeds/mcudyrk2a4khkz';
 const GOOGLE_LIST_ACCOUNTS_URL = 'https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&laf=b64bin&json=standard';
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const MODEL_HEADER_NAME = 'x-goog-ext-525001261-jspb';
 const MODEL_HEADERS = {
@@ -18,10 +19,8 @@ const MODEL_HEADERS = {
     '3.0 Flash Thinking Plus': '[1,null,null,null,"e051ce1aa80aa576",null,null,0,[4],null,null,4]',
     '3.0 Pro Advanced': '[1,null,null,null,"e6fa609c3fa255c0",null,null,0,[4],null,null,2]',
     '3.0 Flash Advanced': '[1,null,null,null,"56fdd199312815e2",null,null,0,[4],null,null,2]',
-    '3.0 Flash Thinking Advanced': '[1,null,null,null,"e051ce1aa80aa576",null,null,0,[4],null,null,2]'
+    '3.0 Flash Thinking Advanced': '[1,null,null,null,"e051ce1aa80aa576",null,null,0,[4],null,null,2]',
 };
-// every model sent to Gemini Web must resolve to a MODEL_HEADERS row — an
-// unknown name used to serialize the header value as the literal "undefined"
 export const DEFAULT_MODEL = '3.0 Flash';
 function normalizeModelKey(name) {
     return name.trim().toLowerCase().replace(/^gemini-/, '').replace(/[-_]+/g, ' ');
@@ -29,45 +28,82 @@ function normalizeModelKey(name) {
 export function resolveModel(requested) {
     if (!requested)
         return DEFAULT_MODEL;
-    if (MODEL_HEADERS[requested])
+    if (Object.hasOwn(MODEL_HEADERS, requested))
         return requested;
     const wanted = normalizeModelKey(requested);
-    const match = Object.keys(MODEL_HEADERS).find((key) => normalizeModelKey(key) === wanted);
+    const match = Object.keys(MODEL_HEADERS).find((k) => normalizeModelKey(k) === wanted);
     if (match)
         return match;
-    throw new Error(`Unknown Gemini Web model "${requested}". Supported models: ${Object.keys(MODEL_HEADERS).join(', ')}`);
+    throw new Error(`Unknown Gemini Web model "${requested}". Supported: ${Object.keys(MODEL_HEADERS).join(', ')}`);
 }
 function modelHeader(model) {
-    const header = MODEL_HEADERS[model];
-    if (!header) {
-        throw new Error(`No Gemini Web model header for "${model}". Supported models: ${Object.keys(MODEL_HEADERS).join(', ')}`);
+    if (!Object.hasOwn(MODEL_HEADERS, model)) {
+        throw new Error(`No Gemini Web model header for "${model}".`);
     }
-    return header;
+    return MODEL_HEADERS[model];
 }
-// filenames can carry quotes/CRLF — keep the multipart part header on one line
 export function sanitizeMultipartFilename(name) {
-    return String(name || '')
-        .replace(/[\r\n]+/g, ' ')
-        .replace(/["\\]/g, '_')
-        .trim() || 'upload.bin';
+    return String(name || '').replace(/[\r\n]+/g, ' ').replace(/["\\]/g, '_').trim() || 'upload.bin';
 }
 const REQUIRED_COOKIES = ['__Secure-1PSID', '__Secure-1PSIDTS'];
 function buildCookieHeader(cookieMap) {
-    return Object.entries(cookieMap)
-        .filter(([, value]) => typeof value === 'string' && value.length > 0)
-        .map(([name, value]) => `${name}=${value}`)
-        .join('; ');
+    const parts = [];
+    for (const [k, v] of Object.entries(cookieMap || {})) {
+        if (typeof v !== 'string' || !v.length)
+            continue;
+        if (/[\r\n;=]/.test(k) || /[\r\n;]/.test(v))
+            continue;
+        parts.push(`${k}=${v}`);
+    }
+    return parts.join('; ');
+}
+function isGoogleHost(urlStr) {
+    try {
+        const u = new URL(urlStr);
+        if (u.protocol !== 'https:')
+            return false;
+        const h = u.hostname.toLowerCase();
+        return h === 'google.com' || h.endsWith('.google.com') || h === 'googleapis.com' || h.endsWith('.googleapis.com');
+    }
+    catch {
+        return false;
+    }
+}
+function isWithin(child, root) {
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const rel = path.relative(norm(root), norm(child));
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+function readAllowedUpload(filePath, allowLocalFiles) {
+    const real = fs.realpathSync(path.resolve(filePath));
+    if (!allowLocalFiles) {
+        const roots = [process.cwd(), os.tmpdir()].map((r) => {
+            try {
+                return fs.realpathSync(r);
+            }
+            catch {
+                return path.resolve(r);
+            }
+        });
+        if (!roots.some((r) => isWithin(real, r))) {
+            throw new Error(`Upload path outside cwd/tmp: ${filePath}`);
+        }
+    }
+    const st = fs.statSync(real);
+    if (!st.isFile())
+        throw new Error(`Upload path is not a file: ${filePath}`);
+    if (st.size > MAX_UPLOAD_BYTES)
+        throw new Error(`Upload exceeds ${MAX_UPLOAD_BYTES} bytes`);
+    return { data: fs.readFileSync(real), fileName: path.basename(real) };
 }
 function getNestedValue(value, pathParts) {
-    let current = value;
-    for (const part of pathParts) {
-        if (current == null)
+    let cur = value;
+    for (let i = 0; i < pathParts.length; i++) {
+        if (cur == null || !Array.isArray(cur))
             return undefined;
-        if (!Array.isArray(current))
-            return undefined;
-        current = current[part];
+        cur = cur[pathParts[i]];
     }
-    return current;
+    return cur;
 }
 function trimJsonEnvelope(text) {
     const start = text.indexOf('[');
@@ -96,20 +132,19 @@ function decodeEmailEscapes(value) {
 function normalizeEmail(value) {
     if (!value)
         return null;
-    const normalized = decodeEmailEscapes(value.trim());
-    return /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i.test(normalized) ? normalized : null;
+    const n = decodeEmailEscapes(value.trim());
+    return /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i.test(n) ? n : null;
 }
 function findFirstEmail(text) {
-    const normalized = decodeEmailEscapes(text);
-    const match = normalized.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i);
-    return match?.[0] ?? null;
+    const m = decodeEmailEscapes(text).match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i);
+    return m?.[0] ?? null;
 }
 function findEmailInValue(value) {
     if (typeof value === 'string')
         return normalizeEmail(value);
     if (Array.isArray(value)) {
-        for (const item of value) {
-            const email = findEmailInValue(item);
+        for (let i = 0; i < value.length; i++) {
+            const email = findEmailInValue(value[i]);
             if (email)
                 return email;
         }
@@ -132,9 +167,8 @@ function extractEmailFromGeminiHtml(html) {
         /"defaultEmail"\s*:\s*"([^"]+)"/,
         /"gaiaIdentifier"\s*:\s*"([^"]+)"/,
     ];
-    for (const pattern of patterns) {
-        const match = html.match(pattern);
-        const email = normalizeEmail(match?.[1]);
+    for (let i = 0; i < patterns.length; i++) {
+        const email = normalizeEmail(html.match(patterns[i])?.[1]);
         if (email)
             return email;
     }
@@ -149,73 +183,82 @@ function extractEmailFromListAccounts(text) {
         return findFirstEmail(trimmed);
     }
 }
-async function fetchWithCookieRedirects(url, cookieHeader, maxRedirects, signal) {
-    let current = url;
+async function fetchGoogleWithRedirects(url, cookieHeader, init, maxRedirects, signal) {
+    let cur = url;
+    let method = init.method || 'GET';
+    let body = init.body;
     for (let i = 0; i <= maxRedirects; i++) {
-        const res = await fetch(current, {
-            headers: { 'user-agent': USER_AGENT, cookie: cookieHeader },
+        if (!isGoogleHost(cur)) {
+            throw new Error(`Refused to send Google cookies to non-Google URL: ${cur}`);
+        }
+        const res = await fetch(cur, {
+            method,
+            headers: { 'user-agent': USER_AGENT, cookie: cookieHeader, ...(init.headers || {}) },
+            body,
             redirect: 'manual',
-            signal
+            signal,
         });
         if (res.status >= 300 && res.status < 400) {
             const location = res.headers.get('location');
+            await res.body?.cancel?.().catch(() => { });
             if (location) {
-                current = new URL(location, current).toString();
+                const next = new URL(location, cur).toString();
+                if (!isGoogleHost(next)) {
+                    throw new Error(`Refused to follow cookie-bearing redirect outside Google: ${next}`);
+                }
+                cur = next;
+                if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
+                    method = 'GET';
+                    body = undefined;
+                }
                 continue;
             }
         }
-        return await res.text();
+        return res;
     }
     throw new Error(`Too many redirects (>${maxRedirects})`);
 }
 async function fetchAccessToken(cookieHeader, signal) {
-    const html = await fetchWithCookieRedirects(GEMINI_APP_URL, cookieHeader, 10, signal);
+    const res = await fetchGoogleWithRedirects(GEMINI_APP_URL, cookieHeader, {}, 10, signal);
+    const html = await res.text();
     for (const key of ['SNlM0e', 'thykhd']) {
-        const match = html.match(new RegExp(`"${key}":"(.*?)"`));
-        if (match?.[1])
-            return match[1];
+        const m = html.match(new RegExp(`"${key}":"(.*?)"`));
+        if (m?.[1])
+            return m[1];
     }
-    throw new Error('Unable to authenticate with Gemini. Make sure you are signed into gemini.google.com in a supported Chromium-based browser.');
+    throw new Error('Could not authenticate with Gemini. Sign into gemini.google.com in a Chromium browser and retry.');
 }
-async function uploadFile(filePath, cookieHeader, signal) {
-    const data = readFileSync(filePath);
-    const fileName = basename(filePath);
-    const boundary = '----FormBoundary' + Math.random().toString(36).slice(2);
+async function uploadFile(filePath, cookieHeader, allowLocalFiles, signal) {
+    const { data, fileName } = readAllowedUpload(filePath, allowLocalFiles);
+    const boundary = '----FormBoundary' + randomUUID().replace(/-/g, '');
     const header = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${sanitizeMultipartFilename(fileName)}"\r\nContent-Type: application/octet-stream\r\n\r\n`;
     const footer = `\r\n--${boundary}--\r\n`;
     const body = Buffer.concat([Buffer.from(header, 'utf-8'), data, Buffer.from(footer, 'utf-8')]);
-    const res = await fetch(GEMINI_UPLOAD_URL, {
+    const res = await fetchGoogleWithRedirects(GEMINI_UPLOAD_URL, cookieHeader, {
         method: 'POST',
-        headers: {
-            'content-type': `multipart/form-data; boundary=${boundary}`,
-            'push-id': GEMINI_UPLOAD_PUSH_ID,
-            'user-agent': USER_AGENT,
-            cookie: cookieHeader
-        },
+        headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, 'push-id': GEMINI_UPLOAD_PUSH_ID },
         body,
-        signal
-    });
+    }, 5, signal);
     if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`File upload failed: ${res.status} (${text.slice(0, 200)})`);
+        const text = (await res.text()).slice(0, 200);
+        throw new Error(`File upload failed: ${res.status} (${text})`);
     }
     return { id: await res.text(), name: fileName };
 }
 function buildFReqPayload(prompt, uploaded) {
     const promptPayload = uploaded.length > 0
-        ? [prompt, 0, null, uploaded.map((file) => [[file.id, 1]])]
+        ? [prompt, 0, null, uploaded.map((f) => [[f.id, 1]])]
         : [prompt];
-    const innerList = [promptPayload, null, null];
-    return JSON.stringify([null, JSON.stringify(innerList)]);
+    return JSON.stringify([null, JSON.stringify([promptPayload, null, null])]);
 }
 function withTimeout(signal, timeoutMs) {
     const timeout = AbortSignal.timeout(timeoutMs);
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 function parseStreamGenerateResponse(rawText) {
-    const responseJson = JSON.parse(trimJsonEnvelope(rawText));
-    const errorCode = extractErrorCode(responseJson);
-    const parts = Array.isArray(responseJson) ? responseJson : [];
+    const json = JSON.parse(trimJsonEnvelope(rawText));
+    const errorCode = extractErrorCode(json);
+    const parts = Array.isArray(json) ? json : [];
     let body = null;
     for (let i = 0; i < parts.length; i++) {
         const partBody = getNestedValue(parts[i], [2]);
@@ -223,54 +266,48 @@ function parseStreamGenerateResponse(rawText) {
             continue;
         try {
             const parsed = JSON.parse(partBody);
-            const candidateList = getNestedValue(parsed, [4]);
-            if (Array.isArray(candidateList) && candidateList.length > 0) {
+            const cands = getNestedValue(parsed, [4]);
+            if (Array.isArray(cands) && cands.length > 0) {
                 body = parsed;
                 break;
             }
         }
-        catch { /* try next */ }
+        catch { }
     }
-    const candidateList = getNestedValue(body, [4]);
-    const firstCandidate = Array.isArray(candidateList) ? candidateList[0] : undefined;
-    const textRaw = getNestedValue(firstCandidate, [1, 0]);
-    let text = textRaw ?? '';
+    const cands = getNestedValue(body, [4]);
+    const first = Array.isArray(cands) ? cands[0] : undefined;
+    let text = getNestedValue(first, [1, 0]) ?? '';
     if (/^http:\/\/googleusercontent\.com\/card_content\/\d+/.test(text)) {
-        const alt = getNestedValue(firstCandidate, [22, 0]);
+        const alt = getNestedValue(first, [22, 0]);
         if (alt)
             text = alt;
     }
     return { text, errorCode };
 }
-async function runGeminiWebOnce(prompt, cookieMap, model, files, timeoutMs, signal) {
+async function runGeminiWebOnce(prompt, cookieMap, model, files, allowLocalFiles, timeoutMs, signal) {
     const effectiveSignal = withTimeout(signal, timeoutMs);
     const cookieHeader = buildCookieHeader(cookieMap);
     const accessToken = await fetchAccessToken(cookieHeader, effectiveSignal);
     const uploaded = [];
     if (files) {
-        for (const filePath of files) {
-            uploaded.push(await uploadFile(filePath, cookieHeader, effectiveSignal));
+        for (let i = 0; i < files.length; i++) {
+            uploaded.push(await uploadFile(files[i], cookieHeader, allowLocalFiles, effectiveSignal));
         }
     }
-    const fReq = buildFReqPayload(prompt, uploaded);
     const params = new URLSearchParams();
     params.set('at', accessToken);
-    params.set('f.req', fReq);
-    const res = await fetch(GEMINI_STREAM_GENERATE_URL, {
+    params.set('f.req', buildFReqPayload(prompt, uploaded));
+    const res = await fetchGoogleWithRedirects(GEMINI_STREAM_GENERATE_URL, cookieHeader, {
         method: 'POST',
         headers: {
             'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
-            host: 'gemini.google.com',
             origin: 'https://gemini.google.com',
             referer: 'https://gemini.google.com/',
             'x-same-domain': '1',
-            'user-agent': USER_AGENT,
-            cookie: cookieHeader,
-            [MODEL_HEADER_NAME]: modelHeader(model)
+            [MODEL_HEADER_NAME]: modelHeader(model),
         },
         body: params.toString(),
-        signal: effectiveSignal
-    });
+    }, 3, effectiveSignal);
     const rawText = await res.text();
     if (!res.ok)
         return { text: '', errorMessage: `Gemini request failed: ${res.status}` };
@@ -280,30 +317,29 @@ async function runGeminiWebOnce(prompt, cookieMap, model, files, timeoutMs, sign
     catch (err) {
         let errorCode;
         try {
-            const json = JSON.parse(trimJsonEnvelope(rawText));
-            errorCode = extractErrorCode(json);
+            errorCode = extractErrorCode(JSON.parse(trimJsonEnvelope(rawText)));
         }
-        catch { /* ignore */ }
+        catch { }
         return { text: '', errorCode, errorMessage: err instanceof Error ? err.message : String(err) };
     }
 }
 export function isGeminiWebAvailable(cookieMap) {
-    return REQUIRED_COOKIES.every((key) => typeof cookieMap[key] === 'string' && cookieMap[key].length > 0);
+    return REQUIRED_COOKIES.every((k) => typeof cookieMap?.[k] === 'string' && cookieMap[k].length > 0);
 }
 export async function getActiveGoogleEmail(cookieMap) {
     const cookieHeader = buildCookieHeader(cookieMap);
     if (!cookieHeader)
         return null;
     try {
-        const html = await fetchWithCookieRedirects(GEMINI_APP_URL, cookieHeader, 10, AbortSignal.timeout(10000));
-        const email = extractEmailFromGeminiHtml(html);
+        const res = await fetchGoogleWithRedirects(GEMINI_APP_URL, cookieHeader, {}, 10, AbortSignal.timeout(10000));
+        const email = extractEmailFromGeminiHtml(await res.text());
         if (email)
             return email;
     }
-    catch { /* fall through */ }
+    catch { }
     try {
-        const response = await fetchWithCookieRedirects(GOOGLE_LIST_ACCOUNTS_URL, cookieHeader, 10, AbortSignal.timeout(10000));
-        return extractEmailFromListAccounts(response);
+        const res = await fetchGoogleWithRedirects(GOOGLE_LIST_ACCOUNTS_URL, cookieHeader, {}, 10, AbortSignal.timeout(10000));
+        return extractEmailFromListAccounts(await res.text());
     }
     catch {
         return null;
@@ -312,13 +348,11 @@ export async function getActiveGoogleEmail(cookieMap) {
 export async function queryWithCookies(prompt, cookieMap, options = {}) {
     const model = resolveModel(options.model);
     const timeoutMs = options.timeoutMs ?? 120000;
-    let fullPrompt = prompt;
-    if (options.youtubeUrl) {
-        fullPrompt = `${fullPrompt}\n\nYouTube video: ${options.youtubeUrl}`;
-    }
-    const result = await runGeminiWebOnce(fullPrompt, cookieMap, model, options.files, timeoutMs, options.signal);
+    const allowLocalFiles = options.allowLocalFiles === true;
+    const fullPrompt = options.youtubeUrl ? `${prompt}\n\nYouTube video: ${options.youtubeUrl}` : prompt;
+    const result = await runGeminiWebOnce(fullPrompt, cookieMap, model, options.files, allowLocalFiles, timeoutMs, options.signal);
     if (isModelUnavailable(result.errorCode) && model !== DEFAULT_MODEL) {
-        const fallback = await runGeminiWebOnce(fullPrompt, cookieMap, DEFAULT_MODEL, options.files, timeoutMs, options.signal);
+        const fallback = await runGeminiWebOnce(fullPrompt, cookieMap, DEFAULT_MODEL, options.files, allowLocalFiles, timeoutMs, options.signal);
         if (fallback.errorMessage)
             throw new Error(fallback.errorMessage);
         if (!fallback.text)

@@ -3,12 +3,21 @@ type ChatMessage = {
     content: string;
     images?: string[];
 };
+type LogprobEntry = {
+    token: string;
+    logprob: number;
+    top_logprobs?: Array<{
+        token: string;
+        logprob: number;
+    }>;
+};
 type ChatResult = {
     content: string;
     thinking: string;
     promptTokens?: number | null;
     responseTokens?: number | null;
     latencyMs?: number | null;
+    logprobs?: LogprobEntry[] | null;
 };
 type StreamMeta = {
     kind: 'content' | 'thinking';
@@ -23,7 +32,11 @@ type ChatParams = {
     keep_alive?: string;
     max_tokens?: number;
     onChunk?: ((chunk: string, meta: StreamMeta) => void) | null;
+    onLogprob?: ((entries: LogprobEntry[]) => void) | null;
     ollamaOutput?: boolean;
+    logprobs?: boolean;
+    top_logprobs?: number;
+    signal?: AbortSignal;
 };
 type ProviderClient = {
     chat: (p: ChatParams) => Promise<ChatResult>;
@@ -35,8 +48,12 @@ type ProviderOpts = {
     apiKey?: string;
     headers?: Record<string, string>;
     anthropicVersion?: string;
+    streamUsage?: boolean;
+    blockPrivateIps?: boolean;
+    useAgentApi?: boolean;
     [k: string]: unknown;
 };
+declare function makeTimeoutFetch(timeoutMs: number, outerSignal?: AbortSignal): typeof fetch;
 declare function buildOllamaClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
 declare function buildOpenAICompatClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
 declare function buildCustomClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
@@ -47,6 +64,6 @@ declare function buildPerplexityClient(opts: ProviderOpts, apiKey: string | null
 declare function buildGrokClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
 declare function buildLMStudioClient(opts: ProviderOpts, apiKey: string | null): ProviderClient;
 declare function buildProviderClient(opts?: ProviderOpts, apiKey?: string | null): ProviderClient;
-export { buildProviderClient, buildCustomClient, buildOllamaClient, buildOpenAICompatClient, buildClaudeClient, buildGeminiClient, buildGeminiWebClient, buildPerplexityClient, buildGrokClient, buildLMStudioClient };
-export type { ProviderClient, ChatParams, ChatMessage, ChatResult, ProviderOpts };
+export { makeTimeoutFetch, buildProviderClient, buildCustomClient, buildOllamaClient, buildOpenAICompatClient, buildClaudeClient, buildGeminiClient, buildGeminiWebClient, buildPerplexityClient, buildGrokClient, buildLMStudioClient };
+export type { ProviderClient, ChatParams, ChatMessage, ChatResult, ProviderOpts, LogprobEntry };
 //# sourceMappingURL=index.d.ts.map

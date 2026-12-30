@@ -2,6 +2,7 @@ import { z } from 'zod';
 declare const TagSchema: z.ZodObject<{
     tags: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }, z.core.$strip>;
+export declare function sourceTagRegex(): RegExp;
 export declare function extractSourceTags(text: string): string[];
 export declare function checkCitationIntegrity(report: string, refCount: number): {
     cited: Set<number>;

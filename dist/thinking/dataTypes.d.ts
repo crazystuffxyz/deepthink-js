@@ -1,6 +1,7 @@
 export declare function stripThinkBlocks(t: string | null | undefined): string;
 export declare function stripCodeFences(t: string | null | undefined): string;
 export type DataType = 'integer' | 'double' | 'boolean' | 'string' | string;
+export declare function parseDataType(text: string, dataType: 'json'): unknown;
 export declare function parseDataType(text: string, dataType: DataType): number | boolean | string;
 export declare function extractJSON(text: string): unknown;
 export declare const isPlainObject: (v: unknown) => v is Record<string, unknown>;

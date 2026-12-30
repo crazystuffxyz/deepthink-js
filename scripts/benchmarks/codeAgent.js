@@ -1,7 +1,7 @@
 // scripts/benchmarks/codeAgent.js
 // generate two standalone HTML files implementing the same spec:
 //   - benchmarks/results/coding/plain.html  (plain ollama)
-//   - benchmarks/results/coding/dt.html     (Deepthink d=3 c=2)
+//   - benchmarks/results/coding/dt.html     (Deepthink, DEPTH/CHECKS below)
 //
 // we use gemma4:31b-cloud for both. same prompt, same spec, same
 // model — the only difference is the deepthink orchestration. the
@@ -89,14 +89,14 @@ async function main() {
   const plainSec = ((Date.now() - t0) / 1000).toFixed(1);
   console.log(`plain  ollama -> ${plainPath}  (${plainHtml.length} chars, ${plainSec}s)`);
 
-  // 2) deepthink d=3 c=2
+  // 2) deepthink
   const t1 = Date.now();
   let dtText = '';
   try {
     const out = await dt.generate(userPrompt(spec.spec), {
       depth: DEPTH,
       checks: CHECKS,
-      system: systemPrompt,
+      systemPrompt: systemPrompt,
     });
     dtText = typeof out === 'string' ? out : (out && (out.answer || out.output || out.content || out.text || out.result)) || '';
   } catch (e) {
@@ -106,7 +106,7 @@ async function main() {
   const dtPath = path.join(OUT, 'dt.html');
   fs.writeFileSync(dtPath, dtHtml, 'utf-8');
   const dtSec = ((Date.now() - t1) / 1000).toFixed(1);
-  console.log(`dt(d=3 c=2)   -> ${dtPath}  (${dtHtml.length} chars, ${dtSec}s)`);
+  console.log(`dt(d=${DEPTH} c=${CHECKS})   -> ${dtPath}  (${dtHtml.length} chars, ${dtSec}s)`);
 
   fs.writeFileSync(
     path.join(OUT, 'meta.json'),

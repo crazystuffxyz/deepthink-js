@@ -1,4 +1,5 @@
 import type { EventEmitter } from 'node:events';
+import type { DecisionProviderName } from '../decision/schemas.js';
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 export interface Message {
     role: Role;
@@ -59,7 +60,7 @@ export interface ToolResultEvent {
 }
 export interface DeepthinkOptions {
     model?: string;
-    provider?: 'ollama' | 'openai' | 'claude' | 'custom' | 'gemini';
+    provider?: 'ollama' | 'openai' | 'claude' | 'anthropic' | 'custom' | 'gemini' | 'google' | 'gemini-web' | 'perplexity' | 'grok' | 'xai' | 'lmstudio' | 'openai-compat';
     apiKey?: string;
     host?: string;
     baseUrl?: string;
@@ -75,6 +76,17 @@ export interface DeepthinkOptions {
     onLog?: (e: LogEvent) => void;
     onStep?: (e: StepEvent) => void;
     onToken?: (e: TokenEvent) => void;
+    signal?: AbortSignal;
+    allowLocalFiles?: boolean;
+    effort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
+    decisionModel?: string;
+    decisionProvider?: DecisionProviderName;
+    collectLogprobs?: boolean;
+    sets?: boolean;
+    refineRounds?: number;
+    probeCount?: number;
+    probeNumPredict?: number;
+    groundedOnly?: boolean;
     [k: string]: unknown;
 }
 export interface ResearchOptions extends DeepthinkOptions {

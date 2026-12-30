@@ -1,7 +1,3 @@
-// src/mcp-server/engine.js
-// thin wrapper over deepthink's own engine so the MCP tools don't each
-// construct their own Deepthink. one pooled instance per model (shared with
-// the proxy), plus the research/humanize/vision surfaces they need.
 import { Ollama } from 'ollama';
 import {
   Deepthink,
@@ -14,16 +10,31 @@ import {
 
 const DEFAULT_MODEL = process.env.DEEPTHINK_MODEL || process.env.OLLAMA_MODEL || 'gemma4:31b-cloud';
 const OLLAMA_HOST = process.env.OLLAMA_HOST || 'http://localhost:11434';
+const MAX_ENGINES = 16;
 
-const pool = new Map(); // model -> Deepthink
+const pool = new Map();
+let sharedRaw = null;
 
 function dt(model) {
-  const m = model || DEFAULT_MODEL;
-  if (!pool.has(m)) pool.set(m, new Deepthink(m, [], { provider: 'ollama', host: OLLAMA_HOST }));
-  return pool.get(m);
+  const m = String(model || DEFAULT_MODEL);
+  if (pool.has(m)) {
+    const hit = pool.get(m);
+    pool.delete(m);
+    pool.set(m, hit);
+    return hit;
+  }
+  const inst = new Deepthink(m, [], { provider: 'ollama', host: OLLAMA_HOST });
+  pool.set(m, inst);
+  while (pool.size > MAX_ENGINES) {
+    const oldest = pool.keys().next();
+    if (oldest.done) break;
+    const evicted = pool.get(oldest.value);
+    pool.delete(oldest.value);
+    evicted?.destroy();
+  }
+  return inst;
 }
 
-// keep the old src/mcp.js API so the proxy keeps working unchanged
 function getEngine(model) {
   return dt(model);
 }
@@ -31,32 +42,33 @@ function getEngine(model) {
 function destroy() {
   for (const d of pool.values()) d.destroy();
   pool.clear();
+  sharedRaw = null;
 }
 
-// pull well-formed json out of whatever the model wrote around it. models
-// love wrapping answers in fences or prose.
 function extractJSON(raw) {
-  let s = String(raw)
-    .replace(/```json\n?/gi, '')
-    .replace(/```\n?/g, '')
-    .trim();
-  try {
-    return JSON.parse(s);
-  } catch {}
+  const s = String(raw).replace(/```json\n?/gi, '').replace(/```\n?/g, '').trim();
+  try { return JSON.parse(s); } catch {}
   const m = s.match(/[\[{][\s\S]*[\]}]/);
   if (m) {
-    try {
-      return JSON.parse(m[0]);
-    } catch {}
+    try { return JSON.parse(m[0]); } catch {}
   }
   throw new Error('could not extract JSON from model output');
 }
 
-// native tool-calling chat. deepthink's ProviderClient doesn't pass `tools`
-// through, so the auto-agent loop uses the ollama client directly — same
-// host deepthink already talks to. non-streaming keeps tool_calls clean.
 function rawClient() {
-  return new Ollama({ host: OLLAMA_HOST });
+  if (!sharedRaw) sharedRaw = new Ollama({ host: OLLAMA_HOST });
+  return sharedRaw;
+}
+
+const ENGINE_KNOBS = ['enableCode', 'checkStyle', 'answerFormat', 'effort'];
+
+function knobs(opts) {
+  const out = {};
+  for (let i = 0; i < ENGINE_KNOBS.length; i++) {
+    const k = ENGINE_KNOBS[i];
+    if (opts[k] !== undefined) out[k] = opts[k];
+  }
+  return out;
 }
 
 export function makeEngine() {
@@ -68,6 +80,7 @@ export function makeEngine() {
 
     async generate(prompt, opts = {}) {
       return dt(opts.model).generate(prompt, {
+        ...knobs(opts),
         type: opts.type || 'string',
         depth: opts.depth ?? 1,
         checks: opts.checks ?? 0,
@@ -76,7 +89,9 @@ export function makeEngine() {
     },
 
     async generateJSON(prompt, opts = {}) {
+      if (typeof prompt !== 'string') throw new TypeError('generateJSON(prompt: string, opts?: object) requires a string prompt');
       const raw = await dt(opts.model).generate(prompt, {
+        ...knobs(opts),
         type: 'json',
         depth: opts.depth ?? 1,
         checks: opts.checks ?? 0,
@@ -85,8 +100,6 @@ export function makeEngine() {
       return extractJSON(typeof raw === 'string' ? raw : JSON.stringify(raw));
     },
 
-    // research + humanize both want a bare (messages, stream, onChunk, opts)
-    // chat fn — bind callChat for the pooled instance.
     async deepResearch(topic, opts = {}) {
       const d = dt(opts.model);
       return runDeepResearch(d.callChat.bind(d), topic, opts);
@@ -97,51 +110,42 @@ export function makeEngine() {
       return humanizeText(d.callChat.bind(d), text, opts);
     },
 
-    // image sources: path / url / data-uri / base64 strings
     async describe(sources, opts = {}) {
-      const loaded = await loadImages(sources);
-      const d = dt(opts.model);
-      return describeImages(d.callChat.bind(d), loaded, opts);
+      const loaded = await loadImages(sources, {
+        allowLocalFiles: opts.allowLocalFiles === true,
+        onReject: (reason) => console.error(`[engine] image rejected: ${reason}`),
+      });
+      const question = opts.prompt || opts.question;
+      const model = opts.model || opts.visionModel || process.env.DEEPTHINK_VISION_MODEL || DEFAULT_MODEL;
+      const d = dt(model);
+      if (question) {
+        const parts = [];
+        for (let i = 0; i < loaded.length; i++) {
+          const content = loaded.length > 1 ? `${question}\n(Image ${i + 1} of ${loaded.length})` : String(question);
+          const r = await d.callChat([{ role: 'user', content, images: [loaded[i]] }], false, null, { ...opts, model, think: false, autoSystemPrompt: false });
+          parts.push(`[Image ${i + 1}]\n${(r.content || '').trim()}`);
+        }
+        return parts.join('\n\n');
+      }
+      return describeImages(d.callChat.bind(d), loaded, { ...opts, model });
     },
 
-    // single vision round-trip (used by the svg loop and image analysis)
     async chatVision({ model, base64, prompt, images = [] }) {
       const d = dt(model);
-      const r = await d.callChat(
-        [{ role: 'user', content: prompt, images: [base64, ...images] }],
-        false,
-        null,
-        { think: false, autoSystemPrompt: false }
-      );
+      const r = await d.callChat([{ role: 'user', content: prompt, images: [base64, ...images] }], false, null, { think: false, autoSystemPrompt: false });
       return { ok: true, content: r.content || '' };
     },
 
     async chatTools({ model, messages, system, tools, options = {} }) {
-      const msgs = [
-        ...(system ? [{ role: 'system', content: system }] : []),
-        ...messages,
-      ];
-      const r = await rawClient().chat({
-        model: model || DEFAULT_MODEL,
-        messages: msgs,
-        tools,
-        stream: false,
-        options,
-      });
+      const msgs = [...(system ? [{ role: 'system', content: system }] : []), ...messages];
+      const r = await rawClient().chat({ model: model || DEFAULT_MODEL, messages: msgs, tools, stream: false, options });
       return { content: r.message?.content || '', tool_calls: r.message?.tool_calls || [] };
     },
 
     async streamChat({ model, messages, system, onToken }) {
-      const msgs = [
-        ...(system ? [{ role: 'system', content: system }] : []),
-        ...messages,
-      ];
+      const msgs = [...(system ? [{ role: 'system', content: system }] : []), ...messages];
       let text = '';
-      const stream = await rawClient().chat({
-        model: model || DEFAULT_MODEL,
-        messages: msgs,
-        stream: true,
-      });
+      const stream = await rawClient().chat({ model: model || DEFAULT_MODEL, messages: msgs, stream: true });
       for await (const part of stream) {
         if (part?.message?.content) {
           text += part.message.content;

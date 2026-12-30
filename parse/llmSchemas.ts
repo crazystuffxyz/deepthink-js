@@ -16,19 +16,36 @@ function normEnum(vals: readonly [string, ...string[]]) {
 
 // LLMs also emit numbers as strings ("73.3") — run 17: three of five
 // critics failed to parse because a quoted score killed the Zod check.
-// coerce strings to numbers and clamp to [min, max].
-function num(min: number, max: number) {
+// extract the first numeric token, clamp to [min, max], and fall back if absent.
+function num(min: number, max: number, fallback: number = min) {
   return z.preprocess(
     (v) => {
-      if (typeof v === 'number') return v;
-      if (typeof v === 'string') {
-        const n = parseFloat(v.replace(/[^0-9.\-]/g, ''));
-        return isNaN(n) ? undefined : n;
+      let n = NaN;
+      if (typeof v === 'number') n = v;
+      else if (typeof v === 'string') {
+        const m = v.replace(/,/g, '').match(/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/);
+        if (m) n = parseFloat(m[0]);
       }
-      return undefined;
+      if (!Number.isFinite(n)) return undefined;
+      return Math.min(max, Math.max(min, n));
     },
-    z.number().min(min).max(max)
+    z.number().min(min).max(max).catch(fallback)
   );
+}
+
+function parseLooseBool(v: unknown): boolean | undefined {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return Number.isFinite(v) ? v !== 0 : undefined;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === 'true' || s === 'yes' || s === 'y' || s === '1' || s === 'on') return true;
+    if (s === 'false' || s === 'no' || s === 'n' || s === '0' || s === 'off') return false;
+  }
+  return undefined;
+}
+
+function looseBool(fallback: boolean) {
+  return z.preprocess((v) => parseLooseBool(v) ?? fallback, z.boolean().default(fallback));
 }
 
 export const ToolCallSchema = z.object({
@@ -44,9 +61,27 @@ export const StepSchema = z.object({
 });
 export type Step = z.infer<typeof StepSchema>;
 
-export const PlanSchema = z.object({
-  steps: z.array(StepSchema).min(1)
-});
+// accepts both the prompt's {"steps":[{step,action}]} and a legacy
+// {"plan":["a","b"]} / bare-string step list
+export const PlanSchema = z.preprocess(
+  (v) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+    const o = v as Record<string, unknown>;
+    const raw = Array.isArray(o.steps) ? o.steps : Array.isArray(o.plan) ? o.plan : null;
+    if (!raw) return v;
+    return {
+      ...o,
+      steps: raw.map((s, i) => {
+        if (typeof s === 'string') return { step: i + 1, action: s };
+        if (s && typeof s === 'object') return { step: i + 1, ...(s as Record<string, unknown>) };
+        return s;
+      })
+    };
+  },
+  z.object({
+    steps: z.array(StepSchema).min(1)
+  })
+);
 export type Plan = z.infer<typeof PlanSchema>;
 
 export const FileSpecSchema = z.object({
@@ -162,14 +197,23 @@ export const ClaimsSchema = z.object({
 export type Claims = z.infer<typeof ClaimsSchema>;
 
 export const VerifyResultSchema = z.object({
-  supported: z.boolean().default(false),
-  confidence: z.number().min(0).max(100).default(0),
-  correction: z.string().nullable().optional()
+  supported: looseBool(false),
+  confidence: num(0, 100, 0),
+  correction: z.preprocess((v) => (v == null || typeof v === 'string' ? v : String(v)), z.string().nullable().optional())
 });
 export type VerifyResult = z.infer<typeof VerifyResultSchema>;
 
 export const SourceFidelityIssueSchema = z.object({
-  claimIndex: z.preprocess((v) => (typeof v === 'string' ? parseInt(v, 10) : v), z.number().optional()),
+  location: z.string().optional(),
+  claimIndex: z.preprocess((v) => {
+    if (v === null || v === undefined) return undefined;
+    if (typeof v === 'number') return Number.isNaN(v) ? undefined : v;
+    if (typeof v === 'string') {
+      const n = parseInt(v, 10);
+      return Number.isNaN(n) ? undefined : n;
+    }
+    return undefined;
+  }, z.number().optional()),
   severity: normEnum(['critical', 'major', 'minor']).default('minor'),
   type: z.string().default('other'),
   description: z.string().default(''),
@@ -177,8 +221,8 @@ export const SourceFidelityIssueSchema = z.object({
 });
 export const SourceFidelitySchema = z.object({
   issues: z.array(SourceFidelityIssueSchema).default([]),
-  totalChecked: num(0, 100000).default(0),
-  fidelityScore: num(0, 100).default(100)
+  totalChecked: num(0, 100000, 0),
+  fidelityScore: num(0, 100, 100)
 });
 export type SourceFidelity = z.infer<typeof SourceFidelitySchema>;
 
@@ -191,8 +235,8 @@ export const MathLogicIssueSchema = z.object({
 });
 export const MathLogicSchema = z.object({
   issues: z.array(MathLogicIssueSchema).default([]),
-  hasMathContent: z.preprocess((v) => (v === 'true' || v === 'True' ? true : v === 'false' || v === 'False' ? false : v), z.boolean().default(false)),
-  mathRigorScore: num(0, 100).default(100)
+  hasMathContent: looseBool(false),
+  mathRigorScore: num(0, 100, 100)
 });
 export type MathLogic = z.infer<typeof MathLogicSchema>;
 
@@ -222,6 +266,6 @@ export const AdversarialSchema = z.object({
   vulnerabilities: z.array(AdversarialVulnerabilitySchema).default([]),
   weakestArgument: z.string().default(''),
   alternativeConclusion: z.string().default(''),
-  overallVulnerabilityScore: num(0, 100).default(0)
+  overallVulnerabilityScore: num(0, 100, 0)
 });
 export type Adversarial = z.infer<typeof AdversarialSchema>;

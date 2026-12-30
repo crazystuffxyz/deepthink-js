@@ -16,16 +16,22 @@ export interface TraceEvent {
     error: string | null;
     concurrency: number;
 }
-/**
- * TraceStore — append-only record of LLM calls. Scopes model the
- * pipeline hierarchy (generate -> think -> final), so parallel calls
- * inside one scope share a parent and keep deterministic ids.
- */
+export interface ProcessRewardRow {
+    callId: number;
+    phase: string;
+    model: string;
+    prompt: string;
+    response: string;
+    status: TraceStatus;
+    latencyMs: number;
+    label: number | null;
+}
 export declare class TraceStore {
     events: TraceEvent[];
     mode: TraceMode;
     maxEvents: number;
     dropped: number;
+    private byId;
     private nextCallId;
     private nextScopeId;
     private scopes;
@@ -33,7 +39,6 @@ export declare class TraceStore {
     constructor(mode?: TraceMode, maxEvents?: number);
     get depth(): number;
     get parentCallId(): number | null;
-    /** push a pipeline scope; returns a handle for pop() */
     pushScope(phase: string, depthOffset?: number): number;
     popScope(): void;
     markStart(): void;
@@ -48,17 +53,39 @@ export declare class TraceStore {
     end(callId: number, patch: Partial<TraceEvent>): void;
     get size(): number;
     get durationMs(): number;
-    /** structured export — machine readable, independent of the XML formatters */
     toJSON(): TraceEvent[];
-    /** one big <thinking> block containing the entire internal transcript */
+    replaySlice(fromCallId: number): {
+        prior: TraceEvent[];
+        target: TraceEvent | null;
+        after: TraceEvent[];
+    };
+    toProcessRewardRows(label?: number | null): ProcessRewardRow[];
     formatFlat(): string;
-    /** nested depth-labelled blocks per scope */
     formatHierarchical(): string;
-    /** one block per LLM call, tagged with its id */
     formatCalls(): string;
-    /** format according to the configured mode */
     format(): string;
-    /** human-readable summary line for pipeline end */
     summarize(): string;
 }
+export interface ReplayOverride {
+    prompt?: string;
+    model?: string;
+    messages?: Array<{
+        role: string;
+        content: string;
+    }>;
+    opts?: Record<string, unknown>;
+}
+export declare function replayTrace(callChat: (msgs: Array<{
+    role: string;
+    content: string;
+}>, stream: boolean, onChunk: null, opts: Record<string, unknown>) => Promise<{
+    content: string;
+    thinking?: string;
+}>, trace: TraceStore, fromCallId: number, override?: ReplayOverride): Promise<{
+    ok: boolean;
+    prior: TraceEvent[];
+    original: TraceEvent | null;
+    response: string;
+    error?: string;
+}>;
 //# sourceMappingURL=trace.d.ts.map

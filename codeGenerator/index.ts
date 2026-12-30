@@ -1,4 +1,3 @@
-// codeGenerator/index.ts
 export { runJSSandbox, runPythonSandbox, PYTHON_BIN, sandbox, tmpSuffix } from './sandbox.js';
 export {
   FILE_BLOCK_PROMPT,
@@ -8,9 +7,13 @@ export {
   detectExternalImages,
   detectBrokenLinks,
   generateAutomationScript,
+  parseModelJSON,
+  safeJoin,
 } from './fileBlocks.js';
 export {
   compareResults,
+  deltaDebugInput,
+  differentialFuzz,
   mathematicianAgent,
   engineerAgent,
   fixCodeRuntime,
@@ -20,6 +23,7 @@ export {
 } from './python.js';
 export {
   generateAndRunProject,
+  visualVerifyProject,
   staticAnalysisAgent,
   fetchPackageDocumentation,
   extractPackageList,

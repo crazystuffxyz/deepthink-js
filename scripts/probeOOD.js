@@ -6,9 +6,9 @@
 
 import fs from 'fs';
 import path from 'path';
-import Deepthink from '../thinking/deepthink.js';
-import { evalCandidate, loadBest } from '../thinking/evolvedThinking.js';
-import { OOD_BENCH } from '../thinking/benchmarkSet.js';
+import Deepthink from '../dist/thinking/deepthink.js';
+import { evalCandidate, loadBest } from '../dist/thinking/evolvedThinking.js';
+import { OOD_BENCH } from '../dist/thinking/benchmarkSet.js';
 
 const runId = process.argv[2];
 if (!runId) {

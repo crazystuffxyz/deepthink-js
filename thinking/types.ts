@@ -1,5 +1,6 @@
 // thinking/types.ts
 import type { EventEmitter } from 'node:events';
+import type { DecisionProviderName } from '../decision/schemas.js';
 
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -70,10 +71,11 @@ export interface ToolResultEvent {
 }
 
 // Index signature keeps every existing opts field working
-// (analyticalMaxDepth, _skipAnalytical, samplingProfile, etc.)
+// (analyticalMaxDepth, _skipAnalytical, samplingProfile, etc.).
+// allowLocalFiles defaults false: string image paths stay inside cwd/tmp.
 export interface DeepthinkOptions {
   model?: string;
-  provider?: 'ollama' | 'openai' | 'claude' | 'custom' | 'gemini';
+  provider?: 'ollama' | 'openai' | 'claude' | 'anthropic' | 'custom' | 'gemini' | 'google' | 'gemini-web' | 'perplexity' | 'grok' | 'xai' | 'lmstudio' | 'openai-compat';
   apiKey?: string;
   host?: string;
   baseUrl?: string;
@@ -89,6 +91,17 @@ export interface DeepthinkOptions {
   onLog?: (e: LogEvent) => void;
   onStep?: (e: StepEvent) => void;
   onToken?: (e: TokenEvent) => void;
+  signal?: AbortSignal; // cancels in-flight calls and stops the pipeline at stage boundaries
+  allowLocalFiles?: boolean; // string image paths outside cwd/tmp; default false
+  effort?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
+  decisionModel?: string;
+  decisionProvider?: DecisionProviderName;
+  collectLogprobs?: boolean;
+  sets?: boolean;
+  refineRounds?: number;
+  probeCount?: number;
+  probeNumPredict?: number;
+  groundedOnly?: boolean;
   [k: string]: unknown;
 }
 

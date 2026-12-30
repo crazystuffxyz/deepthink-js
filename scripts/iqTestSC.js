@@ -4,9 +4,9 @@
 
 import fs from 'fs';
 import path from 'path';
-import Deepthink from '../thinking/deepthink.js';
-import { PATTERNS, composePrompt } from '../thinking/thinkingPatterns.js';
-import { selfConsistency } from '../thinking/consistency.js';
+import Deepthink from '../dist/thinking/deepthink.js';
+import { PATTERNS, composePrompt } from '../dist/thinking/thinkingPatterns.js';
+import { selfConsistency } from '../dist/thinking/consistency.js';
 
 const samples = parseInt(process.argv[2] || '5', 10);
 
@@ -98,7 +98,7 @@ async function scNumeric(callChat, messages, n, temp) {
       host: opts.host,
       think: false,
       autoSystemPrompt: false,
-      temperature: temp
+      options: { temperature: temp }
     }).then(r => parseAnswer(r.content)));
   }
   const out = await Promise.all(tasks);

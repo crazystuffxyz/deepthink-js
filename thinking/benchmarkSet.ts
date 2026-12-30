@@ -17,7 +17,7 @@ export const BENCH: BenchItem[] = [
     id: 'b01-train-meet',
     kind: 'math',
     prompt: 'Train A leaves station X at 14:00 traveling toward Y at 60 km/h. Train B leaves Y at 15:00 toward X at 80 km/h. The two stations are 300 km apart. At what time do the trains meet, and how far from X?',
-    reference: { time: '16:12', distanceFromX: 132 },
+    reference: { time: '16:43', distanceFromX: 162.86 },
     numericTolerance: 0.05,
     weight: 1.0
   },
@@ -25,7 +25,7 @@ export const BENCH: BenchItem[] = [
     id: 'b02-cards-21',
     kind: 'probability',
     prompt: 'You draw 3 cards without replacement from a standard 52-card deck (ranks A=1, 2-10, J=11, Q=12, K=13; suits ignored). What is the probability that the sum of the three ranks is exactly 21? Express as a decimal to 4 places.',
-    reference: 0.0255,
+    reference: 1 / 17, // 7800 of 132600 ordered draws
     numericTolerance: 0.02,
     weight: 1.0
   },
@@ -144,14 +144,14 @@ export const OOD_BENCH: BenchItem[] = [
     id: 'ood-01-fair-share',
     kind: 'math',
     prompt: 'Three friends order a pizza cut into 8 equal slices. Friend A eats 1 slice, friend B eats 2, friend C eats 3. They split the bill ($40) and a $5 tip evenly. How much does each person owe?',
-    reference: { A: 11.5625, B: 16.5625, C: 16.875 },
+    reference: { A: 15, B: 15, C: 15 },
     numericTolerance: 0.05
   },
   {
     id: 'ood-02-subset-sum',
     kind: 'probability',
     prompt: 'You roll a fair 6-sided die three times. What is the probability that the three rolls can be arranged to form an increasing sequence?',
-    reference: 0.278,
+    reference: 5 / 9, // 120 of 216 rolls are all distinct
     numericTolerance: 0.05
   },
   {
@@ -184,3 +184,82 @@ export const OOD_BENCH: BenchItem[] = [
     numericTolerance: 0.05
   }
 ];
+
+// derive each numeric gold key from first principles and compare; returns
+// failure messages so tests can assert an empty list
+export function verifyBenchKeys(): string[] {
+  const fails: string[] = [];
+  const near = (a: number, b: number, rel: number): boolean => Math.abs(a - b) <= Math.abs(b) * rel + 1e-9;
+  const pick = (id: string, bench: BenchItem[] = BENCH): BenchItem | null => {
+    const found = bench.find((b) => b.id === id);
+    if (!found) fails.push(`missing item ${id}`);
+    return found || null;
+  };
+
+  const b01 = pick('b01-train-meet');
+  if (b01 && b01.reference) {
+    const r = b01.reference as { time: string; distanceFromX: number };
+    // A has a 1 h head start at 60 km/h; remaining gap closes at 140 km/h
+    const meetMin = 14 * 60 + 60 + ((300 - 60) / (60 + 80)) * 60;
+    const h = Math.floor(meetMin / 60);
+    const m = Math.round(meetMin - h * 60);
+    const expectTime = `${String(h).padStart(2, '0')}:${String(m === 60 ? 0 : m).padStart(2, '0')}`;
+    const expectDist = meetMin - 14 * 60;
+    if (r.time !== expectTime) fails.push(`b01 time ${r.time} != ${expectTime}`);
+    if (!near(r.distanceFromX, expectDist, 0.001)) fails.push(`b01 distance ${r.distanceFromX} != ${expectDist.toFixed(3)}`);
+    if (numericScore(r.distanceFromX, r.distanceFromX, b01.numericTolerance ?? 0.05) !== 1) fails.push('b01 self-score != 1');
+  }
+
+  const b02 = pick('b02-cards-21');
+  if (b02 && typeof b02.reference === 'number') {
+    let good = 0;
+    for (let a = 1; a <= 13; a++) {
+      for (let b = 1; b <= 13; b++) {
+        for (let c = 1; c <= 13; c++) {
+          if (a + b + c !== 21) continue;
+          const uniq = new Set([a, b, c]).size;
+          good += uniq === 3 ? 64 : uniq === 2 ? 48 : 24; // ordered suit choices: 4^3 / (4*3)*4 / 4*3*2
+        }
+      }
+    }
+    const p = good / (52 * 51 * 50);
+    if (!near(b02.reference, p, 0.002)) fails.push(`b02 reference ${b02.reference} != ${p}`);
+    if (numericScore(b02.reference, p, b02.numericTolerance ?? 0.02) !== 1) fails.push('b02 correct answer scores < 1');
+  }
+
+  const ood01 = pick('ood-01-fair-share', OOD_BENCH);
+  if (ood01 && ood01.reference) {
+    const r = ood01.reference as Record<string, number>;
+    const each = (40 + 5) / 3;
+    for (const k of ['A', 'B', 'C']) {
+      if (r[k] !== each) fails.push(`ood-01 ${k} ${r[k]} != ${each}`);
+    }
+  }
+
+  const ood02 = pick('ood-02-subset-sum', OOD_BENCH);
+  if (ood02 && typeof ood02.reference === 'number') {
+    let distinct = 0;
+    for (let a = 1; a <= 6; a++) {
+      for (let b = 1; b <= 6; b++) {
+        for (let c = 1; c <= 6; c++) {
+          if (a !== b && b !== c && a !== c) distinct++;
+        }
+      }
+    }
+    const p = distinct / 216;
+    if (!near(ood02.reference, p, 0.002)) fails.push(`ood-02 reference ${ood02.reference} != ${p}`);
+    if (numericScore(ood02.reference, p, ood02.numericTolerance ?? 0.05) !== 1) fails.push('ood-02 correct answer scores < 1');
+  }
+
+  const b05 = pick('b05-gravity');
+  if (b05 && typeof b05.reference === 'number' && !near(b05.reference, 8 / 2 ** 2, 1e-9)) fails.push('b05 gravity != 2');
+  const ood05 = pick('ood-05-orbit', OOD_BENCH);
+  if (ood05 && typeof ood05.reference === 'number' && !near(ood05.reference, 4 ** 1.5, 1e-9)) fails.push('ood-05 orbit != 8');
+
+  for (const it of [...BENCH, ...OOD_BENCH]) {
+    if (typeof it.reference === 'number' && numericScore(it.reference, it.reference, it.numericTolerance ?? 0.01) !== 1) {
+      fails.push(`${it.id} self-score != 1`);
+    }
+  }
+  return fails;
+}

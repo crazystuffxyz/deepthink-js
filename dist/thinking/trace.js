@@ -1,32 +1,9 @@
-// thinking/trace.ts
-// call-audit trail for every LLM call deepthink-js makes.
-//
-// Each callChat() gets recorded as a TraceEvent with a sequential id,
-// a parent scope id, depth, phase, model, full prompt + response,
-// latency, tokens, status and the concurrency level at call time.
-//
-// The store is the single source of truth; the <thinking> XML blocks
-// are just formatters over it, so nothing in the pipeline ever
-// string-concatenates reasoning text by hand.
-//
-// Modes:
-//   off          — record nothing (zero overhead)
-//   flat         — one big <thinking>...</thinking> block with every
-//                  call's prompt+response inside (the default)
-//   hierarchical — nested <thinking depth="N"> blocks per scope
-//   calls        — one <thinking callId=".."> block per LLM call
-//
-// export { TraceStore, TraceEvent, TraceMode };
-/**
- * TraceStore — append-only record of LLM calls. Scopes model the
- * pipeline hierarchy (generate -> think -> final), so parallel calls
- * inside one scope share a parent and keep deterministic ids.
- */
 export class TraceStore {
     events = [];
     mode;
-    maxEvents; // memory guard; overflow drops oldest
+    maxEvents;
     dropped = 0;
+    byId = new Map();
     nextCallId = 1;
     nextScopeId = 1;
     scopes = [];
@@ -41,10 +18,9 @@ export class TraceStore {
     get parentCallId() {
         return this.scopes.length ? this.scopes[this.scopes.length - 1].id : null;
     }
-    /** push a pipeline scope; returns a handle for pop() */
     pushScope(phase, depthOffset = 0) {
         const depth = this.depth + 1 + depthOffset;
-        const id = this.nextScopeId++;
+        const id = -this.nextScopeId++;
         this.scopes.push({ id, phase, depth });
         return id;
     }
@@ -56,7 +32,7 @@ export class TraceStore {
     }
     begin(opts) {
         const id = this.nextCallId++;
-        this.events.push({
+        const ev = {
             callId: id,
             parentCallId: opts.parentCallId !== undefined ? opts.parentCallId : this.parentCallId,
             depth: opts.depth !== undefined ? opts.depth : this.depth,
@@ -71,15 +47,19 @@ export class TraceStore {
             status: 'ok',
             error: null,
             concurrency: opts.concurrency,
-        });
+        };
+        this.events.push(ev);
+        this.byId.set(id, ev);
         if (this.events.length > this.maxEvents) {
-            this.events.shift();
+            const evicted = this.events.shift();
+            if (evicted)
+                this.byId.delete(evicted.callId);
             this.dropped++;
         }
         return id;
     }
     end(callId, patch) {
-        const ev = this.events.find((e) => e.callId === callId);
+        const ev = this.byId.get(callId);
         if (!ev)
             return;
         ev.latencyMs = patch.latencyMs ?? ev.latencyMs;
@@ -95,80 +75,105 @@ export class TraceStore {
     get durationMs() {
         return this.startedAt ? Date.now() - this.startedAt : 0;
     }
-    /** structured export — machine readable, independent of the XML formatters */
     toJSON() {
         return this.events.map((e) => ({ ...e }));
     }
-    /** one big <thinking> block containing the entire internal transcript */
+    replaySlice(fromCallId) {
+        const idx = this.events.findIndex((e) => e.callId === fromCallId);
+        if (idx === -1)
+            return { prior: [], target: null, after: [] };
+        return {
+            prior: this.events.slice(0, idx).map((e) => ({ ...e })),
+            target: { ...this.events[idx] },
+            after: this.events.slice(idx + 1).map((e) => ({ ...e })),
+        };
+    }
+    toProcessRewardRows(label = null) {
+        return this.events.map((e) => ({
+            callId: e.callId,
+            phase: e.phase,
+            model: e.model,
+            prompt: e.prompt,
+            response: e.response,
+            status: e.status,
+            latencyMs: e.latencyMs,
+            label,
+        }));
+    }
     formatFlat() {
         if (!this.events.length)
             return '';
         const parts = this.events.map((e) => {
-            const head = `[call #${e.callId} | ${e.phase} | ${e.model} | ${e.latencyMs}ms${e.promptTokens != null ? ' | ' + e.promptTokens + ' in / ' + e.responseTokens + ' out tok' : ''}]`;
+            const tok = e.promptTokens != null ? ` | ${e.promptTokens} in / ${e.responseTokens} out tok` : '';
+            const head = `[call #${e.callId} | ${e.phase} | ${e.model} | ${e.latencyMs}ms${tok}]`;
             const promptTxt = e.prompt.length > 6000 ? e.prompt.slice(0, 6000) + '\n…[truncated]' : e.prompt;
             const respTxt = e.response.length > 6000 ? e.response.slice(0, 6000) + '\n…[truncated]' : e.response;
-            const statusTxt = e.status !== 'ok' ? `\n[status: ${e.status}${e.error ? ' — ' + e.error : ''}]` : '';
+            const statusTxt = e.status !== 'ok' ? `\n[status: ${e.status}${e.error ? ' - ' + e.error : ''}]` : '';
             return `${head}\nPROMPT:\n${promptTxt}\n\nRESPONSE:\n${respTxt}${statusTxt}`;
         });
         return `<thinking>\n${parts.join('\n\n---\n\n')}\n</thinking>`;
     }
-    /** nested depth-labelled blocks per scope */
     formatHierarchical() {
         if (!this.events.length)
             return '';
-        // group events by parentCallId
-        const byParent = new Map();
-        for (const e of this.events) {
-            const k = e.parentCallId;
-            if (!byParent.has(k))
-                byParent.set(k, []);
-            byParent.get(k).push(e);
+        const byCall = new Map();
+        for (let i = 0; i < this.events.length; i++)
+            byCall.set(this.events[i].callId, this.events[i]);
+        const kids = new Map();
+        const roots = [];
+        for (let i = 0; i < this.events.length; i++) {
+            const e = this.events[i];
+            const p = e.parentCallId;
+            if (p != null && p > 0 && p !== e.callId && byCall.has(p)) {
+                let list = kids.get(p);
+                if (!list) {
+                    list = [];
+                    kids.set(p, list);
+                }
+                list.push(e);
+            }
+            else {
+                roots.push(e);
+            }
         }
-        const render = (parent, depth) => {
-            const kids = byParent.get(parent) || [];
-            if (!kids.length)
+        const seen = new Set();
+        const render = (e, depth) => {
+            if (seen.has(e.callId))
                 return '';
-            const inner = kids.map((e) => {
-                const block = `<thinking depth="${depth}">\n[call #${e.callId} | ${e.phase} | ${e.model} | ${e.latencyMs}ms]\n` +
-                    `PROMPT:\n${e.prompt.slice(0, 2000)}` +
-                    `\n\nRESPONSE:\n${e.response.slice(0, 2000)}` +
-                    `\n${render(e.callId, depth + 1)}</thinking>`;
-                return block;
-            });
-            return inner.join('\n');
+            seen.add(e.callId);
+            const inner = (kids.get(e.callId) || []).map((k) => render(k, depth + 1)).filter(Boolean);
+            const label = Number.isFinite(e.depth) && e.depth > 0 ? e.depth : depth;
+            return `<thinking depth="${label}">\n[call #${e.callId} | ${e.phase} | ${e.model} | ${e.latencyMs}ms]\nPROMPT:\n${e.prompt.slice(0, 2000)}\n\nRESPONSE:\n${e.response.slice(0, 2000)}${inner.length ? '\n' + inner.join('\n') : ''}\n</thinking>`;
         };
-        return render(null, 1);
+        const out = roots.map((e) => render(e, 1)).filter(Boolean);
+        for (let i = 0; i < this.events.length; i++) {
+            if (!seen.has(this.events[i].callId)) {
+                const block = render(this.events[i], 1);
+                if (block)
+                    out.push(block);
+            }
+        }
+        return out.join('\n');
     }
-    /** one block per LLM call, tagged with its id */
     formatCalls() {
         if (!this.events.length)
             return '';
         return this.events
             .map((e) => {
-            const tag = e.parentCallId != null ? ` parent="#${e.parentCallId}"` : '';
-            return (`<thinking callId="${e.callId}" phase="${e.phase}" depth="${e.depth}"${tag}>\n` +
-                `[${e.model} | ${e.latencyMs}ms]\n` +
-                `PROMPT:\n${e.prompt.slice(0, 3000)}\n\n` +
-                `RESPONSE:\n${e.response.slice(0, 3000)}\n` +
-                `</thinking>`);
+            const tag = e.parentCallId != null && e.parentCallId > 0 ? ` parent="#${e.parentCallId}"` : '';
+            return `<thinking callId="${e.callId}" phase="${e.phase}" depth="${e.depth}"${tag}>\n[${e.model} | ${e.latencyMs}ms]\nPROMPT:\n${e.prompt.slice(0, 3000)}\n\nRESPONSE:\n${e.response.slice(0, 3000)}\n</thinking>`;
         })
             .join('\n');
     }
-    /** format according to the configured mode */
     format() {
         switch (this.mode) {
-            case 'off':
-                return '';
-            case 'hierarchical':
-                return this.formatHierarchical();
-            case 'calls':
-                return this.formatCalls();
+            case 'off': return '';
+            case 'hierarchical': return this.formatHierarchical();
+            case 'calls': return this.formatCalls();
             case 'flat':
-            default:
-                return this.formatFlat();
+            default: return this.formatFlat();
         }
     }
-    /** human-readable summary line for pipeline end */
     summarize() {
         const total = this.events.length;
         const tokIn = this.events.reduce((a, e) => a + (e.promptTokens ?? 0), 0);
@@ -176,9 +181,39 @@ export class TraceStore {
         const ms = this.events.reduce((a, e) => a + e.latencyMs, 0);
         const errs = this.events.filter((e) => e.status !== 'ok').length;
         const byPhase = new Map();
-        for (const e of this.events)
-            byPhase.set(e.phase, (byPhase.get(e.phase) || 0) + 1);
-        const phaseSummary = [...byPhase.entries()].map(([p, n]) => `${p}×${n}`).join(', ');
-        return `trace: ${total} calls, ${tokIn} in / ${tokOut} out tokens, ${(ms / 1000).toFixed(1)}s llm time, ${errs} errors | phases: ${phaseSummary}${this.dropped ? ` | ${this.dropped} dropped (overflow)` : ''}`;
+        for (let i = 0; i < this.events.length; i++) {
+            const p = this.events[i].phase;
+            byPhase.set(p, (byPhase.get(p) || 0) + 1);
+        }
+        const phaseSummary = [...byPhase.entries()].map(([p, n]) => `${p}x${n}`).join(', ');
+        return `trace: ${total} calls, ${tokIn} in / ${tokOut} out tokens, ${(ms / 1000).toFixed(1)}s llm time, ${errs} errors | phases: ${phaseSummary}${this.dropped ? ` | ${this.dropped} dropped` : ''}`;
+    }
+}
+export async function replayTrace(callChat, trace, fromCallId, override = {}) {
+    const slice = trace.replaySlice(fromCallId);
+    if (!slice.target)
+        return { ok: false, prior: [], original: null, response: '', error: `callId ${fromCallId} not found` };
+    let msgs = override.messages ? override.messages : [];
+    if (!msgs.length) {
+        if (override.prompt !== undefined) {
+            msgs = [{ role: 'user', content: override.prompt }];
+        }
+        else {
+            try {
+                const parsed = JSON.parse(slice.target.prompt);
+                msgs = Array.isArray(parsed) ? parsed : [{ role: 'user', content: slice.target.prompt }];
+            }
+            catch {
+                msgs = [{ role: 'user', content: slice.target.prompt }];
+            }
+        }
+    }
+    const runOpts = { ...(override.opts || {}), model: override.model || slice.target.model };
+    try {
+        const res = await callChat(msgs, false, null, runOpts);
+        return { ok: true, prior: slice.prior, original: slice.target, response: res.content || '' };
+    }
+    catch (e) {
+        return { ok: false, prior: slice.prior, original: slice.target, response: '', error: e.message };
     }
 }

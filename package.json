@@ -1,14 +1,21 @@
 {
   "name": "deepthink-js",
-  "version": "2.1.0",
-  "description": "SOTA NPM module for agentic processes using local or cloud LLMs.",
+  "version": "2.2.0",
+  "description": "Reasoning orchestration, sandboxed code verification, and web research for local and cloud LLMs.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
-    }
+    },
+    "./thinking/*": "./dist/thinking/*",
+    "./thinking/codeGenerator.js": "./dist/codeGenerator/index.js",
+    "./internet/*": "./dist/internet/*",
+    "./parse/*": "./dist/parse/*",
+    "./providers/*": "./dist/providers/*",
+    "./codeGenerator": "./dist/codeGenerator/index.js",
+    "./codeGenerator/*": "./dist/codeGenerator/*"
   },
   "files": [
     "dist",
@@ -31,23 +38,22 @@
     "proxy": "node src/effortProxy.js",
     "proxy:effort": "node src/effortProxy.js",
     "proxy:engine": "node src/proxy.js",
-    "mcp": "node src/mcp.js"
+    "mcp": "node src/mcp.js",
+    "prepublishOnly": "npm run build",
+    "consolidate": "node scripts/consolidateMemory.js"
   },
   "dependencies": {
     "@babel/parser": "^7.29.2",
     "@iarna/rtf-to-html": "^1.1.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "chart.js": "^4.5.1",
-    "exceljs": "^4.4.0",
-    "pdfkit": "^0.19.1",
-    "sharp": "^0.35.3",
     "@mozilla/readability": "^0.6.0",
-    "axios": "^1.15.2",
+    "axios": "^1.23.0",
+    "chart.js": "^4.5.1",
     "cheerio": "^1.2.0",
     "css-tree": "^3.2.1",
     "ejs": "^5.0.2",
-    "electron": "^41.5.0",
-    "fast-xml-parser": "^5.7.3",
+    "exceljs": "^4.4.0",
+    "fast-xml-parser": "^5.12.2",
     "fastify": "^5.11.3",
     "impit": "^0.13.1",
     "isolated-vm": "^6.2.0",
@@ -57,11 +63,13 @@
     "mammoth": "^1.12.0",
     "marked": "^18.0.3",
     "ollama": "^0.6.3",
+    "p-queue": "^8.1.1",
     "papaparse": "^5.5.3",
-    "parse5": "^8.0.1",
+    "parse5": "^8.1.1",
     "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.19.1",
+    "sharp": "^0.35.3",
     "turndown": "^7.2.4",
-    "xlsx": "^0.18.5",
     "zod": "^4.4.3"
   },
   "repository": {
@@ -71,12 +79,26 @@
   "license": "MIT",
   "type": "module",
   "devDependencies": {
-    "@types/jsdom": "^21.1.7",
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^20.19.43",
     "@types/p-queue": "^3.1.0",
     "@types/papaparse": "^5.5.2",
     "@types/turndown": "^5.0.6",
-    "p-queue": "^8.1.1",
     "typescript": "5.7"
+  },
+  "optionalDependencies": {
+    "electron": "^45.8.3"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "overrides": {
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2",
+    "lodash": "^4.18.1",
+    "lodash-es": "^4.18.1",
+    "unzipper": "^0.12.5",
+    "uuid": "^11.1.1",
+    "parse5": "$parse5"
   }
 }

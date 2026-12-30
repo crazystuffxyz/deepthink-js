@@ -34,6 +34,8 @@ type EvolveOpts = {
     runId?: string;
     tournamentK?: number;
     seedPrompt?: string;
+    verbose?: boolean;
+    log?: boolean;
     [k: string]: unknown;
 };
 declare function seedPopulation(n: number, rand?: () => number): Candidate[];
@@ -45,6 +47,12 @@ declare function evalCandidate(callChat: CallChat, candidate: Candidate, bench: 
         totalWeight: number;
         totalWeighted: number;
     };
+}>;
+export declare function exportParetoFront(candidates: Candidate[]): Array<{
+    id: string;
+    fitness: number;
+    promptLen: number;
+    operator: string;
 }>;
 declare function evolvePrompts(callChat: CallChat, opts?: EvolveOpts): Promise<{
     best: Candidate;
@@ -64,7 +72,9 @@ declare function splitTrace(content: string): {
     answer: string;
     hadThinkBlock: boolean;
 };
-declare function loadBest(runDir: string): Candidate;
+declare function loadBest(runDir: string, opts?: {
+    allowedRoot?: string;
+}): Candidate;
 declare function scoreOOD(callChat: CallChat, candidate: Candidate, oodBench: typeof BENCH, opts?: Record<string, unknown>): Promise<Record<string, string>>;
 export { evolvePrompts, applyEvolvedPrompt, applyEvolvedPromptWithTrace, splitTrace, loadBest, scoreOOD, seedPopulation, evalCandidate };
 export type { Candidate };

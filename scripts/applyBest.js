@@ -7,8 +7,8 @@
 
 import fs from 'fs';
 import path from 'path';
-import Deepthink from '../thinking/deepthink.js';
-import { applyEvolvedPrompt, applyEvolvedPromptWithTrace, splitTrace, loadBest } from '../thinking/evolvedThinking.js';
+import Deepthink from '../dist/thinking/deepthink.js';
+import { applyEvolvedPrompt, applyEvolvedPromptWithTrace, splitTrace, loadBest } from '../dist/thinking/evolvedThinking.js';
 
 const args = process.argv.slice(2);
 const showTrace = !args.includes('--no-trace') && !args.includes('--raw');

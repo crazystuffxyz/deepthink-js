@@ -6,8 +6,8 @@
 
 import fs from 'fs';
 import path from 'path';
-import Deepthink from '../thinking/deepthink.js';
-import { applyEvolvedPromptWithTrace, loadBest } from '../thinking/evolvedThinking.js';
+import Deepthink from '../dist/thinking/deepthink.js';
+import { applyEvolvedPromptWithTrace, loadBest } from '../dist/thinking/evolvedThinking.js';
 
 const runId = process.argv[2];
 const section = process.argv[3] || 'all';

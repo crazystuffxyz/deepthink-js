@@ -1,39 +1,76 @@
-// src/mcp-server/documents.js
-// read-side parsers for the common document formats. used by deepthink_read_file
-// when the path is a known document type, and by the parse_document tool.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import mammoth from 'mammoth';
-import XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
 import * as cheerio from 'cheerio';
 import { marked } from 'marked';
 import TurndownService from 'turndown';
+import { sanitizeHtml } from '../../dist/internet/extractFromUrl.js';
 
-// lazy so a missing pdf-parse doesn't crash the module
-let pdfParse = null;
+const MAX_DOC_BYTES = 25 * 1024 * 1024;
+const MAX_SHEET_ROWS = 5000;
+
+let PDFParse = null;
 try {
   const mod = await import('pdf-parse');
-  pdfParse = mod.default ?? mod;
+  PDFParse = typeof mod.PDFParse === 'function' ? mod.PDFParse : null;
 } catch {
-  pdfParse = null;
+  PDFParse = null;
 }
 
 const td = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
 
+function normCase(p) {
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
+function assertAllowedFile(filePath) {
+  const raw = String(filePath || '');
+  if (!raw || raw.includes('\0')) throw new Error('invalid path');
+  const real = fs.realpathSync(path.resolve(raw));
+  if (process.env.DEEPTHINK_ALLOW_ANY_FS !== '1') {
+    const roots = (process.env.DEEPTHINK_FS_ROOTS ? process.env.DEEPTHINK_FS_ROOTS.split(path.delimiter).filter(Boolean) : [process.cwd(), os.tmpdir()])
+      .map((r) => { try { return fs.realpathSync(path.resolve(r)); } catch { return path.resolve(r); } });
+    if (!roots.some((r) => normCase(real).startsWith(normCase(r) + path.sep))) {
+      throw new Error(`file outside allowed roots: ${raw}`);
+    }
+  }
+  const st = fs.statSync(real);
+  if (!st.isFile()) throw new Error(`not a file: ${raw}`);
+  if (st.size > MAX_DOC_BYTES) throw new Error(`file exceeds ${MAX_DOC_BYTES} bytes`);
+  return real;
+}
+
+function cellValue(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') {
+    if ('result' in v && v.result !== undefined) return v.result;
+    if (Array.isArray(v.richText)) return v.richText.map((r) => String(r?.text ?? '')).join('');
+    if ('text' in v && v.text !== undefined) return v.text;
+  }
+  return v;
+}
+
 async function readPdf(filePath) {
-  if (!pdfParse) return { ok: false, error: 'pdf-parse not installed' };
+  if (!PDFParse) return { ok: false, error: 'pdf-parse not installed' };
+  let parser = null;
   try {
-    const buf = fs.readFileSync(filePath);
-    const data = await pdfParse(buf);
-    return {
-      ok: true,
-      type: 'pdf',
-      text: data.text,
-      metadata: { pages: data.numpages, info: data.info || {} },
-    };
+    parser = new PDFParse({ data: fs.readFileSync(filePath) });
+    const text = await parser.getText();
+    let pages = text.total ?? (text.pages ? text.pages.length : 0);
+    let info = {};
+    try {
+      const meta = await parser.getInfo();
+      info = meta.info || {};
+      pages = meta.total ?? pages;
+    } catch {}
+    return { ok: true, type: 'pdf', text: text.text || '', pages: text.pages || [], metadata: { pages, info } };
   } catch (e) {
     return { ok: false, error: e.message };
+  } finally {
+    if (parser) { try { await parser.destroy(); } catch {} }
   }
 }
 
@@ -48,35 +85,38 @@ async function readDocx(filePath) {
 
 async function readXlsx(filePath) {
   try {
-    const wb = XLSX.readFile(filePath);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(filePath);
     const sheets = {};
-    for (const name of wb.SheetNames) {
-      const ws = wb.Sheets[name];
-      sheets[name] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-    }
-    // also build a flat markdown view (first 100 rows of first sheet) for quick reading
-    let flat = '';
-    if (wb.SheetNames.length > 0) {
-      flat = XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]]).slice(0, 20000);
-    }
-    return { ok: true, type: 'xlsx', sheets, sheetNames: wb.SheetNames, flat, path: filePath };
+    const sheetNames = [];
+    wb.eachSheet((ws) => {
+      sheetNames.push(ws.name);
+      const rows = [];
+      ws.eachRow({ includeEmpty: false }, (row, rowNo) => {
+        if (rowNo > MAX_SHEET_ROWS) return;
+        const vals = [];
+        for (let i = 1; i <= row.cellCount; i++) vals.push(cellValue(row.getCell(i).value));
+        rows.push(vals);
+      });
+      sheets[ws.name] = rows;
+    });
+    const flat = sheetNames.length
+      ? sheets[sheetNames[0]].slice(0, 100).map((r) => r.map((x) => JSON.stringify(String(x ?? ''))).join(',')).join('\n').slice(0, 20000)
+      : '';
+    return { ok: true, type: 'xlsx', sheets, sheetNames, flat, path: filePath };
   } catch (e) {
     return { ok: false, error: e.message };
   }
 }
 
+async function readXlsLegacy() {
+  return { ok: false, error: 'legacy .xls support disabled after removing xlsx@0.18.5; convert to .xlsx or .csv' };
+}
+
 async function readCsv(filePath) {
   try {
-    const text = fs.readFileSync(filePath, 'utf8');
-    const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
-    return {
-      ok: true,
-      type: 'csv',
-      rows: parsed.data,
-      fields: parsed.meta.fields || [],
-      errors: parsed.errors || [],
-      rowCount: parsed.data.length,
-    };
+    const parsed = Papa.parse(fs.readFileSync(filePath, 'utf8'), { header: true, skipEmptyLines: true });
+    return { ok: true, type: 'csv', rows: parsed.data, fields: parsed.meta.fields || [], errors: parsed.errors || [], rowCount: parsed.data.length };
   } catch (e) {
     return { ok: false, error: e.message };
   }
@@ -84,19 +124,13 @@ async function readCsv(filePath) {
 
 async function readHtml(filePath) {
   try {
-    const html = fs.readFileSync(filePath, 'utf8');
-    const $ = cheerio.load(html);
-    // strip script/style
-    $('script, style, noscript').remove();
+    const clean = sanitizeHtml(fs.readFileSync(filePath, 'utf8'));
+    const $ = cheerio.load(clean);
     const text = $('body').text().replace(/\s+/g, ' ').trim();
     const title = $('title').text().trim();
     const headings = [];
-    $('h1, h2, h3').each((_, el) => {
-      headings.push({ level: el.tagName, text: $(el).text().trim() });
-    });
-    // also provide a markdown rendering for richer downstream consumption
-    const markdown = td.turndown(html);
-    return { ok: true, type: 'html', title, text, headings, markdown, length: text.length };
+    $('h1, h2, h3').each((_, el) => headings.push({ level: el.tagName, text: $(el).text().trim() }));
+    return { ok: true, type: 'html', title, text, headings, markdown: td.turndown(clean), html: clean, length: text.length };
   } catch (e) {
     return { ok: false, error: e.message };
   }
@@ -104,10 +138,8 @@ async function readHtml(filePath) {
 
 async function readMarkdown(filePath) {
   try {
-    const md = fs.readFileSync(filePath, 'utf8');
-    const html = marked.parse(md);
+    const html = sanitizeHtml(marked.parse(fs.readFileSync(filePath, 'utf8')));
     const $ = cheerio.load(html);
-    $('script, style').remove();
     const text = $('body').text().replace(/\s+/g, ' ').trim();
     return { ok: true, type: 'markdown', text, html, length: text.length };
   } catch (e) {
@@ -118,21 +150,19 @@ async function readMarkdown(filePath) {
 async function readJson(filePath) {
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return { ok: true, type: 'json', value: parsed, length: raw.length };
+    return { ok: true, type: 'json', value: JSON.parse(raw), length: raw.length };
   } catch (e) {
     return { ok: false, error: e.message };
   }
 }
 
-// dispatcher: pick the right reader based on extension
 async function readAny(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   const readers = {
     '.pdf': readPdf,
     '.docx': readDocx,
     '.xlsx': readXlsx,
-    '.xls': readXlsx,
+    '.xls': readXlsLegacy,
     '.csv': readCsv,
     '.html': readHtml,
     '.htm': readHtml,
@@ -140,19 +170,16 @@ async function readAny(filePath) {
     '.markdown': readMarkdown,
     '.json': readJson,
   };
-  const fn = readers[ext];
-  if (fn) return fn(filePath);
-  return { ok: false, error: `Unsupported file type: ${ext || '(none)'}` };
+  return Object.hasOwn(readers, ext) ? readers[ext](filePath) : { ok: false, error: `Unsupported file type: ${ext || '(none)'}` };
 }
 
-// single tool entry: parse any supported document at `path`
 async function parseDocument(args) {
-  const filePath = args.path;
-  if (!filePath) return { ok: false, error: 'no path given' };
-  if (!fs.existsSync(filePath)) return { ok: false, error: `file not found: ${filePath}` };
-  return readAny(filePath);
+  if (!args?.path) return { ok: false, error: 'no path given' };
+  try {
+    return await readAny(assertAllowedFile(args.path));
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 }
 
-export default {
-  deepthink_parse_document: parseDocument,
-};
+export default { deepthink_parse_document: parseDocument };

@@ -69,10 +69,40 @@ export function toNum(s) {
   return /^-?\d+(\.\d+)?$/.test(t) ? parseFloat(t) : NaN;
 }
 
+function wordsOf(s) {
+  return String(s || '').toLowerCase().match(/[a-z0-9]+/g) || [];
+}
+
+function containsRun(hay, needle) {
+  if (!needle.length || needle.length > hay.length) return false;
+  for (let i = 0; i + needle.length <= hay.length; i++) {
+    let j = 0;
+    while (j < needle.length && hay[i + j] === needle[j]) j++;
+    if (j === needle.length) return true;
+  }
+  return false;
+}
+
+// the chosen letter of a single-letter gold, never a word that starts with it
+function letterOf(s) {
+  let t = String(s || '').trim().toLowerCase().replace(/\*\*/g, '').replace(/[`"']/g, '');
+  t = t.replace(/^(?:the\s+)?(?:final\s+)?answer\s*(?:is|:)?\s*/i, '');
+  t = t.replace(/^(?:choice|option|letter)\s+/i, '');
+  t = t.replace(/^[\s(\[{:=-]+/, '').replace(/[\s)\]}\\.,;:!?-]+$/, '');
+  if (/^[a-z]$/.test(t)) return t;
+  const m = t.match(/^([a-z])(?:\)|\.|:)?(?:\s+|$)/);
+  return m ? m[1] : null;
+}
+
 export function answersMatch(got, gold) {
   if (got == null || gold == null) return false;
   const g = String(gold).trim();
+  if (!g) return false;
   const candidates = Array.isArray(got) ? got : [got];
+  const gLetter = /^[a-z]$/i.test(g) ? g.toLowerCase() : null;
+  const gWords = wordsOf(g);
+  const gNorm = norm(g);
+
   for (const a0 of candidates) {
     const a = String(a0).trim();
     if (a === '') continue; // empty answer must never match anything
@@ -102,7 +132,16 @@ export function answersMatch(got, gold) {
       if (isNumeric(a)) { if (Math.abs(parseFloat(a) - gd) < 0.01) return true; continue; }
       continue;
     }
-    if (norm(a) === norm(g) || norm(a).includes(norm(g)) || norm(g).includes(norm(a))) return true;
+    if (gLetter) {
+      // single-letter gold matches the chosen letter only — 'Because' is not B
+      if (letterOf(a) === gLetter) return true;
+      if (norm(a) === gLetter) return true;
+      continue;
+    }
+    if (a.toLowerCase() === g.toLowerCase()) return true;
+    if (gNorm && norm(a) === gNorm) return true;
+    // whole-token run: 'cat' matches 'the cat sat' but never 'catalog'
+    if (gWords.length && containsRun(wordsOf(a), gWords)) return true;
   }
   return false;
 }

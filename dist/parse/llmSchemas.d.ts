@@ -10,13 +10,13 @@ export declare const StepSchema: z.ZodObject<{
     reasoning: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export type Step = z.infer<typeof StepSchema>;
-export declare const PlanSchema: z.ZodObject<{
+export declare const PlanSchema: z.ZodPreprocess<z.ZodObject<{
     steps: z.ZodArray<z.ZodObject<{
         step: z.ZodNumber;
         action: z.ZodString;
         reasoning: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>>;
-}, z.core.$strip>;
+}, z.core.$strip>, unknown>;
 export type Plan = z.infer<typeof PlanSchema>;
 export declare const FileSpecSchema: z.ZodObject<{
     path: z.ZodString;
@@ -64,7 +64,7 @@ export declare const VerificationSchema: z.ZodObject<{
     claim: z.ZodString;
     verdict: z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>;
+    }>, unknown>;
     rationale: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export type Verification = z.infer<typeof VerificationSchema>;
@@ -98,7 +98,7 @@ export declare const LooseJsonSchema: z.ZodUnion<readonly [z.ZodString, z.ZodNum
 export declare const AnswerFormatSpecSchema: z.ZodObject<{
     answerType: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
     requiredFields: z.ZodDefault<z.ZodArray<z.ZodString>>;
     timeConstraints: z.ZodDefault<z.ZodArray<z.ZodString>>;
     entityTypes: z.ZodDefault<z.ZodArray<z.ZodString>>;
@@ -130,39 +130,41 @@ export declare const ClaimsSchema: z.ZodObject<{
 }, z.core.$strip>;
 export type Claims = z.infer<typeof ClaimsSchema>;
 export declare const VerifyResultSchema: z.ZodObject<{
-    supported: z.ZodDefault<z.ZodBoolean>;
-    confidence: z.ZodDefault<z.ZodNumber>;
-    correction: z.ZodOptional<z.ZodNullable<z.ZodString>>;
+    supported: z.ZodPreprocess<z.ZodDefault<z.ZodBoolean>, unknown>;
+    confidence: z.ZodPreprocess<z.ZodCatch<z.ZodNumber>, unknown>;
+    correction: z.ZodPreprocess<z.ZodOptional<z.ZodNullable<z.ZodString>>, unknown>;
 }, z.core.$strip>;
 export type VerifyResult = z.infer<typeof VerifyResultSchema>;
 export declare const SourceFidelityIssueSchema: z.ZodObject<{
-    claimIndex: z.ZodPreprocess<z.ZodOptional<z.ZodNumber>>;
+    location: z.ZodOptional<z.ZodString>;
+    claimIndex: z.ZodPreprocess<z.ZodOptional<z.ZodNumber>, unknown>;
     severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
     type: z.ZodDefault<z.ZodString>;
     description: z.ZodDefault<z.ZodString>;
     suggestion: z.ZodDefault<z.ZodString>;
 }, z.core.$strip>;
 export declare const SourceFidelitySchema: z.ZodObject<{
     issues: z.ZodDefault<z.ZodArray<z.ZodObject<{
-        claimIndex: z.ZodPreprocess<z.ZodOptional<z.ZodNumber>>;
+        location: z.ZodOptional<z.ZodString>;
+        claimIndex: z.ZodPreprocess<z.ZodOptional<z.ZodNumber>, unknown>;
         severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
             [x: string]: string;
-        }>>>;
+        }>, unknown>>;
         type: z.ZodDefault<z.ZodString>;
         description: z.ZodDefault<z.ZodString>;
         suggestion: z.ZodDefault<z.ZodString>;
     }, z.core.$strip>>>;
-    totalChecked: z.ZodDefault<z.ZodPreprocess<z.ZodNumber>>;
-    fidelityScore: z.ZodDefault<z.ZodPreprocess<z.ZodNumber>>;
+    totalChecked: z.ZodPreprocess<z.ZodCatch<z.ZodNumber>, unknown>;
+    fidelityScore: z.ZodPreprocess<z.ZodCatch<z.ZodNumber>, unknown>;
 }, z.core.$strip>;
 export type SourceFidelity = z.infer<typeof SourceFidelitySchema>;
 export declare const MathLogicIssueSchema: z.ZodObject<{
     location: z.ZodDefault<z.ZodString>;
     severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
     type: z.ZodDefault<z.ZodString>;
     description: z.ZodDefault<z.ZodString>;
     correction: z.ZodDefault<z.ZodString>;
@@ -172,20 +174,20 @@ export declare const MathLogicSchema: z.ZodObject<{
         location: z.ZodDefault<z.ZodString>;
         severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
             [x: string]: string;
-        }>>>;
+        }>, unknown>>;
         type: z.ZodDefault<z.ZodString>;
         description: z.ZodDefault<z.ZodString>;
         correction: z.ZodDefault<z.ZodString>;
     }, z.core.$strip>>>;
-    hasMathContent: z.ZodPreprocess<z.ZodDefault<z.ZodBoolean>>;
-    mathRigorScore: z.ZodDefault<z.ZodPreprocess<z.ZodNumber>>;
+    hasMathContent: z.ZodPreprocess<z.ZodDefault<z.ZodBoolean>, unknown>;
+    mathRigorScore: z.ZodPreprocess<z.ZodCatch<z.ZodNumber>, unknown>;
 }, z.core.$strip>;
 export type MathLogic = z.infer<typeof MathLogicSchema>;
 export declare const ExpertCritiqueIssueSchema: z.ZodObject<{
     location: z.ZodDefault<z.ZodString>;
     severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
     type: z.ZodDefault<z.ZodString>;
     description: z.ZodDefault<z.ZodString>;
     recommendation: z.ZodDefault<z.ZodString>;
@@ -193,12 +195,12 @@ export declare const ExpertCritiqueIssueSchema: z.ZodObject<{
 export declare const ExpertCritiqueSchema: z.ZodObject<{
     overallAssessment: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
     issues: z.ZodDefault<z.ZodArray<z.ZodObject<{
         location: z.ZodDefault<z.ZodString>;
         severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
             [x: string]: string;
-        }>>>;
+        }>, unknown>>;
         type: z.ZodDefault<z.ZodString>;
         description: z.ZodDefault<z.ZodString>;
         recommendation: z.ZodDefault<z.ZodString>;
@@ -212,11 +214,11 @@ export declare const AdversarialVulnerabilitySchema: z.ZodObject<{
     attackVector: z.ZodDefault<z.ZodString>;
     severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
     counterEvidence: z.ZodDefault<z.ZodString>;
     verdict: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
         [x: string]: string;
-    }>>>;
+    }>, unknown>>;
 }, z.core.$strip>;
 export declare const AdversarialSchema: z.ZodObject<{
     vulnerabilities: z.ZodDefault<z.ZodArray<z.ZodObject<{
@@ -224,15 +226,15 @@ export declare const AdversarialSchema: z.ZodObject<{
         attackVector: z.ZodDefault<z.ZodString>;
         severity: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
             [x: string]: string;
-        }>>>;
+        }>, unknown>>;
         counterEvidence: z.ZodDefault<z.ZodString>;
         verdict: z.ZodDefault<z.ZodPreprocess<z.ZodEnum<{
             [x: string]: string;
-        }>>>;
+        }>, unknown>>;
     }, z.core.$strip>>>;
     weakestArgument: z.ZodDefault<z.ZodString>;
     alternativeConclusion: z.ZodDefault<z.ZodString>;
-    overallVulnerabilityScore: z.ZodDefault<z.ZodPreprocess<z.ZodNumber>>;
+    overallVulnerabilityScore: z.ZodPreprocess<z.ZodCatch<z.ZodNumber>, unknown>;
 }, z.core.$strip>;
 export type Adversarial = z.infer<typeof AdversarialSchema>;
 //# sourceMappingURL=llmSchemas.d.ts.map

@@ -1,17 +1,32 @@
 // src/mcp-server/mcts.js
 // MCTS for tool-call decision making. UCT-searches the action tree from
 // the current state + candidate next actions, picks the highest simulated reward.
-//
-// "real" MCTS, not the yes/no approve gate the Commander used before:
-//   1. select a leaf via UCB1
-//   2. expand — LLM enumerates the most plausible continuations
-//   3. simulate — roll out each candidate w/ cheap heuristics (resource cost,
-//      risk, similarity to past successes) + an LLM self-rate when deeper scoring is needed
-//   4. backpropagate — update visits/value up the path
-//
-// also has a `beamSearch` mode: run the top-k candidates once, rank by LLM
-// score. much cheaper, good for short lookahead.
+// optionally uses the System One decision API to batch-score all candidate
+// actions in one forward pass, falling back to the LLM self-rate pass when absent.
 import crypto from 'node:crypto';
+
+let decisionScorer = undefined;
+async function loadDecisionScorer() {
+  if (decisionScorer !== undefined) return decisionScorer;
+  try {
+    const mod = await import('../../dist/decision/router.js');
+    decisionScorer = typeof mod.scoreToolCandidates === 'function' ? mod.scoreToolCandidates : null;
+  } catch {
+    decisionScorer = null;
+  }
+  return decisionScorer;
+}
+
+function decisionConfigured(cfg, state) {
+  if (cfg.useDecision === false) return false;
+  if (cfg.useDecision === true) return true;
+  if (cfg.decisionModel || cfg.decisionProvider || state?.decisionModel || state?.decisionProvider) return true;
+  return !!(
+    process.env.DEEPTHINK_DECISION_MODEL ||
+    process.env.DEEPTHINK_DECISION_PROVIDER ||
+    process.env.DEEPTHINK_DECISION_BASE_URL
+  );
+}
 
 // required-arg schemas for the tools the risk gate actually sees. kept
 // local so mcp-server/ never depends on commander/ (which imports us).
@@ -63,11 +78,22 @@ class MCTSNode {
 
   ucb(c) {
     if (this.visits === 0) return Infinity;
-    return this.value / this.visits + c * Math.sqrt(Math.log(this.parent.visits) / this.visits);
+    const parentVisits = this.parent ? Math.max(1, this.parent.visits) : 1;
+    return this.value / this.visits + c * Math.sqrt(Math.log(parentVisits) / this.visits);
   }
 
   bestChild(c) {
-    return this.children.reduce((a, b) => (a.ucb(c) >= b.ucb(c) ? a : b));
+    // UCB1 pick; strict > keeps the earlier child on ties
+    let best = this.children[0];
+    let top = best.ucb(c);
+    for (let i = 1; i < this.children.length; i++) {
+      const s = this.children[i].ucb(c);
+      if (s > top) {
+        best = this.children[i];
+        top = s;
+      }
+    }
+    return best;
   }
 }
 
@@ -84,20 +110,18 @@ class MCTS {
     }
     const root = new MCTSNode({ action: null });
 
-    for (const c of candidates) {
-      const prior = await this._scoreCandidate(c, state, goal, /*useLLM*/ false);
-      root.children.push(new MCTSNode({ action: c, prior, parent: root }));
+    const rootPriors = await this._scoreBatch(candidates, state, goal, /*allowDecision*/ true);
+    for (let i = 0; i < candidates.length; i++) {
+      root.children.push(new MCTSNode({ action: candidates[i], prior: rootPriors[i], parent: root }));
     }
 
     for (let i = 0; i < this.cfg.iterations; i++) {
       if (onProgress) onProgress({ iteration: i + 1, total: this.cfg.iterations });
-      const path = [];
       let node = root;
 
       // SELECT — descend via UCB1 until an unexpanded node
       while (node.expanded && node.children.length > 0 && node.depth < 6) {
         node = node.bestChild(this.cfg.exploration);
-        path.push(node);
       }
 
       // EXPAND — generate continuations with the LLM (or use prior ranking)
@@ -105,35 +129,42 @@ class MCTS {
         await this._expand(node, state, goal);
         node.expanded = true;
         if (node.children.length > 0) {
-          node = node.children[0];
-          path.push(node);
+          node = node.children.reduce((a, b) => (b.prior > a.prior ? b : a));
         }
       }
 
-      // SIMULATE — score the leaf
-      const reward = await this._scoreCandidate(node.action, state, goal, !this.cfg.cheap);
-      node.value = reward;
-      node.visits = 1;
+      // simulate: prefer fast System One prior when already scored, else LLM self-rate
+      const reward = !this.cfg.cheap && node._decisionScored
+        ? node.prior
+        : await this._scoreCandidate(node.action, state, goal, !this.cfg.cheap);
+      node.value += reward;
+      node.visits += 1;
 
-      // BACKPROPAGATE
-      let child = node;
-      let cur = child.parent;
+      // backpropagate up every ancestor, discounting by step depth
+      let stepReward = reward;
+      let cur = node.parent;
       while (cur) {
+        stepReward *= this.cfg.discount;
         cur.visits++;
-        const childIdx = Math.max(0, cur.children.indexOf(child));
-        const stepReward = reward * Math.pow(this.cfg.discount, childIdx + 1);
         cur.value += stepReward;
-        child = cur;
         cur = cur.parent;
       }
     }
 
-    const best = root.children.reduce((a, b) => (a.visits >= b.visits ? a : b));
+    // highest mean reward wins; more visits breaks ties, then child order
+    const mean = (n) => (n.visits ? n.value / n.visits : -1);
+    const best = root.children.reduce((a, b) => {
+      const am = mean(a);
+      const bm = mean(b);
+      if (bm > am) return b;
+      if (bm === am && b.visits > a.visits) return b;
+      return a;
+    });
     return {
       best: best.action,
       tree: this._summarizeTree(root),
       reason: 'mcts',
-      confidence: best.visits / this.cfg.iterations,
+      confidence: this.cfg.iterations > 0 ? Math.min(1, best.visits / this.cfg.iterations) : 0,
     };
   }
 
@@ -141,20 +172,56 @@ class MCTS {
     if (!node.action) return;
     const prompt = this._continuationPrompt(node.action, state, goal);
     try {
-      const result = await this.engine.generateJSON({
+      const result = await this.engine.generateJSON(prompt, {
         model: state?.model || this.engine.defaultModel,
-        prompt,
         depth: 0,
         checks: 0,
         mcts: false,
       });
       const continuations = (result.continuations || []).slice(0, this.cfg.maxBranching);
-      for (const c of continuations) {
-        const prior = await this._scoreCandidate(c, state, goal, false);
-        node.children.push(new MCTSNode({ action: c, prior, parent: node }));
+      if (!continuations.length) return;
+      const batch = await this._scoreBatchWithFlags(continuations, state, goal, true);
+      for (let i = 0; i < continuations.length; i++) {
+        const child = new MCTSNode({ action: continuations[i], prior: batch.scores[i], parent: node });
+        child._decisionScored = batch.fromDecision;
+        node.children.push(child);
       }
     } catch {
       // expansion failed — leave children empty
+    }
+  }
+
+  async _scoreBatch(actions, state, goal, allowDecision) {
+    const res = await this._scoreBatchWithFlags(actions, state, goal, allowDecision);
+    return res.scores;
+  }
+
+  // one batched /v1/systemone call scores all candidate actions at once when a
+  // decision model is configured; falls back seamlessly to heuristics/LLM otherwise.
+  async _scoreBatchWithFlags(actions, state, goal, allowDecision) {
+    const heuristic = actions.map((a) => this._deterministicScore(a, state));
+    if (!allowDecision || !actions.length || !decisionConfigured(this.cfg, state)) {
+      return { scores: heuristic, fromDecision: false };
+    }
+    try {
+      const scorer = await loadDecisionScorer();
+      if (!scorer) return { scores: heuristic, fromDecision: false };
+      const res = await scorer(
+        { goal: goal || 'unspecified', candidates: actions, state },
+        {
+          model: this.cfg.decisionModel || state?.decisionModel,
+          provider: this.cfg.decisionProvider || state?.decisionProvider,
+          timeoutMs: 1500,
+          maxRetries: 0,
+        },
+      );
+      if (!res || res.ok !== true || res.backend === 'heuristic' || res.fallbackUsed !== false || res.scores.length !== actions.length) {
+        return { scores: heuristic, fromDecision: false };
+      }
+      const blended = actions.map((_, i) => Math.max(0, Math.min(1, heuristic[i] * 0.4 + res.scores[i] * 0.6)));
+      return { scores: blended, fromDecision: true };
+    } catch {
+      return { scores: heuristic, fromDecision: false };
     }
   }
 
@@ -168,37 +235,44 @@ Predict the top 2-4 plausible NEXT actions (tool calls) that a competent agent w
 Respond ONLY with valid JSON: {"continuations":[{"tool":"...","params":{...},"narration":"..."}, ...]}`;
   }
 
-  // score a candidate. deterministic signals first (arg schema, risk, loop),
-  // LLM only when asked — the LLM pass is the expensive part, so it's
-  // reserved for leaf nodes.
-  async _scoreCandidate(action, state, goal, useLLM) {
+  _deterministicScore(action, state) {
     if (!action) return 0;
     let score = 0.5;
-
-    // deterministic floor — zero cost, always on
     if (this._validateArgs(action)) score += 0.15;
-    else score -= 0.25; // malformed args are a near-certain failure
+    else score -= 0.25;
     if (this._isReadOnly(action.tool)) score += 0.15;
     if (this._isReversible(action.tool)) score += 0.1;
     if (this._isHighRisk(action.tool)) score -= 0.2;
     if (this._looksLikeLoop(action, state)) score -= 0.3;
+    return Math.max(0, Math.min(1, score));
+  }
 
-    // model self-rate pass (more expensive but more accurate)
+  // score a candidate. deterministic signals first (arg schema, risk, loop),
+  // optional System One decision score, then LLM self-rate fallback.
+  async _scoreCandidate(action, state, goal, useLLM) {
+    if (!action) return 0;
+    let score = this._deterministicScore(action, state);
+
     if (useLLM) {
+      if (decisionConfigured(this.cfg, state)) {
+        const res = await this._scoreBatchWithFlags([action], state, goal, true);
+        if (res.fromDecision) return res.scores[0];
+      }
       try {
         const prompt = `Rate this proposed tool action on a 0-100 scale for whether it will help accomplish the goal.
 GOAL: ${goal || 'unspecified'}
 ACTION: ${JSON.stringify(action).slice(0, 600)}
 Respond ONLY with JSON: {"score": <0-100>, "reason": "..."}`;
-        const r = await this.engine.generateJSON({
+        const r = await this.engine.generateJSON(prompt, {
           model: state?.model || this.engine.defaultModel,
-          prompt,
           depth: 0,
           checks: 0,
           mcts: false,
         });
-        const llm = Number(r.score) / 100;
-        if (Number.isFinite(llm)) score = score * 0.4 + llm * 0.6;
+        if (r && r.score !== null && r.score !== undefined && r.score !== '') {
+          const llm = Number(r.score) / 100;
+          if (Number.isFinite(llm)) score = score * 0.4 + Math.max(0, Math.min(1, llm)) * 0.6;
+        }
       } catch {
         // LLM scoring is best-effort
       }
@@ -276,7 +350,7 @@ Respond ONLY with JSON: {"score": <0-100>, "reason": "..."}`;
 // more stable. on disagreement the pair falls back to heuristics.
 // `maxPairs` caps judged pairs (each pair = 2 LLM calls) — pairs sorted by
 // heuristic score so a cap still ranks the important ones.
-async function beamSearch({ engine, candidates, state, goal, k = 3, useLLM = true, maxPairs = Infinity }) {
+async function beamSearch({ engine, candidates, state, goal, k = 3, useLLM = true, maxPairs = 12 }) {
   if (!candidates || candidates.length === 0) return { best: null };
   const scored = candidates.map((c) => ({
     action: c,
@@ -286,20 +360,34 @@ async function beamSearch({ engine, candidates, state, goal, k = 3, useLLM = tru
   if (useLLM && candidates.length > 1) {
     // round-robin pairwise tournament: each pair judged A/B and B/A.
     // pairs sorted by combined heuristic score — strongest judged first,
-    // so a cap still ranks the important ones.
+    // so a cap still ranks the important ones. roster capped so pair
+    // generation stays O(1) in candidate count.
+    const roster = scored
+      .map((s, idx) => ({ idx, w: s.score }))
+      .sort((a, b) => b.w - a.w)
+      .slice(0, 24)
+      .map((x) => x.idx);
     const pairs = [];
-    for (let i = 0; i < candidates.length; i++) {
-      for (let j = i + 1; j < candidates.length; j++) {
+    for (let a = 0; a < roster.length; a++) {
+      for (let b = a + 1; b < roster.length; b++) {
+        const i = roster[a];
+        const j = roster[b];
         pairs.push({ i, j, w: scored[i].score + scored[j].score });
       }
     }
     pairs.sort((a, b) => b.w - a.w);
+    const capped = pairs.slice(0, maxPairs);
     const wins = new Array(candidates.length).fill(0);
-    for (const { i, j } of pairs.slice(0, maxPairs)) {
-      const verdict = await _pairwiseJudge(engine, candidates[i], candidates[j], state, goal);
-      if (verdict === 'A') wins[i]++;
-      else if (verdict === 'B') wins[j]++;
-      // 'tie' or error -> no win, heuristic score stands
+    const batchSize = 4;
+    for (let b = 0; b < capped.length; b += batchSize) {
+      const slice = capped.slice(b, b + batchSize);
+      const verdicts = await Promise.all(
+        slice.map(({ i, j }) => _pairwiseJudge(engine, candidates[i], candidates[j], state, goal)),
+      );
+      for (let m = 0; m < slice.length; m++) {
+        if (verdicts[m] === 'A') wins[slice[m].i]++;
+        else if (verdicts[m] === 'B') wins[slice[m].j]++;
+      }
     }
     const maxWins = Math.max(...wins);
     if (maxWins > 0) {
@@ -316,6 +404,14 @@ async function beamSearch({ engine, candidates, state, goal, k = 3, useLLM = tru
   };
 }
 
+function parseChoiceLetter(raw) {
+  let t = String(raw || '').trim().toUpperCase().replace(/[*_`"'[\]()]/g, '');
+  t = t.replace(/^(?:THE\s+)?(?:FINAL\s+)?(?:ANSWER|CHOICE|OPTION|WINNER)\s*(?:IS|:)?\s*/, '').trim();
+  const m = /^(A|B)\b/.exec(t);
+  if (m) return m[1];
+  return 'tie';
+}
+
 // judge one pair in both orders, require agreement. returns 'A' | 'B' | 'tie'.
 async function _pairwiseJudge(engine, a, b, state, goal) {
   const judge = async (first, second) => {
@@ -329,18 +425,12 @@ Respond ONLY with "A" or "B".`;
         model: state?.model || engine.defaultModel,
         type: 'string',
       });
-      const t = String(raw || '')
-        .trim()
-        .toUpperCase();
-      if (t.startsWith('A')) return 'A';
-      if (t.startsWith('B')) return 'B';
-      return 'tie';
+      return parseChoiceLetter(raw);
     } catch {
       return 'tie';
     }
   };
-  const ab = await judge(a, b);
-  const ba = await judge(b, a);
+  const [ab, ba] = await Promise.all([judge(a, b), judge(b, a)]);
   if (ab === 'A' && ba === 'B') return 'A';
   if (ab === 'B' && ba === 'A') return 'B';
   return 'tie';

@@ -1,11 +1,7 @@
-// src/mcp-server/schemas.js
-// zod input schemas for every tool. kept separate from the tool registry so
-// index.js can register them with the MCP SDK cleanly.
 import { z } from 'zod';
 
 const str = (d) => z.string().describe(d);
 const num = (d) => z.number().describe(d);
-const bool = (d) => z.boolean().describe(d);
 const optStr = (d) => z.string().optional().describe(d);
 const optNum = (d) => z.number().optional().describe(d);
 const optBool = (d) => z.boolean().optional().describe(d);
@@ -13,13 +9,18 @@ const optObj = (d) => z.record(z.string(), z.any()).optional().describe(d);
 const optArr = (d) => z.array(z.string()).optional().describe(d);
 const anyVal = (d) => z.any().describe(d);
 
-// deepthink-native LLM + research + humanize
+const engineKnobs = {
+  enableCode: optBool('Allow sandboxed code execution (default true)'),
+  checkStyle: z.enum(['full', 'blind']).optional().describe('Verification check style: full audits the whole draft, blind is default'),
+  answerFormat: optStr('Answer format hint (e.g. "bracket" forces [value] finals)'),
+  effort: optStr('Reasoning effort hint passed through to the engine'),
+};
 const reason = {
   prompt: str('The problem or question to reason about'),
   type: z.enum(['string', 'integer', 'double', 'boolean', 'json']).optional().describe('Expected output type (default string)'),
   depth: z.number().min(0).max(3).optional().describe('Reasoning depth 0-3 (default 1)'),
-  enableCode: optBool('Allow sandboxed code execution (default true)'),
   model: optStr('Model to use (defaults to the configured model)'),
+  ...engineKnobs,
 };
 const generate = {
   prompt: str('The prompt to generate a response for'),
@@ -28,6 +29,7 @@ const generate = {
   checks: optNum('Number of verification checks (0-3)'),
   mcts: optBool('Run MCTS tree search over the reasoning path'),
   model: optStr('Model to use'),
+  ...engineKnobs,
 };
 const generateJSON = {
   prompt: str('The prompt; the model must return valid JSON'),
@@ -35,22 +37,24 @@ const generateJSON = {
   checks: optNum('Verification checks'),
   mcts: optBool('Use MCTS'),
   model: optStr('Model to use'),
+  ...engineKnobs,
 };
 const deepResearch = {
   topic: str('The research topic or question'),
   model: optStr('Model to use'),
-  depth: optNum('Reasoning depth'),
-  checks: optNum('Verification checks'),
-  maxIterations: optNum('Max research iterations'),
+  maxQueries: optNum('Max search queries (default 12)'),
   maxConcurrency: optNum('Max concurrent fetches'),
-  files: optArr('Local files to inject as high-credibility sources'),
+  files: optArr('Local files inside allowed roots to inject as high-credibility sources'),
   academicFilter: optBool('Prefer academic sources'),
   useOllamaSearch: optBool('Prefer Ollama web search (device daemon / API key) with SearXNG fallback'),
   credibilityThreshold: optNum('Minimum source credibility 0-100'),
   maxSummaries: optNum('Max sources after diversity filter'),
   enableCritique: optBool('Run the critique-and-repair loop'),
   mode: optStr('research mode (e.g. stock)'),
-  maxSteps: optNum('Max sub-steps'),
+  ticker: optStr('Stock ticker for mode "stock" (required there)'),
+  companyName: optStr('Company name used alongside ticker'),
+  outputFormat: optStr('Report format: markdown (default) or json'),
+  humanize: optBool('Rewrite the final report in a human voice'),
 };
 const ollamaChat = {
   messages: z.array(z.any()).describe('Chat messages [{role, content}]'),
@@ -67,11 +71,12 @@ const checkScore = {
 };
 const humanizeText = {
   text: str('Text to humanize'),
-  intensity: optNum('How aggressively to remove AI tells (0-1)'),
+  intensity: optNum('Aggressiveness 0-1 (maps to maxIterations + detectorThreshold)'),
+  maxIterations: optNum('Max humanize passes (default 12)'),
+  detectorThreshold: optNum('Stop once the AI score drops to this (default 0)'),
   model: optStr('Model to use'),
 };
 
-// auto-agents
 const mctsSearch = {
   goal: str('The goal the tool sequence should achieve'),
   state: optObj('Current state (feeds loop detection + scoring)'),
@@ -79,6 +84,7 @@ const mctsSearch = {
   iterations: optNum('MCTS iterations (default 12)'),
   exploration: optNum('UCB1 exploration constant'),
   maxBranching: optNum('Max child nodes per expansion'),
+  cheap: optBool('Skip the LLM self-rating pass (heuristics only)'),
 };
 const beamSearch = {
   goal: str('The goal the tool sequence should achieve'),
@@ -92,78 +98,82 @@ const agentRun = {
     nodes: z.record(z.string(), z.any()).describe('Named graph nodes'),
     entry: optStr('Starting node name'),
     state: optObj('Initial state'),
-    maxSteps: optNum('Step cap'),
-    maxLoopIterations: optNum('Loop cap'),
-  }).describe('The agent graph program'),
+    maxSteps: optNum('Step cap (max 2000)'),
+    maxLoopIterations: optNum('Loop cap (max 500)'),
+    allowRiskyTools: optBool('Allow RISKY_TOOLS nodes to bypass decision-gate blocking (default false)'),
+  }).describe('Agent graph program; RISKY_TOOLS are fail-closed unless decision-approved or allowRiskyTools is true'),
 };
+const historyItem = z
+  .union([z.object({ role: z.string(), content: z.string() }), z.string()])
+  .describe('Conversation history entry: {role, content} or plain string');
+const historyArr = (d) => z.array(historyItem).optional().describe(d);
 const commanderProcess = {
   request: str('The user request to plan and execute'),
   model: optStr('Main model'),
   modelConfig: optObj('Per-role model overrides'),
-  history: optArr('Conversation history'),
+  history: historyArr('Conversation history [{role, content}]'),
 };
 const commanderPlan = {
   request: str('The user request to decompose into steps'),
   model: optStr('Planner model'),
-  history: optArr('Conversation history'),
+  history: historyArr('Conversation history [{role, content}]'),
 };
 
-// runner / filesystem / web / desktop
 const shell = {
-  command: str('The shell command to run'),
+  command: str('The shell command to run (secrets stripped from child env)'),
   cwd: optStr('Working directory'),
-  timeout: optNum('Timeout in ms'),
+  timeout: optNum('Timeout in ms (max 120000)'),
 };
 const powershell = {
-  command: str('The command to run'),
+  command: str('The command to run (secrets stripped from child env)'),
   cwd: optStr('Working directory'),
 };
 const jsExecute = {
-  code: str('JavaScript to run sandboxed (state in scope)'),
-  state: optObj('State made available to the script'),
+  code: str('JavaScript to run inside an isolated-vm worker isolate (state in scope, no Node require)'),
+  state: optObj('JSON-serializable state passed to the script'),
 };
 const readFile = {
-  path: str('Absolute path to the file'),
+  path: str('File path inside allowed roots (cwd/tmp unless DEEPTHINK_FS_ROOTS or DEEPTHINK_ALLOW_ANY_FS=1 is set)'),
   encoding: optStr('Text encoding (default utf8)'),
 };
 const writeFile = {
-  path: str('Absolute path to the file'),
+  path: str('Target file path inside allowed roots (symlinks rejected, tracked for rollback)'),
   content: str('Content to write'),
   append: optBool('Append instead of overwrite'),
 };
 const listDir = {
-  path: optStr('Directory to list (default cwd)'),
+  path: str('Directory inside allowed roots (default cwd)'),
   recursive: optBool('Recurse into subdirectories'),
 };
 const createDir = {
-  path: str('Directory path to create (recursive)'),
+  path: str('Directory path inside allowed roots to create (recursive)'),
 };
 const deleteFile = {
-  path: str('Path of the file to delete (tracked for rollback)'),
+  path: str('File path inside allowed roots to delete (symlinks rejected, tracked for rollback)'),
 };
 const copyFile = {
-  src: str('Source path'),
-  dest: str('Destination path'),
+  src: str('Source path inside allowed roots'),
+  dest: str('Destination path inside allowed roots (symlinks rejected)'),
 };
 const rollback = {
   _unused: optStr('No arguments'),
 };
 const webSearch = {
   query: str('Search query'),
-  maxResults: optNum('Max results'),
+  maxResults: optNum('Max results (1-10)'),
 };
 const webFetch = {
-  url: str('URL to fetch'),
+  url: str('Public http/https URL to fetch (private/loopback IPs blocked)'),
   maxLength: optNum('Max characters of extracted text'),
 };
 const httpRequest = {
-  url: str('URL to request'),
+  url: str('Public http/https URL to request (DNS-pinned SSRF guard blocks loopback, RFC1918, link-local, and metadata IPs)'),
   method: optStr('HTTP method (default GET)'),
-  headers: optObj('Request headers'),
+  headers: optObj('Request headers (Host header stripped)'),
   body: optStr('Request body'),
 };
 const openUrl = {
-  url: str('URL to open in the default browser'),
+  url: str('Valid http/https URL to open in the default browser (non-http schemes rejected)'),
 };
 const systemInfo = {
   _unused: optStr('No arguments'),
@@ -172,12 +182,12 @@ const listProcesses = {
   _unused: optStr('No arguments'),
 };
 const killProcess = {
-  pid: optNum('Process id to kill'),
-  name: optStr('Process name to kill'),
+  pid: optNum('Positive process id to kill'),
+  name: optStr('Process name to kill ([A-Za-z0-9._-]+ only)'),
 };
 const envVar = {
-  name: str('Environment variable name'),
-  value: optStr('Value to set (omit to read)'),
+  name: str('Environment variable name (secret and loader vars are blocked; writes limited to DEEPTHINK_LOG_LEVEL, DEEPTHINK_MODEL, OLLAMA_MODEL, TZ, LANG, DEBUG)'),
+  value: optStr('Value to set for allow-listed writable vars (omit to read)'),
 };
 const wait = {
   ms: optNum('Milliseconds to sleep (max 60000)'),
@@ -218,57 +228,55 @@ const aiAnalyze = {
   model: optStr('Model to use'),
 };
 const analyzeImage = {
-  base64: str('Base64-encoded image data'),
+  base64: str('Base64-encoded image data or image data URI'),
   question: optStr('Specific question about the image'),
   model: optStr('Vision model to use'),
 };
 const git = {
-  command: str('Git command to run'),
-  cwd: optStr('Working directory'),
+  command: str('Git subcommand and args (blocks config, alias, -c/-C, --config-env, --exec*, --upload-pack, --receive-pack, --ext-diff, --textconv, --output, --pager, --ssh, --git-dir, --work-tree, --template)'),
+  cwd: optStr('Working directory inside allowed roots'),
 };
 const nodeRun = {
-  code: optStr('Node.js code to run'),
-  file: optStr('Script file to run'),
+  code: optStr('Node.js code to run with stripped env'),
+  file: optStr('Script file inside homedir to run'),
 };
 const pythonRun = {
-  code: optStr('Python code to run'),
-  file: optStr('Script file to run'),
+  code: optStr('Python code to run in -I mode with stripped env'),
+  file: optStr('Script file inside homedir to run'),
 };
 
-// code intelligence
 const searchCode = {
-  root: optStr('Codebase root (default cwd)'),
-  query: str('Text or regex to search for'),
+  root: optStr('Codebase root inside allowed roots (default cwd)'),
+  query: str('Text or safe regex to search for'),
   regex: optBool('Treat query as regex'),
   caseSensitive: optBool('Case sensitive match'),
   filePattern: optStr('Restrict to matching file paths'),
   limit: optNum('Max matches'),
 };
 const findFiles = {
-  root: optStr('Codebase root (default cwd)'),
+  root: optStr('Codebase root inside allowed roots (default cwd)'),
   namePattern: str('Glob-ish name pattern (supports * and **)'),
   limit: optNum('Max results'),
 };
 const projectOverview = {
-  root: optStr('Codebase root (default cwd)'),
+  root: optStr('Codebase root inside allowed roots (default cwd)'),
   limit: optNum('Top entries per category'),
 };
 const importMap = {
-  root: optStr('Codebase root (default cwd)'),
+  root: optStr('Codebase root inside allowed roots (default cwd)'),
 };
 const listFunctions = {
-  file: str('Path to a JS/TS file'),
+  file: str('Path to a JS/TS file inside allowed roots'),
 };
 const auditDeps = {
-  root: optStr('Codebase root (default cwd)'),
+  root: optStr('Codebase root inside allowed roots (default cwd)'),
 };
 
-// documents + vision
 const parseDocument = {
-  path: str('Path to a pdf/docx/xlsx/csv/html/md/json file'),
+  path: str('Path inside allowed roots to a pdf/docx/xlsx/csv/html/md/json file (legacy .xls disabled)'),
 };
 const designSvg = {
-  source: str('Image source (path, url, or base64)'),
+  source: str('Image source (path, public url, or base64)'),
   goal: optStr('Design goal'),
   iterations: optNum('Draft->critique->revise iterations'),
   model: optStr('Vision model'),
@@ -277,7 +285,6 @@ const designSvg = {
   height: optNum('Target height'),
 };
 
-// skills
 const listSkills = {
   _unused: optStr('No arguments'),
 };
@@ -286,12 +293,12 @@ const runSkill = {
   _rest: z.record(z.string(), z.any()).optional().describe('Skill-specific parameters'),
 };
 
-// memory
 const memorySet = {
-  namespace: str('Namespace (default "default")'),
+  namespace: optStr('Namespace (default "default")'),
   key: str('Key'),
   value: anyVal('Value to store (must be JSON-serializable)'),
   ttlMs: optNum('Optional time-to-live in ms'),
+  dedup: optBool('Return an existing identical entry instead of storing a duplicate'),
 };
 const memoryGet = {
   namespace: optStr('Namespace (default "default")'),
@@ -299,7 +306,7 @@ const memoryGet = {
 };
 const memorySearch = {
   namespace: optStr('Namespace (default "default")'),
-  query: str('Substring to search for'),
+  query: str('Query terms'),
   limit: optNum('Max results'),
 };
 const memoryList = {
@@ -313,7 +320,6 @@ const memoryGc = {
   _unused: optStr('No arguments'),
 };
 
-// misc
 const getCurrentTime = { _unused: optStr('No arguments') };
 const rollDice = { sides: optNum('Number of sides (default 6)') };
 const coinFlip = { _unused: optStr('No arguments') };
@@ -397,13 +403,48 @@ export const SCHEMAS = {
   get_event_log: getEventLog,
 };
 
-// strip the marker keys before they hit zod so no spurious "_unused" param
-// shows up in the tool's declared schema
-export function toZod(spec) {
+const LOOSE_SCHEMAS = new Set(['deepthink_run_skill']);
+const REFINERS = {
+  deep_research: (v) => (v.mode === 'stock' && !v.ticker ? 'mode "stock" requires ticker' : null),
+};
+
+export function toZod(spec, name) {
   const clean = {};
   for (const [k, v] of Object.entries(spec)) {
     if (k === '_unused') continue;
     clean[k] = v;
   }
-  return z.object(clean);
+  let schema = z.object(clean);
+  if (name && LOOSE_SCHEMAS.has(name)) schema = schema.catchall(z.any());
+  const refine = name && REFINERS[name];
+  if (refine) {
+    schema = schema.superRefine((val, ctx) => {
+      const msg = refine(val);
+      if (msg) ctx.addIssue({ code: 'custom', message: msg });
+    });
+  }
+  return schema;
+}
+
+export function getInputSchema(name) {
+  const spec = SCHEMAS[name];
+  return spec ? toZod(spec, name) : undefined;
+}
+
+export function normalizeToolArgs(name, args) {
+  if (!args || typeof args !== 'object') return {};
+  if (name === 'deepthink_run_skill') {
+    const { _rest, ...rest } = args;
+    if (_rest && typeof _rest === 'object' && !Array.isArray(_rest)) {
+      return { ..._rest, ...rest };
+    }
+    return rest;
+  }
+  if ((name === 'deepthink_process' || name === 'deepthink_plan') && Array.isArray(args.history)) {
+    return {
+      ...args,
+      history: args.history.map((h) => (typeof h === 'string' ? { role: 'user', content: h } : h)),
+    };
+  }
+  return args;
 }

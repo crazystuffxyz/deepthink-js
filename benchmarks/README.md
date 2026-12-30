@@ -1,11 +1,6 @@
 # Benchmarks
 
-Public benchmark numbers for `deepthink-js` against
-`gemma4:31b-cloud` on Ollama. The harness is plain Node — no Python
-dependency. It pulls questions from public official sources (HuggingFace
-+ openai/grade-school-math github), runs each question through both
-**plain ollama** and **Deepthink** with `depth=3, checks=2`, then writes
-a per-row CSV and a summary JSON.
+Benchmark scripts comparing plain Ollama calls against `deepthink-js` (scripts default to `BENCH_MODEL` or `gemma4:31b-cloud`, overrideable via `--model`). `run.js`, `freshRun.js`, `codingRun.js`, `gradeCheck.js`, and `join.js` are plain Node. `all.js`, `checkModes.js`, and `verify.js` check math answers with Python + sympy (using the AST-whitelisted `safe_parse`); when sympy is missing, simple numeric answers fall back to the pure-Node evaluator and symbolic forms report `ok:false` with the reason instead of guessing.
 
 ## Datasets
 
@@ -18,7 +13,6 @@ a per-row CSV and a summary JSON.
 The data files are not committed. To regenerate them:
 
 ```bash
-# from the repo root
 curl -fsSL "https://huggingface.co/datasets/Maxwell-Jia/AIME_2024/resolve/main/aime_2024_problems.parquet" -o /tmp/aime.parquet
 python3 -c "import pandas as pd, json; df=pd.read_parquet('/tmp/aime.parquet'); [print(json.dumps({'id':r.ID,'source':'AIME 2024','kind':'math','problem':r.Problem,'answer':str(r.Answer).strip()})) for r in df.itertuples()]" > benchmarks/data/aime2024.jsonl
 
@@ -32,18 +26,15 @@ python3 -c "import json,re; [(lambda r: print(json.dumps({'id':r['unique_id'],'s
 ## Run
 
 ```bash
-# one benchmark
-node scripts/benchmarks/run.js --bench aime2024 --depth 3 --checks 2 --out benchmarks/results_aime.csv
-
-# all three, then join
+node scripts/benchmarks/run.js --bench aime2024 --depth 3 --checks 2 --out benchmarks/results_aime2024.csv
 node scripts/benchmarks/run.js --bench gsm8k --depth 3 --checks 2 --out benchmarks/results_gsm8k.csv
 node scripts/benchmarks/run.js --bench math500 --depth 3 --checks 2 --out benchmarks/results_math500.csv
 node scripts/benchmarks/join.js
 ```
 
-The `join.js` script concatenates the per-bench CSVs into
-`benchmarks/results.csv`, writes a summary JSON, and regenerates the
-README table at `benchmarks/results.table.md`.
+`join.js` reads `results_<bench>.csv` (`results_aime2024.csv`, `results_gsm8k.csv`, `results_math500.csv`), taking the bench name from the CSV's `bench` column. It joins rows into `benchmarks/results.csv`, writes `benchmarks/results.summary.json`, and updates `benchmarks/results.table.md`.
+
+Proof contests (USAMO 2024, IMO 2024) emit `kind: "math-proof"` rows with no objective answer key. Those rows stay ungraded (`graded: false`) and outside the accuracy denominator.
 
 ## Output
 
@@ -53,6 +44,4 @@ README table at `benchmarks/results.table.md`.
 bench,id,gold,plain_answer,plain_correct,dt_answer,dt_correct,dt_seconds
 ```
 
-`results.summary.json` has per-bench accuracy totals and the
-plain-vs-deepthink delta. `results.table.md` is the rendered markdown
-table for the README.
+`results.summary.json` stores per-bench totals and the plain-vs-deepthink delta. `results.table.md` holds the rendered markdown table.

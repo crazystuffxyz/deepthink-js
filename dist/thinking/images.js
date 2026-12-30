@@ -1,86 +1,225 @@
-// thinking/images.ts
-// multimodal plumbing: turn file paths / URLs / raw base64 into data URIs the
-// providers understand, and describe images with a vision model so text-only
-// models can still work with them.
 import fs from 'node:fs';
 import path from 'node:path';
-import axios from '../internet/axios.js';
+import os from 'node:os';
+import { fetchPublicBuffer } from '../internet/netGuard.js';
 const MIME_BY_EXT = {
-    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-    '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
-    '.svg': 'image/svg+xml', '.avif': 'image/avif',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.bmp': 'image/bmp',
+    '.svg': 'image/svg+xml',
+    '.avif': 'image/avif',
 };
-function mimeFor(name, fallback = 'image/jpeg') {
-    return MIME_BY_EXT[path.extname(name).toLowerCase()] || fallback;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+function extMime(name) {
+    const ext = path.extname(name).toLowerCase();
+    return Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext] : null;
 }
-// normalize any image source to a base64 data URI
-export async function loadImages(sources) {
+function isUnsafeSvg(buf) {
+    const text = buf.toString('utf8');
+    return /<\s*(?:[a-z0-9_-]+:)?(?:script|foreignObject|iframe|object|embed|image|feImage|use)\b/i.test(text)
+        || /\son[a-z]+\s*=/i.test(text)
+        || /\b(?:xlink:)?href\s*=\s*["']?\s*(?:javascript:|https?:|file:|data:)/i.test(text)
+        || /@import\b|url\(\s*["']?\s*(?:https?:|javascript:|file:|data:)/i.test(text);
+}
+async function fetchImageUrl(rawUrl, maxBytes, timeoutMs) {
+    try {
+        const res = await fetchPublicBuffer(rawUrl, { maxBytes, timeoutMs, maxRedirects: MAX_REDIRECTS });
+        if (res.status < 200 || res.status >= 400)
+            return { reason: `fetch failed: http ${res.status}` };
+        const ctRaw = res.headers['content-type'];
+        const ct = String(Array.isArray(ctRaw) ? ctRaw[0] : (ctRaw ?? '')).split(';')[0].trim().toLowerCase();
+        const ext = extMime(new URL(res.url).pathname);
+        if (ct) {
+            if (!ct.startsWith('image/') && ct !== 'application/octet-stream')
+                return { reason: `not an image (${ct})` };
+        }
+        else if (!ext) {
+            return { reason: 'no content-type' };
+        }
+        const mime = ct.startsWith('image/') ? ct : (ext || 'image/jpeg');
+        if (mime === 'image/svg+xml' && isUnsafeSvg(res.data))
+            return { reason: 'unsafe svg rejected' };
+        return { dataUri: `data:${mime};base64,${res.data.toString('base64')}` };
+    }
+    catch (e) {
+        return { reason: `fetch failed: ${e.message}` };
+    }
+}
+function isWithin(child, root) {
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const rel = path.relative(norm(path.resolve(root)), norm(path.resolve(child)));
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+function localPathAllowed(file, allowLocalFiles) {
+    if (allowLocalFiles)
+        return true;
+    return [process.cwd(), os.tmpdir()].some((root) => {
+        try {
+            return isWithin(file, fs.realpathSync(root));
+        }
+        catch {
+            return isWithin(file, root);
+        }
+    });
+}
+function readLocalImage(file, allowLocalFiles, maxBytes) {
+    let real;
+    try {
+        real = fs.realpathSync(file);
+    }
+    catch {
+        return { reason: 'not found' };
+    }
+    if (!localPathAllowed(real, allowLocalFiles))
+        return { reason: 'local path outside cwd/tmp' };
+    const mime = extMime(real);
+    if (!mime)
+        return { reason: 'not an image extension' };
+    let st;
+    try {
+        st = fs.statSync(real);
+    }
+    catch {
+        return { reason: 'not found' };
+    }
+    if (!st.isFile())
+        return { reason: 'not a file' };
+    if (st.size > maxBytes)
+        return { reason: 'image too large' };
+    const buf = fs.readFileSync(real);
+    if (mime === 'image/svg+xml' && isUnsafeSvg(buf))
+        return { reason: 'unsafe svg rejected' };
+    return { dataUri: `data:${mime};base64,${buf.toString('base64')}` };
+}
+function looksBase64(s) {
+    return BASE64_RE.test(s) && s.length % 4 === 0 && (s.length >= 16 || s.endsWith('='));
+}
+function fitsCap(encodedLen, maxBytes) {
+    return encodedLen * 0.75 <= maxBytes;
+}
+function checkDataUri(s, maxBytes) {
+    if (!/^data:image\//i.test(s))
+        return 'non-image data URI';
+    if (!fitsCap(s.length, maxBytes))
+        return 'image too large';
+    if (/^data:image\/svg\+xml/i.test(s)) {
+        const comma = s.indexOf(',');
+        if (comma === -1)
+            return 'malformed svg data URI';
+        const meta = s.slice(0, comma).toLowerCase();
+        const body = s.slice(comma + 1);
+        const buf = meta.includes(';base64') ? Buffer.from(body, 'base64') : Buffer.from(decodeURIComponent(body), 'utf8');
+        if (isUnsafeSvg(buf))
+            return 'unsafe svg rejected';
+    }
+    return null;
+}
+export async function loadImages(sources, opts = {}) {
+    const maxBytes = opts.maxBytes ?? MAX_IMAGE_BYTES;
+    const timeoutMs = opts.timeoutMs ?? 20000;
+    const allowLocalFiles = opts.allowLocalFiles === true;
+    const reject = (reason, source) => { opts.onReject?.(reason, source); };
     const out = [];
-    for (const src of sources) {
+    for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
         if (typeof src === 'string') {
-            if (src.startsWith('data:')) {
-                out.push(src);
+            const s = src.trim();
+            if (!s) {
+                reject('empty source', src);
                 continue;
             }
-            if (/^https?:\/\//i.test(src)) {
-                const r = await axios.get(src, { responseType: 'arraybuffer', timeout: 20000 });
-                const buf = Buffer.from(r.data);
-                const ct = String(r.headers['content-type'] || '').split(';')[0].trim() || mimeFor(src);
-                out.push(`data:${ct};base64,${buf.toString('base64')}`);
+            if (/^data:/i.test(s)) {
+                const bad = checkDataUri(s, maxBytes);
+                if (bad)
+                    reject(bad, src);
+                else
+                    out.push(s);
                 continue;
             }
-            if (fs.existsSync(src)) {
-                const buf = fs.readFileSync(src);
-                out.push(`data:${mimeFor(src)};base64,${buf.toString('base64')}`);
+            if (/^https?:\/\//i.test(s)) {
+                const r = await fetchImageUrl(s, maxBytes, timeoutMs);
+                if ('dataUri' in r)
+                    out.push(r.dataUri);
+                else
+                    reject(r.reason, src);
                 continue;
             }
-            // bare base64 — only if it actually looks like base64 (a typo'd file
-            // path like "C:/img.png" must not become a garbage data URI)
-            if (/^[A-Za-z0-9+/=]+$/.test(src)) {
-                out.push(`data:image/jpeg;base64,${src.replace(/^data:[^;]+;base64,/, '')}`);
+            const winAbs = /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('\\\\');
+            if (!winAbs && /^[a-z][a-z0-9+.-]*:/i.test(s)) {
+                reject('unsupported scheme', src);
+                continue;
+            }
+            if (fs.existsSync(s)) {
+                const r = readLocalImage(s, allowLocalFiles, maxBytes);
+                if ('dataUri' in r)
+                    out.push(r.dataUri);
+                else
+                    reject(r.reason, src);
+                continue;
+            }
+            if (looksBase64(s)) {
+                if (!fitsCap(s.length, maxBytes))
+                    reject('image too large', src);
+                else
+                    out.push(`data:image/jpeg;base64,${s}`);
+            }
+            else {
+                reject('not a recognised image source', src);
             }
             continue;
         }
-        if (src?.data) {
-            out.push(src.data);
+        if (!src || typeof src !== 'object')
+            continue;
+        if (typeof src.data === 'string' && src.data) {
+            const bad = checkDataUri(src.data, maxBytes);
+            if (bad)
+                reject(bad, src);
+            else
+                out.push(src.data);
             continue;
         }
-        if (src?.base64) {
-            out.push(`data:image/jpeg;base64,${src.base64}`);
+        if (typeof src.base64 === 'string' && src.base64) {
+            if (!BASE64_RE.test(src.base64))
+                reject('invalid base64', src);
+            else if (!fitsCap(src.base64.length, maxBytes))
+                reject('image too large', src);
+            else
+                out.push(`data:image/jpeg;base64,${src.base64}`);
             continue;
         }
-        if (src?.path && fs.existsSync(src.path)) {
-            const buf = fs.readFileSync(src.path);
-            out.push(`data:${mimeFor(src.path)};base64,${buf.toString('base64')}`);
+        if (typeof src.path === 'string' && src.path) {
+            const r = readLocalImage(src.path, allowLocalFiles, maxBytes);
+            if ('dataUri' in r)
+                out.push(r.dataUri);
+            else
+                reject(r.reason, src);
             continue;
         }
-        if (src?.url) {
-            const r = await axios.get(src.url, { responseType: 'arraybuffer', timeout: 20000 });
-            const buf = Buffer.from(r.data);
-            const ct = String(r.headers['content-type'] || '').split(';')[0].trim() || mimeFor(src.url);
-            out.push(`data:${ct};base64,${buf.toString('base64')}`);
-            continue;
+        if (typeof src.url === 'string' && src.url) {
+            const r = await fetchImageUrl(src.url, maxBytes, timeoutMs);
+            if ('dataUri' in r)
+                out.push(r.dataUri);
+            else
+                reject(r.reason, src);
         }
     }
     return out;
 }
-// describe images with a vision model so a text-only model can reason about
-// them. returns a single text block with one description per image.
 export async function describeImages(callChat, images, opts = {}) {
     const visionModel = opts.visionModel || process.env.DEEPTHINK_VISION_MODEL;
     const parts = [];
     for (let i = 0; i < images.length; i++) {
-        const r = await callChat([{ role: 'system', content: 'You are a precise image describer. Describe this image in exhaustive detail: every object, number, text, diagram, chart axis, label, and relationship. If it is a chart or graph, transcribe the exact values. If it is a math problem, transcribe the problem exactly. Do not interpret — transcribe.' },
+        const r = await callChat([{ role: 'system', content: 'Describe this image precisely: every object, number, text, diagram, axis, label, and relationship. For charts or math problems, transcribe exact values and wording.' },
             { role: 'user', content: `Image ${i + 1} of ${images.length}.`, images: [images[i]] }], false, null, { ...opts, think: false, autoSystemPrompt: false, model: visionModel || undefined });
         parts.push(`[Image ${i + 1}]\n${(r.content || '').trim()}`);
     }
     return parts.join('\n\n');
 }
-// does the model name look vision-capable? used only as a hint — the real
-// test is whether the provider accepts the image. gemma4 is deliberately NOT
-// listed: when a visionModel is configured, describing is always safe, while
-// passing an image to a text-only model fails — so unknown models default to
-// "describe".
 export function looksVisionCapable(model) {
     const m = String(model || '').toLowerCase();
     return /vision|vl|multimodal|gemma3|llava|qwen2?-?vl|qwen3\.5|minimax-m3|gpt-4o|gpt-5|claude|gemini|pixtral/i.test(m);

@@ -276,6 +276,70 @@ export const PATTERNS: ThinkingPattern[] = [
     when: 'final-answer questions: multiple choice, true/false, a single number, a single name',
     template: 'Restate your top pick. State 1-2 supporting facts. State the strongest reason it might be wrong. Output: ANSWER: <...>',
     exemplar: 'Forces a clean output that is parseable.'
+  },
+  {
+    name: 'polya-four-phase',
+    thinker: 'George Pólya',
+    move: 'Separate Understand, Plan, Carry Out, and Look Back — and ask if an auxiliary element or simpler related problem opens the door.',
+    when: 'any non-routine problem where jumping straight to algebra misses the real structure',
+    template: '1) UNDERSTAND: unknown, data, condition. 2) PLAN: find a related problem, auxiliary element, or specialization. 3) CARRY OUT: verify every step. 4) LOOK BACK: did you use ALL data? Can you derive the result differently?',
+    exemplar: 'How to Solve It: adding one auxiliary line or renaming a variable often reduces a hard theorem to one line.'
+  },
+  {
+    name: 'schoenfeld-metacog',
+    thinker: 'Alan Schoenfeld',
+    move: 'Act as your own executive manager: monitor whether the current line is converging and abandon dead ends fast.',
+    when: 'multi-step math, debugging, or open-ended design where tunneling wastes the whole budget',
+    template: 'Pause every 2 steps and ask: "What am I doing? Why? Is this shrinking the gap to the goal?" If progress stalled twice, drop the path immediately and switch strategies.',
+    exemplar: 'Expert mathematicians spend more time monitoring and pruning approaches than executing calculations.'
+  },
+  {
+    name: 'von-neumann-dual-model',
+    thinker: 'John von Neumann',
+    move: 'Recast the problem into a second equivalent representation (dual, linear, game-theoretic, matrix, or extremal) and solve the easier view.',
+    when: 'a problem feels tangled in its original notation or invites adversarial worst-case thinking',
+    template: 'Translate the problem into a different formal frame (e.g. graph <-> matrix, counting <-> generating function, optimization <-> minimax dual). Solve in the cleaner frame and translate back.',
+    exemplar: 'Game theory and linear programming duality turn coupled inequalities into geometric equilibria.'
+  },
+  {
+    name: 'feynman-twelve-problems',
+    thinker: 'Richard Feynman',
+    move: 'Test every new idea against a diverse mental shelf of concrete examples and fundamental laws — and strip jargon into ordinary language.',
+    when: 'checking whether a general claim or insight is genuinely true or just verbal slickness',
+    template: 'State the claim with zero jargon. Test it against 3 completely different concrete scenarios or boundary examples. Keep it only if it survives all three.',
+    exemplar: 'Feynman kept a mental list of 12 favorite problems and immediately tested every new trick against each one.'
+  },
+  {
+    name: 'poincare-bisociation',
+    thinker: 'Henri Poincaré / Arthur Koestler',
+    move: 'Connect two normally unrelated frameworks so their intersection exposes a hidden isomorphism.',
+    when: 'conventional single-domain approaches feel exhausted or creativity is required',
+    template: 'Pick a distant domain (mechanics, economics, graphs, geometry, information theory). Map the problem objects onto it, solve the mapped version, and test whether the inverse mapping preserves every constraint.',
+    exemplar: 'Bisociation connects two independent matrices of thought to reveal non-obvious structural leaps.'
+  },
+  {
+    name: 'grothendieck-rising-sea',
+    thinker: 'Alexander Grothendieck',
+    move: 'Instead of hammering the nut with a trick, soften it by embedding the problem in the most natural general structure.',
+    when: 'a proof looks ugly, case-heavy, or relies on ad-hoc calculations',
+    template: 'Ask: what single unifying property or general theorem makes this statement obvious without calculation? Formulate the problem at that level of abstraction.',
+    exemplar: 'Let the rising sea submerge the hard case naturally instead of striking it with a chisel.'
+  },
+  {
+    name: 'engel-extremal',
+    thinker: 'Arthur Engel',
+    move: 'Pick the extreme object (smallest, largest, closest, leftmost, minimal counterexample) — structure collapses at the boundary.',
+    when: 'discrete math, combinatorics, graph theory, or impossibility/existence proofs',
+    template: 'Suppose a solution or counterexample exists; choose the minimal/maximal one under a clear measure. Derive a contradiction or forced configuration from its neighbors.',
+    exemplar: 'Problem-Solving Strategies: the minimal counterexample gives an extra free hypothesis.'
+  },
+  {
+    name: 'tao-sanity-check',
+    thinker: 'Terence Tao',
+    move: 'Run cheap sanity checks (units, sign, symmetry, special limits 0, 1, infinity) on every intermediate formula before building on it.',
+    when: 'symbolic derivations, physics, asymptotics, probability, or quantitative modeling',
+    template: 'Check: (a) dimensions/units match, (b) permutation/scaling symmetry holds, (c) sign is right, (d) evaluating at 0, 1, or infinity matches intuition.',
+    exemplar: 'Cheap invariances catch 80% of algebraic slips before the next paragraph multiplies the error.'
   }
 ];
 

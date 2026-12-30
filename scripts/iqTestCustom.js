@@ -4,9 +4,9 @@
 
 import fs from 'fs';
 import path from 'path';
-import Deepthink from '../thinking/deepthink.js';
-import { applyEvolvedPromptWithTrace } from '../thinking/evolvedThinking.js';
-import { fableMetaPrompt } from '../thinking/thinkingPatterns.js';
+import Deepthink from '../dist/thinking/deepthink.js';
+import { applyEvolvedPromptWithTrace } from '../dist/thinking/evolvedThinking.js';
+import { fableMetaPrompt } from '../dist/thinking/thinkingPatterns.js';
 
 const systemPrompt = process.argv[2] || fableMetaPrompt({ profile: 'puzzle', intensity: 'high' });
 const section = process.argv[3] || 'all';

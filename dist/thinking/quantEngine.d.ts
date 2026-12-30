@@ -18,6 +18,24 @@ export type QuantModel = {
     var99_1d: number | null;
     var95_1y: number | null;
     upside: number | null;
+    scenarios?: {
+        bear: number;
+        base: number;
+        bull: number;
+    } | null;
+    sensitivity?: Array<{
+        input: string;
+        lowIv: number;
+        highIv: number;
+        swing: number;
+    }> | null;
+    mc?: {
+        p10: number;
+        p50: number;
+        p90: number;
+        pLoss: number;
+        paths: number;
+    } | null;
     section: string;
     inputs: string[];
 };

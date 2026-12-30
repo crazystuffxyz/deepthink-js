@@ -11,6 +11,8 @@ export declare function vote(samples: string[]): string;
 export declare function selfConsistency(callChat: CallChat, input: unknown, opts?: {
     samples?: number;
     samplingProfile?: string;
+    temperature?: number;
+    options?: Record<string, unknown>;
     [k: string]: unknown;
 }): Promise<{
     answer: string;
